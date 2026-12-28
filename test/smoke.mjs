@@ -36,8 +36,10 @@ const SURPLUS_MARKETS = { markets: [
 const DIEM_SUPPLY_HEX = '0x' + (37694506118353310000000n).toString(16);
 const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
 
+const IDX_COLS = ['day', 'median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'source_wins', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'total_models', 'created_at', 'updated_at'];
 function fakeD1() {
   const rows = new Map();
+  const index = new Map();
   let diemLast = null;
   const stmt = (sql) => {
     let args = [];
@@ -46,6 +48,7 @@ function fakeD1() {
       async first() {
         if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
         if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
+        if (/SELECT .* FROM price_index WHERE day = \?/.test(sql)) return index.has(args[0]) ? { ...index.get(args[0]) } : null;
         if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
         return null;
       },
@@ -54,18 +57,36 @@ function fakeD1() {
           const list = [...rows.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
           return { results: list.map((r) => ({ day: r.day, json: r.json })) };
         }
+        if (/SELECT .* FROM price_index ORDER BY day DESC LIMIT \?/.test(sql)) {
+          const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
+          return { results: list.map((r) => ({ ...r })) };
+        }
         return { results: [] };
       },
       async run() {
         if (/INSERT OR IGNORE INTO snapshots/.test(sql)) { if (!rows.has(args[0])) rows.set(args[0], { day: args[0], json: args[1], created_at: args[2] }); }
         if (/INSERT OR REPLACE INTO diem_last/.test(sql)) diemLast = { supply: args[0], staked: args[1], share_pct: args[2], read_at: args[3] };
         if (/UPDATE snapshots SET json = \? WHERE day = \?/.test(sql)) { if (rows.has(args[1])) rows.get(args[1]).json = args[0]; }
+        if (/INSERT OR IGNORE INTO price_index/.test(sql)) {
+          const row = {};
+          IDX_COLS.forEach((c, i) => { row[c] = args[i]; });
+          if (!index.has(row.day)) index.set(row.day, row);
+        }
+        if (/UPDATE price_index SET median_gap_pct = \?/.test(sql)) {
+          const day = args[args.length - 1];
+          const prev = index.get(day);
+          if (prev) {
+            const cols = IDX_COLS.filter((c) => c !== 'day' && c !== 'created_at' && c !== 'updated_at');
+            cols.forEach((c, i) => { prev[c] = args[i]; });
+            prev.updated_at = args[cols.length];
+          }
+        }
         return { success: true };
       },
     };
     return s;
   };
-  return { rows, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; } };
+  return { rows, index, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; } };
 }
 
 globalThis.fetch = async (url, init = {}) => {
@@ -103,12 +124,13 @@ const routes = [
   '/api/diem', '/api/antseed', '/api/surplus', '/api/health', '/api/prices.csv', '/llms.txt', '/feed.xml',
   '/m/gemini-4-carbon', '/m/z-ai-glm-5-3',
   '/api/stats', '/api/gaps?n=5', '/api/sellers?n=5', '/cards',
-  '/card/overview.svg', '/card/gaps.svg', '/card/diem.svg', '/card/cheapest.svg',
+  '/card/overview.svg', '/card/index.svg', '/card/gaps.svg', '/card/diem.svg', '/card/cheapest.svg',
   '/card/antseed.svg', '/card/surplus.svg', '/card/sources.svg', '/card/cache.svg', '/card/spread.svg',
-  '/card/overview.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
+  '/card/overview.png', '/card/index.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
   '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
   '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
   '/stats', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
+  '/api/movers', '/sitemap.xml',
 ];
 let fails = 0;
 for (const r of routes) {
@@ -246,7 +268,7 @@ assert.equal(stats.cache_savings.pairs, 2, 'gemini cache price on Venice and Ope
 assert.equal(stats.cache_savings.median_saved_pct, 95);
 const unknownCard = await call('/card/nope.svg');
 assert.equal(unknownCard.res.status, 404);
-assert.ok(Array.isArray(unknownCard.body.cards) && unknownCard.body.cards.length === 9, '404 lists the cards');
+assert.ok(Array.isArray(unknownCard.body.cards) && unknownCard.body.cards.length === 10, '404 lists the cards');
 assert.ok(unknownCard.body.cards_png.includes('/card/gaps.png'), '404 lists the PNG cards');
 console.log(`cards: gaps ${card.text.length}b, diem ${diemCard.text.length}b, overview ${ov.text.length}b, cheapest ${cheapestCard.text.length}b; unknown -> 404 with list`);
 
@@ -275,6 +297,7 @@ const checkPng = async (path) => {
   return bytes;
 };
 const gapsPng = await checkPng('/card/gaps.png');
+await checkPng('/card/index.png');
 await checkPng('/card/overview.png');
 await checkPng('/card/diem.png');
 await checkPng('/card/cheapest.png');
@@ -355,6 +378,113 @@ assert.ok(mp5.text.includes('/badge/gemini-4-carbon.svg') && mp5.text.includes('
 const llms5 = await call('/llms.txt');
 for (const s of ['/stats', '/badge/site.svg', '/badge/<slug>.svg', 'gap_histogram', 'spot_stats', 'concentration']) assert.ok(llms5.text.includes(s), `llms.txt names ${s}`);
 console.log(`v5 badges: site ${siteBadge.text.length}b, model ${modelBadgeRes.text.length}b, unknown 404; llms.txt updated`);
+
+// v6: the daily inference price index, biggest movers since yesterday, the sitemap
+const st6 = (await call('/api/stats')).body;
+assert.ok(st6.index && st6.index.today, '/api/stats serves the daily index');
+const idx6 = st6.index.today;
+assert.equal(idx6.day, today);
+assert.equal(idx6.median_gap_pct, st6.pricing.median_gap_pct, 'index gap is today pricing gap');
+assert.equal(idx6.avg_gap_pct, st6.pricing.avg_gap_pct);
+assert.equal(idx6.matched, st6.matched_rows, 'index matched is today matched');
+assert.equal(idx6.free_rows, st6.free_rows);
+assert.equal(idx6.source_wins.total, st6.pricing.source_wins.total);
+assert.equal(idx6.source_wins.antseed, st6.pricing.source_wins.antseed);
+assert.equal(idx6.diem_staked, st6.diem.staked, 'index DIEM staked is today read');
+assert.ok(idx6.total_models && idx6.total_models.venice > 0 && idx6.total_models.openrouter > 0, 'per-source model counts stored');
+assert.equal(typeof idx6.cheapest_blend_usd, 'number');
+assert.equal(typeof idx6.median_cheapest_usd, 'number');
+assert.equal(db.index.size, 1, 'one price_index row for the day, however many requests were made');
+const storedIdx = db.index.get(today);
+assert.equal(typeof storedIdx.source_wins, 'string', 'source_wins stored as json text');
+assert.equal(typeof storedIdx.total_models, 'string', 'total_models stored as json text');
+assert.equal(JSON.parse(storedIdx.source_wins).total, idx6.source_wins.total);
+console.log(`v6 index: ${today} median gap ${idx6.median_gap_pct}% · matched ${idx6.matched} · wins ${JSON.stringify(idx6.source_wins)} · median cheapest $${idx6.median_cheapest_usd} · DIEM staked ${idx6.diem_staked} (one row stored)`);
+
+const w6 = (await import(`../worker/index.js?smoke=6`)).default;
+const movers6 = await (await w6.fetch(new Request('https://app-price-board.example/api/movers'), env, {})).json();
+assert.equal(movers6.against_day, yday, 'movers compare against the last stored snapshot');
+assert.ok(movers6.count >= 1 && movers6.count <= 12, `top 12 movers (saw ${movers6.count})`);
+assert.equal(movers6.movers[0].slug, 'gemini-4-carbon');
+assert.equal(movers6.movers[0].source, 'venice');
+assert.equal(movers6.movers[0].field, 'input');
+assert.equal(movers6.movers[0].from, 4.5);
+assert.equal(movers6.movers[0].to, 5);
+assert.equal(movers6.movers[0].dir, 'up');
+assert.ok(movers6.movers.every((m) => m.url.startsWith('/m/') && 'delta_usd' in m && 'pct' in m && (m.dir === 'up' || m.dir === 'down')), 'every mover has prices, delta, pct, dir and a link');
+for (let i = 1; i < movers6.movers.length; i++) assert.ok(movers6.movers[i - 1].abs_delta_usd >= movers6.movers[i].abs_delta_usd, 'sorted by size of change');
+console.log(`v6 movers: ${movers6.count} of ${movers6.total_changes} changes vs ${movers6.against_day}, #1 ${movers6.movers[0].slug} ${movers6.movers[0].source} ${movers6.movers[0].field} ${movers6.movers[0].from} -> ${movers6.movers[0].to} (${movers6.movers[0].dir})`);
+
+const sitemap = await call('/sitemap.xml');
+assert.equal(sitemap.res.status, 200);
+assert.ok(sitemap.text.startsWith('<?xml') && sitemap.text.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
+for (const loc of ['https://app-price-board.example/', 'https://app-price-board.example/stats', 'https://app-price-board.example/llms.txt']) assert.ok(sitemap.text.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
+for (const slug of [...prices.rows, ...prices.free_rows].map((r) => r.slug)) assert.ok(sitemap.text.includes(`/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
+assert.ok(sitemap.text.includes(`<lastmod>${today}</lastmod>`), 'lastmod is today');
+console.log(`v6 sitemap: ${(sitemap.text.match(/<loc>/g) || []).length} urls (home, /stats, /llms.txt and every /m/<slug>), lastmod ${today}`);
+
+// v6 documented where the API is described: the generated /llms.txt and the 404 endpoint list
+const llms6 = await call('/llms.txt');
+for (const s of ['daily inference price index', 'index.today', 'index.yesterday', 'source_wins', 'median_cheapest_usd', 'cheapest_blend_usd', 'diem_staked', 'total_models', '/api/movers', '/sitemap.xml']) {
+  assert.ok(llms6.text.includes(s), `llms.txt documents ${s}`);
+}
+const notFound6 = await call('/api/no-such-endpoint');
+assert.equal(notFound6.res.status, 404);
+for (const ep of ['/api/movers?n=', '/sitemap.xml', '/api/stats', '/card/<name>.png', '/stats']) {
+  assert.ok((notFound6.body?.endpoints ?? []).includes(ep), `the 404 endpoint list names ${ep}`);
+}
+console.log(`v6 docs: llms.txt documents the daily index fields, /api/movers and /sitemap.xml; the 404 endpoint list names both`);
+
+// seed a yesterday index row so the history chart draws a line and the delta line has a yesterday
+db.index.set(yday, {
+  day: yday, median_gap_pct: 80, avg_gap_pct: 70, matched: 3, free_rows: 1,
+  source_wins: JSON.stringify({ venice: 1, openrouter: 0, antseed: 2, surplus: 0, total: 3 }),
+  cheapest_blend_usd: 0.05, median_cheapest_usd: 0.2, diem_staked: 29400.01,
+  total_models: JSON.stringify({ venice: 3, openrouter: 3, antseed: 2, surplus: 2, surplus_markets: 2, free_rows: 1 }),
+  created_at: `${yday}T00:05:00.000Z`, updated_at: null,
+});
+const w7 = (await import(`../worker/index.js?smoke=7`)).default;
+const st7 = await (await w7.fetch(new Request('https://app-price-board.example/api/stats'), env, {})).json();
+assert.equal(st7.index.history.length, 2, 'the last two stored days');
+assert.deepEqual(st7.index.history.map((r) => r.day), [yday, today], 'oldest first');
+assert.equal(st7.index.yesterday.day, yday);
+assert.equal(st7.index.yesterday.median_gap_pct, 80);
+assert.equal(st7.index.delta.against_day, yday);
+assert.equal(st7.index.delta.median_gap_pct, Math.round((st7.index.today.median_gap_pct - 80) * 10) / 10);
+assert.equal(st7.index.delta.diem_staked, Math.round((st7.index.today.diem_staked - 29400.01) * 100) / 100);
+console.log(`v6 index history: ${st7.index.history.length} days from ${st7.index.from_day} · delta vs ${st7.index.delta.against_day}: median gap ${st7.index.delta.median_gap_pct} pts, matched ${st7.index.delta.matched}, DIEM staked ${st7.index.delta.diem_staked}`);
+
+const statsPage6 = await (async () => {
+  const res = await w7.fetch(new Request('https://app-price-board.example/stats'), env, {});
+  return { res, text: await res.text() };
+})();
+assert.equal(statsPage6.res.status, 200);
+for (const s of ['Daily price index', 'id="index-delta"', `Index vs ${yday}`, 'Index history', 'Biggest movers since yesterday', 'id="movers"', '+$0.50', 'Gemini 4 Carbon']) assert.ok(statsPage6.text.includes(s), `/stats has ${s}`);
+assert.ok((statsPage6.text.match(/<polyline/g) || []).length >= 2, 'the index history chart draws its lines (plus the DIEM line)');
+assert.ok(!/NaN|undefined/.test(statsPage6.text), 'no NaN or undefined on /stats');
+console.log(`v6 /stats: ${statsPage6.text.length} bytes, ${(statsPage6.text.match(/<svg /g) || []).length} inline SVG charts, index delta line + movers table`);
+assert.equal(db.index.size, 2, 'still one row per day after every request');
+
+// the index card reads the same index block /api/stats serves — never its empty state once a row is stored
+const idxCardRes = await w7.fetch(new Request('https://app-price-board.example/card/index.svg'), env, {});
+assert.equal(idxCardRes.status, 200);
+const idxCard = await idxCardRes.text();
+assert.ok(!idxCard.includes('no index row yet'), 'the index card renders today\'s stored row, not its empty state');
+const it7 = st7.index.today;
+for (const s of [`${it7.median_gap_pct}%`, `${it7.matched} matched models`, 'CHEAPEST SOURCE', 'matched models', `INDEX VS ${yday}`, '<polyline']) assert.ok(idxCard.includes(s), `index card has ${s}`);
+for (const [k, label] of Object.entries({ venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', surplus: 'Surplus' })) {
+  if (it7.source_wins && it7.source_wins[k] > 0) assert.ok(idxCard.includes(`${label} ${it7.source_wins[k]}`), `index card lists the ${label} win count`);
+}
+if (Number.isFinite(Number(it7.median_cheapest_usd))) assert.ok(idxCard.includes('median cheapest'), 'index card shows the median cheapest blended price');
+assert.ok(!/NaN|undefined/.test(idxCard), 'no NaN or undefined on the index card');
+const idxPngRes = await w7.fetch(new Request('https://app-price-board.example/card/index.png'), env, {});
+assert.equal(idxPngRes.status, 200);
+assert.equal(idxPngRes.headers.get('content-type'), 'image/png');
+const idxPngBytes = Buffer.from(new Uint8Array(await idxPngRes.arrayBuffer()));
+assert.equal(idxPngBytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'the index card PNG is a PNG');
+assert.equal(idxPngBytes.readUInt32BE(16), 1200, 'index card PNG is 1200 px wide');
+assert.equal(idxPngBytes.readUInt32BE(20), 630, 'index card PNG is 630 px tall');
+console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it7.median_gap_pct}%, ${it7.matched} matched, wins ${JSON.stringify(it7.source_wins)}, median cheapest $${it7.median_cheapest_usd}) vs ${yday}, ${idxPngBytes.length}-byte PNG`);
 
 const page = await call('/');
 console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);

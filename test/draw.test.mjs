@@ -401,4 +401,32 @@ await test('scripts/render-card.mjs: renders tools/card-today.json to a 1200x630
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+await test('scripts/render-card.mjs: renders tools/card-index-today.json to the index card with today\'s numbers; root card-index-today.png is that render', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'render-index-card-'));
+  const out = path.join(tmp, 'index.png');
+  const svgOut = path.join(tmp, 'index.svg');
+  const log = execFileSync(process.execPath, [path.join(root, 'scripts', 'render-card.mjs'), '--fixture=tools/card-index-today.json', `--out=${out}`, `--svg=${svgOut}`], { cwd: root, encoding: 'utf8' });
+  assert.ok(log.includes('index card'), 'says which card it drew');
+  assert.ok(log.includes('1200x630'), 'says the size');
+  const bytes = fs.readFileSync(out);
+  const dec = decodePng(bytes);
+  assert.equal(dec.ihdr.width, 1200);
+  assert.equal(dec.ihdr.height, 630);
+  const svg = fs.readFileSync(svgOut, 'utf8');
+  for (const s of [
+    'Daily inference price index',
+    'Venice - OpenRouter - AntSeed - Surplus - blended USD per 1M tokens, 2026-12-28',
+    '74.5%', 'median gap, cheapest vs priciest source', '141 matched models - avg 71.1%',
+    'lowest $0.0004 - median cheapest $0.4423', 'DIEM staked 29,594.36 - 50 free rows',
+    'CHEAPEST SOURCE, 141 MATCHED MODELS', 'Surplus 82 - AntSeed 58', 'OpenRouter 1 - Venice 0',
+    'FIRST DAY OF THE INDEX', '2026-12-28 10:03 UTC',
+  ]) assert.ok(svg.includes(s), `card-index-today.svg has ${JSON.stringify(s)}`);
+  assert.ok(!svg.includes('no index row yet'), 'the index card fixture is a stored row, not the empty state');
+  assert.ok(!/NaN|undefined/.test(svg));
+  // the PNG in the project root is exactly this render
+  const committed = fs.readFileSync(path.join(root, 'card-index-today.png'));
+  assert.equal(Buffer.compare(committed, bytes), 0, 'card-index-today.png in the project root matches a fresh render');
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
 console.log(`\n${passed} draw tests passed${process.exitCode ? ' (with failures)' : ''}`);

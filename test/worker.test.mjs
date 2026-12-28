@@ -78,9 +78,13 @@ const DIEM_SUPPLY_HEX = '0x' + (37694506118353310000000n).toString(16);
 const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
 
 // in-memory D1 with just the statements the worker runs
+// (snapshots, price_index, diem_last). price_index rows keep the same column order as the worker's SQL.
+const IDX_COLS = ['day', 'median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'source_wins', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'total_models', 'created_at', 'updated_at'];
 function fakeD1() {
   const rows = new Map();
+  const index = new Map();
   let diemLast = null;
+  const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const stmt = (sql) => {
     let args = [];
     const s = {
@@ -88,6 +92,7 @@ function fakeD1() {
       async first() {
         if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
         if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
+        if (/SELECT .* FROM price_index WHERE day = \?/.test(sql)) return index.has(args[0]) ? { ...index.get(args[0]) } : null;
         if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
         return null;
       },
@@ -95,6 +100,10 @@ function fakeD1() {
         if (/SELECT day, json FROM snapshots ORDER BY day DESC LIMIT \?/.test(sql)) {
           const list = [...rows.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
           return { results: list.map((r) => ({ day: r.day, json: r.json })) };
+        }
+        if (/SELECT .* FROM price_index ORDER BY day DESC LIMIT \?/.test(sql)) {
+          const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
+          return { results: list.map((r) => ({ ...r })) };
         }
         return { results: [] };
       },
@@ -108,12 +117,33 @@ function fakeD1() {
         if (/UPDATE snapshots SET json = \? WHERE day = \?/.test(sql)) {
           if (rows.has(args[1])) rows.get(args[1]).json = args[0];
         }
+        if (/INSERT OR IGNORE INTO price_index/.test(sql)) {
+          const row = {};
+          IDX_COLS.forEach((c, i) => { row[c] = args[i]; });
+          if (!index.has(row.day)) index.set(row.day, row);
+          writes.push({ kind: 'insert', day: row.day });
+        }
+        if (/UPDATE price_index SET median_gap_pct = \?/.test(sql)) {
+          // SET median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd,
+          //     median_cheapest_usd, diem_staked, total_models, updated_at ... WHERE day = ?
+          const day = args[args.length - 1];
+          const prev = index.get(day);
+          if (prev) {
+            const cols = IDX_COLS.filter((c) => c !== 'day' && c !== 'created_at' && c !== 'updated_at');
+            cols.forEach((c, i) => { prev[c] = args[i]; });
+            prev.updated_at = args[cols.length];
+          }
+          writes.push({ kind: 'update', day });
+        }
         return { success: true };
       },
     };
     return s;
   };
-  return { rows, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; } };
+  return {
+    rows, index, writes, prepare: stmt,
+    get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; },
+  };
 }
 
 function stubFetch(opts = {}) {
@@ -800,14 +830,15 @@ await test('v3: /card/<name>.svg renders every card as SVG; unknown names 404 wi
   const unknown = await call(worker, env, '/card/nope.svg');
   assert.equal(unknown.res.status, 404);
   assert.equal(unknown.body.error, 'no such card');
-  assert.equal(unknown.body.cards.length, 9);
+  assert.equal(unknown.body.cards.length, 10);
   assert.ok(unknown.body.cards.includes('/card/cache.svg'));
   assert.ok(unknown.body.cards.includes('/card/spread.svg'), 'the spread card is listed');
+  assert.ok(unknown.body.cards.includes('/card/index.svg'), 'the daily price index card is listed');
   assert.ok(unknown.body.cards_png.includes('/card/gaps.png'), 'the 404 lists the PNG cards too');
   const gallery = await call(worker, env, '/cards');
   assert.equal(gallery.res.status, 200);
   assert.ok(gallery.res.headers.get('content-type').includes('text/html'));
-  for (const n of ['overview', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread']) {
+  for (const n of ['overview', 'index', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread']) {
     assert.ok(gallery.text.includes(`/card/${n}.svg`), `gallery svg ${n}`);
     assert.ok(gallery.text.includes(`/card/${n}.png`), `gallery png ${n}`);
   }
@@ -876,7 +907,8 @@ await test('v4: /card/<name>.png serves the same card as PNG (1200x630, 10-min c
   assert.equal(noPng.res.status, 404);
   assert.equal(noPng.body.error, 'no such card');
   const stats = await call(worker, env, '/api/stats');
-  assert.ok(stats.body.cards_png.includes('/card/gaps.png') && stats.body.cards_png.length === 9, '/api/stats lists the PNG cards');
+  assert.ok(stats.body.cards_png.includes('/card/gaps.png') && stats.body.cards_png.length === 10, '/api/stats lists the PNG cards');
+  assert.ok(stats.body.cards_png.includes('/card/index.png'), '/api/stats lists the index card');
   assert.equal(stats.body.spread_card_png, '/card/spread.png?slug=<slug>');
 });
 
@@ -916,7 +948,7 @@ await test('v3: llms.txt and the 404 endpoint list name the new routes', async (
   const worker = await freshWorker();
   const env = { DB: fakeD1() };
   const { text } = await call(worker, env, '/llms.txt');
-  for (const s of ['/api/stats', '/api/sellers', '/api/gaps', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', 'overview, gaps, diem, cheapest, antseed, surplus, sources, cache, spread', 'cache_savings']) {
+  for (const s of ['/api/stats', '/api/sellers', '/api/gaps', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', 'overview, index, gaps, diem, cheapest, antseed, surplus, sources, cache, spread', 'cache_savings']) {
     assert.ok(text.includes(s), `llms.txt names ${s}`);
   }
   const nf = await call(worker, env, '/api/nope');
@@ -1064,6 +1096,305 @@ await test('v5: llms.txt and the 404 endpoint list name /stats and the badges', 
   }
   const nf = await call(worker, env, '/api/nope');
   assert.ok(nf.body.endpoints.includes('/stats') && nf.body.endpoints.includes('/badge/site.svg') && nf.body.endpoints.includes('/badge/<slug>.svg'));
+});
+
+// ── v6: the daily inference price index, /api/movers and /sitemap.xml ──
+
+await test('v6: /api/stats index is the day index row, written once per UTC day and never rewritten', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  const first = await call(worker, env, '/api/stats');
+  assert.equal(first.res.status, 200);
+  const idx = first.body.index;
+  assert.ok(idx, 'index present in /api/stats');
+  assert.equal(idx.today.day, today);
+  // the index row carries the same numbers /api/stats serves today
+  assert.equal(idx.today.median_gap_pct, first.body.pricing.median_gap_pct);
+  assert.equal(idx.today.avg_gap_pct, first.body.pricing.avg_gap_pct);
+  assert.equal(idx.today.matched, first.body.matched_rows);
+  assert.equal(idx.today.free_rows, first.body.free_rows);
+  assert.equal(idx.today.source_wins.total, first.body.pricing.source_wins.total);
+  assert.equal(idx.today.source_wins.antseed, first.body.pricing.source_wins.antseed);
+  assert.equal(idx.today.source_wins.venice, first.body.pricing.source_wins.venice);
+  assert.equal(idx.today.diem_staked, first.body.diem.staked);
+  assert.equal(typeof idx.today.cheapest_blend_usd, 'number');
+  assert.equal(typeof idx.today.median_cheapest_usd, 'number');
+  assert.ok(idx.today.cheapest_blend_usd <= idx.today.median_cheapest_usd, 'the lowest price is no more than the median cheapest');
+  assert.equal(idx.today.total_models.venice, first.body.counts.venice_text_priced);
+  assert.equal(idx.today.total_models.openrouter, first.body.counts.openrouter_priced);
+  assert.equal(idx.today.total_models.antseed, first.body.counts.antseed_models);
+  assert.equal(idx.today.total_models.surplus, first.body.counts.surplus_reference_models);
+  // one D1 row, with the json columns stored as JSON text
+  assert.equal(db.index.size, 1, 'one price_index row for the day');
+  const stored = db.index.get(today);
+  assert.equal(typeof stored.source_wins, 'string');
+  assert.equal(typeof stored.total_models, 'string');
+  assert.equal(JSON.parse(stored.source_wins).total, idx.today.source_wins.total);
+  assert.equal(JSON.parse(stored.total_models).openrouter, first.body.counts.openrouter_priced);
+  assert.equal(db.writes.length, 1, 'one insert so far');
+  const createdAt = stored.created_at;
+  // today is the first day: no earlier day, no delta
+  assert.equal(idx.history.length, 1);
+  assert.equal(idx.yesterday, null);
+  assert.equal(idx.delta, null);
+  assert.equal(idx.days, 1);
+  assert.equal(idx.from_day, today);
+  // more requests the same day: nothing is rewritten, nothing is added
+  const second = await call(worker, env, '/api/stats');
+  const third = await call(worker, env, '/stats');
+  const fourth = await call(worker, env, '/api/board');
+  assert.equal(third.res.status, 200);
+  assert.equal(fourth.res.status, 200);
+  assert.equal(db.index.size, 1, 'still one row for the day');
+  assert.equal(db.writes.length, 1, 'idempotent: no second write for the same UTC day');
+  assert.deepEqual(db.index.get(today), stored, 'the stored row is byte for byte the same');
+  assert.equal(db.index.get(today).created_at, createdAt);
+  assert.deepEqual(second.body.index.today, idx.today);
+});
+
+await test('v6: the index carries a 60-day history, the last stored day and an index-vs-yesterday delta', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const DAY = 86400000;
+  const dayOf = (k) => new Date(Date.now() - k * DAY).toISOString().slice(0, 10);
+  const row = (day, gap, matched, diem) => ({
+    day, median_gap_pct: gap, avg_gap_pct: gap - 1, matched, free_rows: 1,
+    source_wins: JSON.stringify({ venice: 10, openrouter: 0, antseed: matched - 10, surplus: 0, total: matched }),
+    cheapest_blend_usd: 0.0001, median_cheapest_usd: 0.05, diem_staked: diem,
+    total_models: JSON.stringify({ venice: 200, openrouter: 190, antseed: 90, surplus: 100, surplus_markets: 50, free_rows: 1 }),
+    created_at: `${day}T00:10:00.000Z`, updated_at: null,
+  });
+  db.index.set(dayOf(2), row(dayOf(2), 70, 120, 29500));
+  db.index.set(dayOf(1), row(dayOf(1), 72.5, 130, 29550));
+  const { body } = await call(worker, env, '/api/stats');
+  const idx = body.index;
+  assert.equal(idx.days, 3, 'two stored days plus today');
+  assert.deepEqual(idx.history.map((r) => r.day), [dayOf(2), dayOf(1), dayOf(0)], 'oldest first');
+  assert.equal(idx.from_day, dayOf(2));
+  assert.equal(idx.to_day, dayOf(0));
+  assert.equal(idx.yesterday.day, dayOf(1));
+  assert.equal(idx.yesterday.median_gap_pct, 72.5);
+  assert.deepEqual(idx.yesterday.source_wins, { venice: 10, openrouter: 0, antseed: 120, surplus: 0, total: 130 }, 'stored json is parsed back');
+  assert.ok(idx.delta, 'delta vs yesterday');
+  assert.equal(idx.delta.against_day, dayOf(1));
+  assert.equal(idx.delta.median_gap_pct, Math.round((idx.today.median_gap_pct - 72.5) * 10) / 10);
+  assert.equal(idx.delta.matched, idx.today.matched - 130);
+  assert.equal(idx.delta.diem_staked, Math.round((idx.today.diem_staked - 29550) * 100) / 100);
+  assert.equal(idx.delta.source_wins.total, idx.today.source_wins.total - 130);
+  assert.equal(db.index.size, 3, 'today written beside the two seeded days');
+  assert.equal(db.writes.length, 1, 'one write: today only');
+  // an older stored day is untouched
+  assert.equal(db.index.get(dayOf(1)).median_gap_pct, 72.5);
+  // the history is capped: 70 stored days -> the last 60 are served
+  const many = fakeD1();
+  for (let k = 70; k >= 1; k--) many.index.set(dayOf(k), row(dayOf(k), 70, 130, 29000));
+  const w2 = await freshWorker();
+  const capRes = await call(w2, { DB: many }, '/api/stats');
+  assert.equal(capRes.body.index.history.length, 60, 'at most 60 days');
+  assert.equal(capRes.body.index.history[59].day, dayOf(0));
+  assert.equal(capRes.body.index.history[0].day, dayOf(59));
+});
+
+await test('v6: an index row first stored with a failed read gets its missing part filled in once, then stays', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  db.index.set(today, {
+    day: today, median_gap_pct: null, avg_gap_pct: null, matched: 0, free_rows: 0,
+    source_wins: JSON.stringify({ venice: 0, openrouter: 0, antseed: 0, surplus: 0, total: 0 }),
+    cheapest_blend_usd: null, median_cheapest_usd: null, diem_staked: null,
+    total_models: JSON.stringify({ venice: 0, openrouter: 0, antseed: 0, surplus: 0, surplus_markets: 0, free_rows: 0 }),
+    created_at: `${today}T00:01:00.000Z`, updated_at: null,
+  });
+  const { body } = await call(worker, env, '/api/stats');
+  const stored = db.index.get(today);
+  assert.equal(db.writes.length, 1, 'one fill-in update');
+  assert.equal(db.writes[0].kind, 'update');
+  assert.ok(stored.median_gap_pct !== null, 'gap filled in');
+  assert.ok(stored.matched > 0, 'matched filled in');
+  assert.ok(stored.diem_staked > 0, 'DIEM filled in');
+  assert.ok(stored.cheapest_blend_usd !== null && stored.median_cheapest_usd !== null, 'cheapest prices filled in');
+  assert.equal(stored.created_at, `${today}T00:01:00.000Z`, 'created_at kept');
+  assert.equal(stored.updated_at, db.writes.length ? stored.updated_at : null);
+  assert.ok(typeof stored.updated_at === 'string' && stored.updated_at.length > 0);
+  assert.equal(body.index.today.median_gap_pct, body.pricing.median_gap_pct);
+  assert.equal(body.index.today.diem_staked, body.diem.staked);
+  // the next read changes nothing: one write for the day, still
+  await call(worker, env, '/api/stats');
+  await call(worker, env, '/stats');
+  assert.equal(db.writes.length, 1, 'idempotent: the fill-in happens once');
+});
+
+await test('v6: the index stays honest when DIEM, AntSeed and Surplus fail — null, never 0', async () => {
+  stubFetch({ diemFail: true, antseedFail: true, surplusPricesFail: true, surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const { body } = await call(worker, env, '/api/stats');
+  const t = body.index.today;
+  assert.equal(t.diem_staked, null, 'a failed DIEM read is null, never 0');
+  assert.equal(typeof t.median_gap_pct, 'number', 'the gap still computes from the sources that answered');
+  assert.equal(t.total_models.antseed, 0);
+  const stored = db.index.get(new Date().toISOString().slice(0, 10));
+  assert.equal(stored.diem_staked, null, 'the stored row keeps the null');
+  const html = await call(worker, env, '/stats');
+  assert.equal(html.res.status, 200);
+  assert.ok(html.text.includes('Daily price index'));
+  assert.ok(!/NaN|undefined/.test(html.text));
+  // delta is null when either day is missing a field: a day with null DIEM compared to a day with a number
+  const day = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  db.index.set(day, { ...stored, day, diem_staked: 29500, median_gap_pct: 80, created_at: `${day}T00:01:00.000Z` });
+  const w2 = await freshWorker();
+  const withYesterday = await call(w2, env, '/api/stats');
+  assert.equal(withYesterday.body.index.delta.diem_staked, null, 'no delta against a missing DIEM read');
+  assert.equal(typeof withYesterday.body.index.delta.median_gap_pct, 'number');
+});
+
+await test('v6: /api/movers lists the biggest price changes since the last stored snapshot, with both prices and direction', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  // no earlier snapshot: empty list, honest note, no invented mover
+  const first = await call(worker, env, '/api/movers');
+  assert.equal(first.res.status, 200);
+  assert.equal(first.body.count, 0);
+  assert.deepEqual(first.body.movers, []);
+  assert.equal(first.body.against_day, null);
+  assert.ok(first.body.note.includes('no earlier day snapshot'));
+  // yesterday's snapshot: carbon venice 4.5 -> 5 and glm antseed 0.25 -> 0.2 are the only price moves
+  const yesterday = {
+    day: '2026-12-27',
+    fetched_at: '2026-12-27T05:00:00.000Z',
+    rows: [
+      { k: 'gemini4carbon', s: 'gemini-4-carbon', v: [4.5, 25], o: [4, 20], a: null, x: null },
+      { k: 'zaiglm53', s: 'z-ai-glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.25, 0.6], x: null },
+      { k: 'openaigpt6astra', s: 'openai-gpt-6-astra', v: [10, 50], o: [10, 50], a: null, x: null },
+      { k: 'veniceuncensored12', s: 'venice-uncensored-1-2', v: [0.5, 2], o: null, a: null, x: null },
+    ],
+    diem: { supply: 37694.5, staked: 29594.1, share_pct: 78.51 },
+    antseed: { sellers: 100, settled_24h_usd: '11000.00', models: 1 },
+    counts: null,
+  };
+  db.rows.set('2026-12-27', { day: '2026-12-27', json: JSON.stringify(yesterday), created_at: '2026-12-27T05:00:00.000Z' });
+  const w2 = await freshWorker();
+  const { res, body } = await call(w2, env, '/api/movers');
+  assert.equal(res.status, 200);
+  assert.equal(body.against_day, '2026-12-27');
+  assert.equal(body.day, new Date().toISOString().slice(0, 10));
+  assert.ok(body.snapshot_days.includes('2026-12-27'));
+  assert.equal(body.count, 2, 'two price changes: the added listing is not a price move');
+  const top = body.movers[0];
+  assert.equal(top.rank, 1);
+  assert.equal(top.slug, 'gemini-4-carbon');
+  assert.equal(top.name, 'Gemini 4 Carbon');
+  assert.equal(top.source, 'venice');
+  assert.equal(top.field, 'input');
+  assert.equal(top.from, 4.5);
+  assert.equal(top.to, 5);
+  assert.equal(top.delta_usd, 0.5);
+  assert.equal(top.dir, 'up');
+  assert.equal(top.pct, 11.1);
+  assert.equal(top.url, '/m/gemini-4-carbon');
+  const second = body.movers[1];
+  assert.equal(second.slug, 'z-ai-glm-5-3');
+  assert.equal(second.source, 'antseed');
+  assert.equal(second.field, 'input');
+  assert.equal(second.from, 0.25);
+  assert.equal(second.to, 0.2);
+  assert.equal(second.delta_usd, -0.05);
+  assert.equal(second.dir, 'down');
+  assert.equal(second.pct, -20);
+  // n caps the list
+  const one = await call(w2, env, '/api/movers?n=1');
+  assert.equal(one.body.count, 1);
+  assert.equal(one.body.total_changes, 2);
+  // the /stats page shows the movers with direction and both prices
+  const page = await call(w2, env, '/stats');
+  assert.ok(page.text.includes('Biggest movers since yesterday'));
+  assert.ok(page.text.includes('Gemini 4 Carbon') && page.text.includes('$4.50') && page.text.includes('$5.00'));
+  assert.ok(page.text.includes('+$0.50') && page.text.includes('+11.1%'));
+  assert.ok(page.text.includes('-$0.05') && page.text.includes('-20.0%'));
+  assert.ok(page.text.includes('>down<') && page.text.includes('>up<'));
+});
+
+await test('v6: /sitemap.xml lists home, /stats, /llms.txt and every /m/<slug>, absolute URLs, lastmod today', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/sitemap.xml');
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get('content-type').includes('xml'));
+  assert.ok(text.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+  assert.ok(text.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'));
+  assert.ok(text.trimEnd().endsWith('</urlset>'));
+  const today = new Date().toISOString().slice(0, 10);
+  for (const loc of ['https://app-price-board.example/', 'https://app-price-board.example/stats', 'https://app-price-board.example/llms.txt']) {
+    assert.ok(text.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
+  }
+  // every board row has its /m/<slug> page listed, absolute, once
+  const rows = (await call(worker, env, '/api/prices')).body;
+  const slugs = [...rows.rows, ...rows.free_rows].map((r) => r.slug);
+  assert.ok(slugs.length >= 3);
+  for (const slug of slugs) {
+    assert.ok(text.includes(`<loc>https://app-price-board.example/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
+  }
+  const locs = text.match(/<loc>([^<]+)<\/loc>/g) || [];
+  assert.equal(locs.length, 3 + slugs.length, 'home, /stats, /llms.txt and one entry per model row');
+  assert.equal(new Set(locs).size, locs.length, 'no duplicate loc');
+  assert.equal((text.match(new RegExp(`<lastmod>${today}</lastmod>`, 'g')) || []).length, locs.length, 'every url lastmod today');
+  assert.ok(!text.includes('NaN') && !text.includes('undefined'));
+  const llms = await call(worker, env, '/llms.txt');
+  assert.ok(llms.text.includes('/sitemap.xml'), 'llms.txt names the sitemap');
+  const nf = await call(worker, env, '/api/nope');
+  assert.ok(nf.body.endpoints.includes('/sitemap.xml') && nf.body.endpoints.includes('/api/movers?n='));
+});
+
+await test('v6: /stats renders the daily price index (history chart + vs yesterday delta) and /llms.txt names it', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const day = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const today = new Date().toISOString().slice(0, 10);
+  const seeded = (d, gap, matched, diem) => ({
+    day: d, median_gap_pct: gap, avg_gap_pct: gap - 2, matched, free_rows: 1,
+    source_wins: JSON.stringify({ venice: 10, openrouter: 0, antseed: matched - 10, surplus: 0, total: matched }),
+    cheapest_blend_usd: 0.001, median_cheapest_usd: 0.05, diem_staked: diem,
+    total_models: JSON.stringify({ venice: 4, openrouter: 3, antseed: 2, surplus: 2, surplus_markets: 2, free_rows: 1 }),
+    created_at: `${d}T00:05:00.000Z`, updated_at: null,
+  });
+  db.index.set(day, seeded(day, 80, 5, 29500));
+  const { res, text } = await call(worker, env, '/stats');
+  assert.equal(res.status, 200);
+  for (const s of ['Daily price index', 'id="index"', 'id="index-delta"', `Index vs ${day}`, 'Index history', `for ${today}`, 'Biggest movers since yesterday', 'id="movers"', 'Index: median gap', 'Median cheapest']) {
+    assert.ok(text.includes(s), `/stats has ${s}`);
+  }
+  assert.ok(text.includes('/api/movers') && text.includes('/api/stats'), 'the new sections point at their JSON');
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'pre', 'span', 'header', 'footer']) {
+    const open = (text.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (text.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `/stats ${t} tags balance`);
+  }
+  assert.ok(!/NaN|undefined/.test(text), 'no NaN or undefined on /stats');
+  assert.ok((text.match(/<svg /g) || []).length >= 5, 'the index history chart is inline SVG beside the other charts');
+  // the delta line names the real change vs the seeded day
+  const st = (await call(worker, env, '/api/stats')).body;
+  const wantGap = st.index.delta.median_gap_pct;
+  assert.ok(text.includes(`${wantGap > 0 ? '+' : ''}${wantGap.toFixed(1)} pts`), 'the delta line shows the real gap change');
+  const llms = await call(worker, env, '/llms.txt');
+  for (const s of ['/api/movers', '/sitemap.xml', 'index.today', 'index.history', 'index-delta']) {
+    if (s === 'index-delta') continue;
+    assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
+  }
+  assert.ok(llms.text.includes('daily price index') && llms.text.includes('/api/stats'));
 });
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

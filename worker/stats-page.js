@@ -4,13 +4,40 @@
 
 import { fmtNum, fmtUsd } from './stats.js';
 import {
-  gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg,
+  gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg, indexHistorySvg,
   modelBadge, siteBadge, badgeSnippets,
 } from './charts.js';
 
 const xesc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pct = (n) => (typeof n === 'number' && Number.isFinite(n) ? `${Math.round(n * 10) / 10}%` : '—');
 const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
+/** USD per 1M tokens, more decimals for a small price and never padded past 2:
+ *  0.000125 -> $0.00013, 0.0005 -> $0.0005, 0.04 -> $0.04, 0.5 -> $0.50, 4.5 -> $4.50, null -> '—'. */
+const p1m = (n) => {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+  const v = Number(n);
+  const abs = Math.abs(v);
+  const d = abs === 0 ? 2 : abs < 0.01 ? 5 : abs < 1 ? 4 : 2;
+  let s = v.toFixed(d);
+  if (s.includes('.')) s = s.replace(/(\.\d\d\d*?)0+$/, '$1');
+  return `$${s}`;
+};
+/** Signed number for a delta line; null when either side is missing (never "+0" for unknown). */
+const signedNum = (n, d = 1, unit = '') => {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return null;
+  const v = Number(n);
+  return `${v > 0 ? '+' : ''}${v.toFixed(d)}${unit}`;
+};
+const signedUsd = (n) => {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return null;
+  const v = Number(n);
+  return `${v > 0 ? '+' : v < 0 ? '-' : ''}${p1m(Math.abs(v))}`;
+};
+const signedP1m = (n) => {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+  const v = Number(n);
+  return `${v > 0 ? '+' : v < 0 ? '-' : ''}${p1m(Math.abs(v))}`;
+};
 
 const STATS_CSS = `:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2a3340;--txt:#e6edf3;--dim:#93a1b1;--accent:#7ee787;--accent2:#79c0ff;--warn:#f0b86e;--bad:#ff7b72}
 *{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
@@ -37,12 +64,15 @@ pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padd
 .badgerow{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:6px}
 .badgerow img{display:block;height:20px;width:auto}
 ul{margin:6px 0 0;padding-left:20px}li{margin:4px 0}
+.delta{margin:10px 0 2px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);font-size:13.5px}
+.scroll{overflow-x:auto}
 footer{margin-top:24px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}`;
 
 const tile = (k, v, n = '') => `<div class="tile"><div class="k">${xesc(k)}</div><div class="v">${xesc(v)}</div>${n ? `<div class="n">${xesc(n)}</div>` : ''}</div>`;
 
-/** GET /stats page from the inferenceStats object. */
-export function statsPageHtml(stats, { origin = '', fetchedAt = null } = {}) {
+/** GET /stats page from the inferenceStats object. `index` is the daily price index ({ today,
+ *  yesterday, delta, history, days, from_day }), `movers` the biggest-movers-since-yesterday payload. */
+export function statsPageHtml(stats, { origin = '', fetchedAt = null, index = null, movers = null, againstDay = null } = {}) {
   const base = String(origin ?? '').replace(/\/+$/, '');
   const st = stats ?? {};
   const pricing = st.pricing ?? {};
@@ -56,6 +86,72 @@ export function statsPageHtml(stats, { origin = '', fetchedAt = null } = {}) {
   const spot = sp.spot_stats ?? null;
   const readAt = fetchedAt ?? st.fetched_at ?? null;
   const matched = st.matched_rows;
+
+  // ── v6: the daily inference price index (one row per UTC day, stored in D1) ──
+  const idx = index ?? null;
+  const idxToday = idx?.today ?? null;
+  const idxDelta = idx?.delta ?? null;
+  const idxHist = Array.isArray(idx?.history) ? idx.history : [];
+  const idxChart = idxHist.length ? indexHistorySvg(idxHist) : '';
+  const dBits = [];
+  if (idxDelta) {
+    const add = (label, val, d, unit) => { const sv = signedNum(val, d, unit); if (sv !== null) dBits.push(`${label} ${sv}`); };
+    add('median gap', idxDelta.median_gap_pct, 1, ' pts');
+    add('avg gap', idxDelta.avg_gap_pct, 1, ' pts');
+    add('matched', idxDelta.matched, 0, '');
+    const mc = idxDelta.median_cheapest_usd ? signedUsd(idxDelta.median_cheapest_usd) : null;
+    if (mc !== null) dBits.push(`median cheapest ${mc}`);
+    const cb = idxDelta.cheapest_blend_usd ? signedUsd(idxDelta.cheapest_blend_usd) : null;
+    if (cb !== null) dBits.push(`lowest ${cb}`);
+    add('DIEM staked', idxDelta.diem_staked, 2, '');
+    if (idxDelta.source_wins && typeof idxDelta.source_wins.total === 'number' && idxDelta.source_wins.total !== 0) {
+      dBits.push(`cheapest-source wins total ${idxDelta.source_wins.total > 0 ? '+' : ''}${idxDelta.source_wins.total}`);
+    }
+  }
+  const idxDeltaLine = idxDelta
+    ? `<p class="delta" id="index-delta"><strong>Index vs ${xesc(idxDelta.against_day ?? 'yesterday')}:</strong> ${dBits.length ? xesc(dBits.join(' · ')) : 'nothing comparable changed'}</p>`
+    : '<p class="delta" id="index-delta"><strong>Index vs yesterday:</strong> no earlier day is stored yet, so there is no delta to show.</p>';
+  const idxRows = idxHist.slice(-10).reverse();
+  const idxHistoryTable = idxRows.length
+    ? `<h3>Index history (last ${idxRows.length} stored days)</h3>
+<table><thead><tr><th class="left">Day</th><th>Median gap</th><th>Avg gap</th><th>Matched</th><th>Median cheapest</th><th>DIEM staked</th></tr></thead><tbody>${idxRows.map((r) => `<tr><td class="left">${xesc(r.day ?? '—')}</td><td>${xesc(r.median_gap_pct === null || r.median_gap_pct === undefined ? '—' : pct(r.median_gap_pct))}</td><td>${xesc(r.avg_gap_pct === null || r.avg_gap_pct === undefined ? '—' : pct(r.avg_gap_pct))}</td><td>${xesc(fmtNum(r.matched))}</td><td>${xesc(p1m(r.median_cheapest_usd))}</td><td>${xesc(r.diem_staked === null || r.diem_staked === undefined ? '—' : fmtNum(r.diem_staked, 2))}</td></tr>`).join('')}</tbody></table>`
+    : '';
+  const tm = idxToday?.total_models ?? null;
+  const sw = idxToday?.source_wins ?? null;
+  const indexSection = idxToday
+    ? `<section class="panel" id="index">
+  <h2>Daily price index</h2>
+  <p class="tiny muted">One row per UTC day, written once on the first read of the day: the median gap between the cheapest and the priciest source across matched models, the matched count, which source was cheapest how often, the median cheapest blended price and the lowest blended price on the board (USD per 1M tokens).</p>
+  <div class="tiles">
+    ${tile('Index: median gap', idxToday.median_gap_pct === null || idxToday.median_gap_pct === undefined ? '—' : pct(idxToday.median_gap_pct), idxToday.day ? `for ${idxToday.day}` : '')}
+    ${tile('Index: matched models', fmtNum(idxToday.matched), idxToday.free_rows === null || idxToday.free_rows === undefined ? '' : `${fmtNum(idxToday.free_rows)} free rows kept apart`)}
+    ${tile('Median cheapest', p1m(idxToday.median_cheapest_usd), 'blended, USD per 1M tokens')}
+    ${tile('Lowest on the board', p1m(idxToday.cheapest_blend_usd), 'one matched model, blended')}
+    ${tile('Source wins', sw ? `${fmtNum(sw.antseed ?? 0)} AntSeed · ${fmtNum(sw.surplus ?? 0)} Surplus` : '—', sw ? `Venice ${fmtNum(sw.venice ?? 0)} · OpenRouter ${fmtNum(sw.openrouter ?? 0)} of ${fmtNum(sw.total ?? 0)}` : '')}
+    ${tile('DIEM staked', idxToday.diem_staked === null || idxToday.diem_staked === undefined ? '—' : fmtNum(idxToday.diem_staked, 2), 'counts only')}
+    ${tile('Index days stored', fmtNum(idx?.days ?? idxHist.length), idx?.from_day ? `${xesc(String(idx.from_day))} to ${xesc(String(idxToday.day ?? ''))}` : '')}
+    ${tile('Models priced per source', tm ? `${fmtNum(tm.venice)} Venice` : '—', tm ? `OpenRouter ${fmtNum(tm.openrouter)} · AntSeed ${fmtNum(tm.antseed)} · Surplus ${fmtNum(tm.surplus)}` : '')}
+  </div>
+  ${idxDeltaLine}
+  <div class="chartwrap">${idxChart || '<p class="muted">The index history starts the first UTC day stored; today is its first point.</p>'}</div>
+  <p class="tiny muted">The chart draws the median gap (left axis, %) and the matched model count (right axis) by UTC day. A day with no stored value is a gap, never 0. JSON: <a href="/api/stats" class="mono">/api/stats</a> → <span class="mono">index</span>.</p>
+  ${idxHistoryTable}
+</section>`
+    : '';
+
+  // ── v6: biggest movers since yesterday (from the stored daily snapshots) ──
+  const mv = movers ?? null;
+  const mvList = Array.isArray(mv?.movers) ? mv.movers : [];
+  const mvDay = mv?.against_day ?? againstDay ?? null;
+  const moversBody = mvList.length
+    ? `<div class="scroll"><table><thead><tr><th>#</th><th class="left">Model</th><th class="left">Source</th><th class="left">Field</th><th>From $/1M</th><th>To $/1M</th><th>Change</th><th>%</th><th class="left">Dir</th></tr></thead><tbody>${mvList.map((m) => `<tr><td>${xesc(fmtNum(m.rank))}</td><td class="left"><a href="/m/${encodeURIComponent(m.slug ?? '')}">${xesc(m.name ?? m.slug ?? '—')}</a></td><td class="left">${xesc(m.source ?? '—')}${m.spot ? ' <span class="pill warn">spot</span>' : ''}</td><td class="left">${xesc(m.field ?? '—')}</td><td>${xesc(p1m(m.from))}</td><td>${xesc(p1m(m.to))}</td><td>${xesc(signedP1m(m.delta_usd))}</td><td>${xesc(m.pct === null || m.pct === undefined ? '—' : `${m.pct > 0 ? '+' : ''}${fmtNum(m.pct, 1)}%`)}</td><td class="left"><span class="pill ${m.dir === 'up' ? 'warn' : 'a'}">${xesc(m.dir ?? '—')}</span></td></tr>`).join('')}</tbody></table></div>`
+    : `<p class="muted">${xesc(mv?.note ?? 'No earlier day snapshot is stored yet, so there is nothing to compare against.')}</p>`;
+  const moversSection = `<section class="panel" id="movers">
+  <h2>Biggest movers since yesterday</h2>
+  <p class="tiny muted">The largest price change per 1M tokens on any source, input and output listed separately, against the last stored UTC day snapshot${mvDay ? ` (${xesc(mvDay)})` : ''}. Ranked by the size of the change in USD per 1M tokens.${mv?.count ? ` Top ${xesc(fmtNum(mv.count))} of ${xesc(fmtNum(mv.total_changes ?? 0))} changes.` : ''}</p>
+  ${moversBody}
+  <p class="tiny muted">A Surplus spot ask is a live spot market that varies per offer. A failed read is "—", never 0. JSON: <a href="/api/movers" class="mono">/api/movers</a>.</p>
+</section>`;
 
   const histSvg = hist ? gapHistogramSvg(hist) : '';
   const winsSvg = wins ? sourceWinsSvg(wins) : '';
@@ -160,6 +256,10 @@ ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Li
   ${winsTable}
   <p class="tiny muted">Blend: ${xesc(st.blend_basis ?? '0.75 x input + 0.25 x output, USD per 1M tokens')}. A missing price is "—", never 0.</p>
 </section>
+
+${indexSection}
+
+${moversSection}
 
 <section class="panel" id="gaps">
   <h2>Gap histogram</h2>

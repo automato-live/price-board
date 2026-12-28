@@ -12,9 +12,10 @@ import {
   drawListToSvg, pngFromDrawList, fitText, wrapText, measureWidth, asciiText,
 } from './draw.js';
 
-export const CARD_NAMES = ['overview', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread'];
+export const CARD_NAMES = ['overview', 'index', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread'];
 export const CARD_TITLES = {
   overview: 'The board at a glance',
+  index: 'The daily inference price index',
   gaps: 'Biggest price gaps today',
   diem: 'DIEM staked',
   cheapest: 'Cheapest to run',
@@ -26,6 +27,7 @@ export const CARD_TITLES = {
 };
 const CARD_ALIASES = {
   'summary': 'overview', 'board': 'overview', 'top-gaps': 'gaps', 'price-gaps': 'gaps', 'gaps-spread': 'spread',
+  'daily-index': 'index', 'price-index': 'index', 'inference-index': 'index', 'inference-price-index': 'index',
   'diem-staked': 'diem', 'cheapest-to-run': 'cheapest', 'sellers': 'antseed', 'where-cheapest': 'sources',
   'cache-savings': 'cache', 'caching': 'cache', 'prompt-cache': 'cache', 'model-spread': 'spread',
 };
@@ -200,6 +202,110 @@ function cardGaps(s, at, over = null) {
     });
   }
   return frame({ title: 'Biggest price gaps today', subtitle, accent: C.amber, body, at, foot: 'in/out USD per 1M · blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer', over });
+}
+
+/** The daily inference price index (stored once per UTC day in D1): today's median gap, matched
+ *  models, lowest and median cheapest price, DIEM staked, and on the right the index vs yesterday
+ *  with a sparkline of median gap history when two or more days are stored. */
+function cardIndex(s, at, over = null) {
+  const idx = s.index ?? null;
+  const t = idx?.today ?? null;
+  const d = idx?.delta ?? null;
+  const hist = Array.isArray(idx?.history) ? idx.history : [];
+  const isN = (v) => v !== null && v !== undefined && Number.isFinite(Number(v));
+  const body = [];
+  if (!t) {
+    body.push(
+      T(56, 300, 'no index row yet', 48, { weight: 700, color: C.dim, maxW: W - 112 }),
+      T(56, 350, 'one row is written on the first read of each UTC day', 22, { color: C.dim, maxW: W - 112 }),
+    );
+    return frame({ title: 'Daily inference price index', subtitle: 'one row per UTC day: median gap, matched models, cheapest price', accent: C.amber, body, at, foot: 'median gap = cheapest vs priciest source, blended USD per 1M tokens · a failed read is —, never 0', over });
+  }
+  const gapTxt = isN(t.median_gap_pct) ? pct1(t.median_gap_pct) : '—';
+  const avgTxt = isN(t.avg_gap_pct) ? pct1(t.avg_gap_pct) : '—';
+  body.push(
+    T(56, 286, gapTxt, 78, { weight: 700, color: isN(t.median_gap_pct) ? C.amber : C.dim, maxW: 520 }),
+    T(56, 328, 'median gap, cheapest vs priciest source', 21, { color: C.dim, maxW: 520 }),
+    T(56, 384, `${fmtNum(t.matched, 0)} matched models  ·  avg ${avgTxt}`, 24, { weight: 600, color: C.txt, maxW: 520 }),
+    T(56, 420, `lowest ${money(t.cheapest_blend_usd)}${isN(t.median_cheapest_usd) ? `  ·  median cheapest ${money(t.median_cheapest_usd)}` : ''}`, 19, { color: C.dim, maxW: 540 }),
+    T(56, 452, `DIEM staked ${fmtNum(t.diem_staked, 2)}  ·  ${fmtNum(t.free_rows, 0)} free rows`, 19, { color: C.dim, maxW: 540 }),
+  );
+  // source wins: how often each source was the cheapest for a matched model (a bar + the counts)
+  const SW = [['surplus', 'Surplus'], ['antseed', 'AntSeed'], ['openrouter', 'OpenRouter'], ['venice', 'Venice']];
+  const wins = t.source_wins ?? null;
+  const winRows = SW.map(([k, label], i) => ({ k, label, i, n: isN(wins?.[k]) ? Number(wins[k]) : null }))
+    .filter((r) => r.n !== null)
+    .sort((a, b) => b.n - a.n || a.i - b.i);
+  const winPos = winRows.filter((r) => r.n > 0);
+  const winsTotal = winPos.reduce((a, r) => a + r.n, 0);
+  if (winPos.length) {
+    body.push(T(56, 486, `CHEAPEST SOURCE, ${fmtNum(winsTotal, 0)} MATCHED MODELS`, 16, { color: C.dim, spacing: 1.2, maxW: 540 }));
+    const BAR_X = 56; const BAR_W = 540; const BAR_Y = 498; const BAR_H = 14;
+    body.push(R(BAR_X, BAR_Y, BAR_W, BAR_H, C.panel, { r: 7 }));
+    let x = BAR_X;
+    for (const r of winPos) {
+      const w = Math.max(6, round((r.n / winsTotal) * BAR_W, 1));
+      const ww = Math.min(w, BAR_X + BAR_W - x);
+      if (ww <= 0) break;
+      body.push(R(round(x, 1), BAR_Y, round(ww, 1), BAR_H, SRC[r.k] ?? C.blue, { r: 4, opacity: 0.9 }));
+      x += w;
+    }
+    // the counts: one line when it fits the left column, else two balanced lines
+    const pieces = winRows.map((r) => `${r.label} ${fmtNum(r.n, 0)}`);
+    const oneLine = pieces.join('  ·  ');
+    const winLines = measureWidth(oneLine, 19, { weight: 600 }) <= 540
+      ? [oneLine]
+      : [pieces.slice(0, Math.ceil(pieces.length / 2)).join('  ·  '), pieces.slice(Math.ceil(pieces.length / 2)).join('  ·  ')].filter(Boolean);
+    winLines.slice(0, 2).forEach((line, i) => body.push(T(56, 536 + i * 24, line, 19, { weight: 600, color: C.txt, maxW: 540 })));
+  } else {
+    body.push(
+      T(56, 486, 'CHEAPEST SOURCE', 16, { color: C.dim, spacing: 1.2, maxW: 540 }),
+      T(56, 522, 'not recorded in this index row', 19, { color: C.dim, maxW: 540 }),
+    );
+  }
+  // right panel: index vs yesterday, or an honest first-day note, plus the median gap sparkline
+  body.push(PANEL(612, 196, 532, 268));
+  const sgn = (v, dp, unit = '') => `${Number(v) > 0 ? '+' : ''}${Number(v).toFixed(dp)}${unit}`;
+  const sgnUsd = (v) => `${Number(v) > 0 ? '+' : Number(v) < 0 ? '-' : ''}$${Math.abs(Number(v)).toFixed(4)}`;
+  const rows = [];
+  if (d) {
+    if (isN(d.median_gap_pct)) rows.push({ text: `median gap ${sgn(d.median_gap_pct, 1, ' pts')}`, color: Number(d.median_gap_pct) <= 0 ? C.accent : C.amber });
+    if (isN(d.matched)) rows.push({ text: `matched models ${sgn(d.matched, 0)}`, color: C.txt });
+    if (isN(d.median_cheapest_usd)) rows.push({ text: `median cheapest ${sgnUsd(d.median_cheapest_usd)}`, color: C.txt });
+    if (isN(d.diem_staked)) rows.push({ text: `DIEM staked ${sgn(d.diem_staked, 2)}`, color: C.txt });
+    // the source whose cheapest-wins moved most, signed: "surplus cheapest +3"
+    const wd = SW.map(([k, label]) => ({ k, label, n: isN(d.source_wins?.[k]) ? Number(d.source_wins[k]) : null }))
+      .filter((r) => r.n !== null && r.n !== 0)
+      .sort((a, b) => Math.abs(b.n) - Math.abs(a.n))[0] ?? null;
+    if (wd) rows.push({ text: `${wd.label} cheapest ${sgn(wd.n, 0)}`, color: Number(wd.n) > 0 ? C.accent : C.amber });
+  }
+  if (rows.length) {
+    body.push(T(640, 234, `INDEX VS ${String(d.against_day ?? 'YESTERDAY').toUpperCase()}`, 17, { color: C.dim, spacing: 1.2, maxW: 476 }));
+    rows.slice(0, 5).forEach((r, i) => body.push(T(640, 270 + i * 30, r.text, 21, { weight: 600, color: r.color, maxW: 476 })));
+  } else {
+    body.push(
+      T(640, 234, 'FIRST DAY OF THE INDEX', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+      T(640, 274, 'One row is written per UTC day.', 22, { weight: 600, color: C.txt, maxW: 476 }),
+      T(640, 312, 'The delta and the history line start', 20, { color: C.dim, maxW: 476 }),
+      T(640, 340, 'with the first full day stored.', 20, { color: C.dim, maxW: 476 }),
+    );
+  }
+  const gaps = hist.map((h) => h?.median_gap_pct).map((v) => (isN(v) ? Number(v) : null));
+  const spark = gaps.filter((v) => v !== null).length >= 2 ? sparkItems(gaps, 640, 406, 476, 22, C.amber) : [];
+  if (spark.length) {
+    const first = gaps.find((v) => v !== null);
+    const last = [...gaps].reverse().find((v) => v !== null);
+    body.push(...spark, T(640, 450, `median gap over ${hist.length} stored days: ${pct1(first)} -> ${pct1(last)}`, 16, { color: C.dim2, maxW: 476 }));
+  }
+  return frame({
+    title: 'Daily inference price index',
+    subtitle: `Venice · OpenRouter · AntSeed · Surplus — blended USD per 1M tokens${t.day ? `, ${t.day}` : ''}`,
+    accent: C.amber,
+    body,
+    at,
+    foot: 'median gap = cheapest vs priciest source across matched models · one row per UTC day, stored once · a failed read is —, never 0',
+    over,
+  });
 }
 
 function cardDiem(s, at, over = null) {
@@ -452,7 +558,7 @@ function cardSpread(s, at, row, over = null) {
   });
 }
 
-const RENDER = { overview: cardOverview, gaps: cardGaps, diem: cardDiem, cheapest: cardCheapest, antseed: cardAntseed, surplus: cardSurplus, sources: cardSources, cache: cardCache, spread: cardSpread };
+const RENDER = { overview: cardOverview, index: cardIndex, gaps: cardGaps, diem: cardDiem, cheapest: cardCheapest, antseed: cardAntseed, surplus: cardSurplus, sources: cardSources, cache: cardCache, spread: cardSpread };
 
 /** Card name (or alias, with or without .svg/.png) -> canonical name, or null when unknown. */
 export function resolveCardName(name) {

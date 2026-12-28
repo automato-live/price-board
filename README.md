@@ -1,4 +1,54 @@
-# price-board v5 — live inference prices, an inference-statistics page and embeddable badges
+# price-board v6 — live inference prices, a daily price index, biggest movers, an inference-statistics page and embeddable badges
+
+## What's new in v6
+
+- **Daily inference price index** — one row per UTC day in D1 table
+  `price_index(day PRIMARY KEY, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins,
+  cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models, created_at, updated_at)`.
+  `source_wins` and `total_models` (priced models per source: venice, openrouter, antseed, surplus,
+  surplus_markets, free_rows) are JSON text. The row is written by the same job that stores the daily
+  snapshot (`storeDailySnapshot` → `storePriceIndex`), on the first request of the UTC day, and is
+  **idempotent per day**: `INSERT OR IGNORE` on the day key, and a day that already has a row is
+  never rewritten — only a part the first read could not read (a source or DIEM that was down) is
+  filled in once. `median_gap_pct`/`avg_gap_pct` are across matched models (cheapest vs priciest
+  listed source); `cheapest_blend_usd` is the lowest blended price on the board, `median_cheapest_usd`
+  the median of each matched model's cheapest blend, both USD per 1M tokens; `diem_staked` is counts
+  only. A failed read stays `null`, never 0.
+  Served at **`GET /api/stats` → `index`**: `today` (the live read merged with the stored row),
+  `yesterday` (the last earlier stored day), `delta` (signed change vs yesterday, `null` when either
+  side is missing), `history` (up to 60 stored days, oldest first), `days`, `from_day`, `to_day`.
+  Shown on **`/stats`** as the *Daily price index* panel: tiles for median gap, matched, median
+  cheapest, lowest on the board, source wins, DIEM staked, days stored and models per source, an
+  **index vs yesterday** delta line (`#index-delta`), and an inline SVG **history line chart**
+  (`indexHistorySvg` in `worker/charts.js`: median gap on the left axis in %, matched models on the
+  right), plus the last 10 stored days as a table.
+- **Biggest movers since yesterday** — **`GET /api/movers?n=12`**: the largest price change per 1M
+  tokens on any source (input and output listed separately) between today's snapshot and the last
+  earlier stored UTC day snapshot (the same diff `/api/changes` serves), ranked by |USD change|, ties
+  by |% change|. Each mover: `rank, slug, name, source, field, from, to, delta_usd, abs_delta_usd,
+  pct, dir ('up'|'down'), spot, url`. `count`, `total_changes`, `against_day` and an honest `note`
+  when there is no earlier day. Shown on `/stats` as the *Biggest movers since yesterday* section:
+  direction pill, both prices, the change and the %.
+- **`GET /sitemap.xml`** — home, `/stats`, `/llms.txt` and every `/m/<slug>` model page, absolute
+  URLs from the request origin, `lastmod` = today (UTC), XML-escaped, duplicates dropped.
+- **`index` stat card** — `GET /card/index.svg` / `/card/index.png` (alias `daily-index`,
+  `price-index`, `inference-index`): today's median gap, matched models and avg gap, lowest and
+  median cheapest blended price, DIEM staked, free rows, the **cheapest-source wins** (a stacked
+  bar over the left column plus the counts per source, e.g. `Surplus 82 · AntSeed 58` /
+  `OpenRouter 1 · Venice 0`; a row with no recorded wins says so instead of drawing zeros), and on
+  the right the **index vs yesterday** (median gap, matched, median cheapest, DIEM staked, and the
+  source whose cheapest-wins moved most) or an honest first-day note, plus a median gap sparkline
+  once 2+ days are stored. The card route reads the same `statsFor` result as `/api/stats` and
+  passes `{ ...stats, index }` to `statCardSvg`/`statCardPng`, so the card shows the stored
+  `price_index` row (it used to drop `index` and draw "no index row yet" on every request).
+  `tools/card-index-today.json` renders it from real reads with
+  `node scripts/render-card.mjs --fixture=tools/card-index-today.json --out=card-index-today.png`.
+- **Documented where the API is described** — the generated `/llms.txt` names the daily index and
+  every one of its fields (`index.today`, `index.yesterday`, `index.delta`, `index.history`, the
+  `source_wins` and `total_models` keys), the index stat card, `GET /api/movers` and
+  `GET /sitemap.xml`; the 404 endpoint list in `worker/index.js` lists `/api/movers?n=` and
+  `/sitemap.xml` too, and the smoke test asserts both.
+
 
 What the same model costs on **Venice**, **OpenRouter**, **AntSeed** and **Surplus Intelligence**,
 in USD per 1M tokens, read live from public lists, with on-chain inference statistics (AntSeed
@@ -82,7 +132,7 @@ Deployed as Cloudflare Worker `app-runway` (worker/index.js + public/index.html 
 - **Watchlist**: star a row on the board or on a model page; kept in this browser only, backed by
   `GET /api/watchlist?slugs=a,b,c`.
 - **Stat cards for X** (`GET /card/<name>.svg`, 1200×630 dark SVG, self-contained): `overview`,
-  `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache` (aliases: `summary`/`board`,
+  `index`, `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache` (aliases: `summary`/`board`,
   `top-gaps`, `diem-staked`, `cheapest-to-run`, `sellers`, `where-cheapest`, `cache-savings`). Every
   card carries its read time and sources, and draws a failed read as "unavailable", never 0. All of
   them on one gallery page at `/cards`.
@@ -141,27 +191,30 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/cheapest?n=20` | matched, priced models ranked by cheapest blended price |
 | `GET /api/history?slug=gemini-4-carbon` | price per source per UTC day from snapshots (incl. the surplus spot ask) |
 | `GET /api/watchlist?slugs=a,b,c` | the board rows for a comma-separated slug list, plus `missing` |
-| `GET /api/stats` | on-chain inference stats: `gap_histogram` (5 buckets: `>=99%`, `90-99%`, `75-90%`, `50-75%`, `<50%`, counts add up to `total`), `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, `concentration` = top-1/top-3/top-10 share of 24h settled, organic and TEE counts, sellers read, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats, `spot_stats` = median `live_discount_pct` across matched models, median sellers per spot market, markets count, top discounts), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png`, `cards_page`, `stats_page` and `badges` |
+| `GET /api/stats` | on-chain inference stats: `gap_histogram` (5 buckets: `>=99%`, `90-99%`, `75-90%`, `50-75%`, `<50%`, counts add up to `total`), `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, `concentration` = top-1/top-3/top-10 share of 24h settled, organic and TEE counts, sellers read, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats, `spot_stats` = median `live_discount_pct` across matched models, median sellers per spot market, markets count, top discounts), `index` (v6: `today`, `yesterday`, `delta`, `history` = up to 60 stored days, `days`, `from_day`, `to_day`, `stored_today`; each row: `day`, `median_gap_pct`, `avg_gap_pct`, `matched`, `free_rows`, `source_wins` = `{ venice, openrouter, antseed, surplus, total }`, `cheapest_blend_usd`, `median_cheapest_usd`, `diem_staked`, `total_models` = `{ venice, openrouter, antseed, surplus, surplus_markets, free_rows }`), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png`, `cards_page`, `stats_page` and `badges` |
 | `GET /api/gaps?n=8` | biggest % gaps between the cheapest and priciest priced source, with avg/median gap |
 | `GET /api/sellers?n=10` | AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume |
 | `GET /api/diem` | DIEM supply, staked, share_pct (counts only); `stale: true` + `read_at` when served from the last good read |
 | `GET /api/antseed` | AntSeed network summary |
 | `GET /api/surplus` | Surplus Intelligence read status |
 | `GET /api/board` | everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks, stats) |
+| `GET /api/movers?n=12` | biggest movers since yesterday: largest price change per 1M tokens on any source vs the last stored UTC day snapshot, with from, to, delta_usd, pct, dir (up/down) and a /m/<slug> link (v6) |
 | `GET /api/prices.csv` | the table as CSV (free rows flagged `free=1`, Surplus columns included) |
 | `GET /api/health` | which sources answered |
-| `GET /card/<name>.svg` | a 1200×630 stat-card SVG (`overview`, `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache`, `spread`); unknown name → 404 with the list |
+| `GET /card/<name>.svg` | a 1200×630 stat-card SVG (`overview`, `index`, `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache`, `spread`); `index` renders today's stored `price_index` row (median gap, matched, source wins bar + counts, lowest/median cheapest blend, DIEM staked, delta vs yesterday once a second day exists); unknown name → 404 with the list |
 | `GET /card/<name>.png` | the same card as a PNG (`image/png`, 1200×630, `Cache-Control: public, max-age=600`), rendered from the same draw list — for posting without an image model |
 | `GET /card/spread.png?slug=<slug>` | one model as four bars: the blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price, cheapest marked. No `slug` uses the biggest-gap model; an unknown slug → 404 |
 | `GET /cards` | gallery page with every stat card (SVG + PNG links, spread by slug) |
-| `GET /stats` | server-rendered inference-statistics page (no client script): today's snapshot, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked + staked-over-time line from daily snapshots, Surplus spot discounts, the "what this is and isn't" note, copy-paste badge snippets |
+| `GET /stats` | server-rendered inference-statistics page (no client script): today's snapshot, the daily price index (history chart + index-vs-yesterday delta line), biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked + staked-over-time line from daily snapshots, Surplus spot discounts, the "what this is and isn't" note, copy-paste badge snippets |
 | `GET /badge/site.svg` | shields-style SVG badge: "inference prices" + matched models and median gap (`image/svg+xml`, 10-min cache, CORS `*`) |
 | `GET /badge/<slug>.svg` | shields-style SVG badge for one model: "`<source> cheapest $in/$out`" per 1M tokens; unknown slug → 404 JSON with the site badge hint |
+| `GET /sitemap.xml` | sitemap: home, /stats, /llms.txt and every /m/<slug>, absolute URLs from the request origin, lastmod = today (v6) |
 | `GET /llms.txt` | plain-text description of the board, all endpoints, units, the blend and attribution |
 
 `?fresh=1` bypasses the 10-minute in-memory cache. Cache: 10 minutes per isolate; D1 snapshots: one
 row per UTC day (`snapshots(day PRIMARY KEY, json, created_at)`), written on the first request of the
-day and never rewritten that day. PNG cards are cached in memory per isolate too (keyed by card,
+day and never rewritten that day; and one price index row per UTC day (`price_index`, v6), written by
+that same job and idempotent per day. PNG cards are cached in memory per isolate too (keyed by card,
 slug and the board read they were drawn from), so a repeat hit inside 10 minutes does not re-rasterize.
 
 ## Stat cards: one draw list, two backends (v4)
@@ -271,30 +324,44 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
 - `worker/font5x7.js` — the bundled 5x7 bitmap font (95 printable ASCII glyphs) for PNG text.
 - `tools/card.mjs`, `tools/fixture.json` — offline PNG card renderer + the saved board read it
   draws from; `public/card.png` is the gaps card from that read.
-- `scripts/render-card.mjs`, `tools/card-today.json` — render one card to a PNG from a JSON fixture
-  (text overrides, checks signature + 1200x630 + the right-edge fit); `card-today.png` in the root is
-  the gaps card at 2026-12-28 08:42 UTC from that fixture.
+- `scripts/render-card.mjs`, `tools/card-today.json`, `tools/card-index-today.json` — render one
+  card to a PNG from a JSON fixture (text overrides, checks signature + 1200x630 + the right-edge
+  fit); `card-today.png` in the root is the gaps card at 2026-12-28 08:42 UTC from that fixture, and
+  `card-index-today.png` is the index card from the live read at 2026-12-28 10:03 UTC (median gap
+  74.5%, 141 matched, source wins Surplus 82 / AntSeed 58 / OpenRouter 1 / Venice 0, median cheapest
+  $0.4423, lowest $0.0004, DIEM staked 29,594.36, one index day stored).
 - `worker/index.js` — fetch handlers, upstream reads (5 RPC DIEM chain), D1 (`snapshots` +
-  `diem_last`), routes, the `model_price` tool.
+  `price_index` + `diem_last`), routes (the card route hands `{ ...stats, index }` from one
+  `statsFor` read to `statCardSvg`/`statCardPng`, so `/card/index.*` and `/api/stats` show the same
+  index row), the `model_price` tool.
 - `public/index.html` — the page (one inline script, nothing loaded from outside).
 - `test/lib.test.mjs` — matching, Surplus parsing, free filter, DIEM fallback, page/feed/llms (27).
 - `test/stats.test.mjs` — stats layer, charts, badges and stat cards: AntSeed, gaps, histogram,
   concentration, spot stats, wins, trends, sparks, cache savings, every chart/badge, the `/stats`
-  page renderer, failed reads stay null/unavailable (22).
+  page renderer, failed reads stay null/unavailable, the v6 index card (median gap, matched,
+  source wins bar + counts, median cheapest, delta vs yesterday with the source whose wins moved
+  most, an honest missing-wins state) (31).
 - `test/draw.test.mjs` — the draw list, SVG serializer, bitmap font, PNG signature + IHDR
   (1200×630, 8-bit RGB) + chunk CRCs + Node zlib decode of IDAT + painted pixels, the zlib override
   and stored-block fallback, the spread card, `tools/card.mjs` (incl. `public/card.png`), the SVG/bitmap
-  text fit right-edge rule (1144 with the date, 1150 without) and `scripts/render-card.mjs` (12).
+  text fit right-edge rule (1144 with the date, 1150 without) and `scripts/render-card.mjs` (13),
+  including the index card render from `tools/card-index-today.json` and the root
+  `card-index-today.png` byte for byte.
 - `test/worker.test.mjs` — every route against stubbed upstreams and an in-memory D1, incl. all nine
   `/card/<name>.svg` and `/card/<name>.png` routes, `?slug=` on the spread card, unknown slug 404,
   every PNG inflated with Node's zlib, plus `/stats`, both badge routes, the extended `/api/stats`
-  fields, the model-page badge snippets, the daily DIEM snapshot fill-in and honest failed reads (37).
+  fields, the model-page badge snippets, the daily DIEM snapshot fill-in and honest failed reads,
+  the v6 daily index, movers, sitemap, and the index card rendering today's row instead of its
+  empty state (44).
 - `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states (11).
 - `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
   route answers 200 and the v2/v3/v4/v5 markers are in the bodies (SVG chart, Atom entries, alerts,
   DIEM last-good on RPC failure, free rows split, stats, every stat card, a failed card never 0,
-  `/stats` with inline SVG charts and badge snippets, both badges, extended `/api/stats`).
-  `npm run smoke`.
+  `/stats` with inline SVG charts and badge snippets, both badges, extended `/api/stats`, and the
+  v6 markers: one `price_index` row per day, the index history + delta, `/api/movers`, `/sitemap.xml`,
+  `/stats` with the index panel and the movers section, `/card/index.svg` + `.png` rendering today's
+  index row with its source wins and delta, `llms.txt` documenting the index fields + `/api/movers`
+  + `/sitemap.xml`, and the 404 endpoint list naming both). `npm run smoke`.
 
 ```
 npm test        # lib + stats + draw + worker + page
@@ -317,6 +384,12 @@ npm run card -- gaps public/card.png   # offline PNG card from tools/fixture.jso
   sellers), Google Gemma 3 27B Instruct 99.4%, Qwen 3.8 27B 99.4%, OpenAI GPT OSS 120B 99.3%.
   DIEM 37,694.51 supply / 29,594.35 staked (78.51%); AntSeed 24h settled $11,614.35, 375 sellers,
   425 buyers; Surplus 547 live markets, median live discount 76.1%.
+
+- 2026-12-28 ~10:03Z (v6 index, the read behind `tools/card-index-today.json`): `/stats` and
+  `/api/stats` agree — 141 matched models, median gap 74.5%, avg 71.1%, median cheapest blend
+  $0.4423, lowest blended price $0.0004, source wins Surplus 82 / AntSeed 58 / OpenRouter 1 /
+  Venice 0 of 141, DIEM staked 29,594.36, 50 free rows, one index day stored (2026-12-28, so no
+  delta yet).
 
 Not yet verified in a browser (the sandbox has no network); layout is assumed to hold at 390px.
 The PNG layout was checked by decoding the rasterized scanlines and rendering regions of the

@@ -258,6 +258,7 @@
 <p class="tiny muted">Every stat is a 1200 × 630 card rendered from the same live read, as an SVG and as a <b>PNG</b> (<span class="mono">/card/&lt;name&gt;.png</span>, 10-min cache) — post the PNG without an image model. One model's spread: <span class="mono">/card/spread.png?slug=&lt;slug&gt;</span>. <a href="/cards">all cards on one page →</a></p>
 <div class="gallery">
   <figure><a href="/card/overview.svg"><img src="/card/overview.svg" alt="The board at a glance" loading="lazy" width="1200" height="630"></a><figcaption><b>overview</b> — the board at a glance</figcaption></figure>
+  <figure><a href="/card/index.svg"><img src="/card/index.svg" alt="The daily inference price index" loading="lazy" width="1200" height="630"></a><figcaption><b>index</b> — the daily price index: median gap, matched models, vs yesterday</figcaption></figure>
   <figure><a href="/card/gaps.svg"><img src="/card/gaps.svg" alt="Biggest price gaps today" loading="lazy" width="1200" height="630"></a><figcaption><b>gaps</b> — biggest price gaps</figcaption></figure>
   <figure><a href="/card/diem.svg"><img src="/card/diem.svg" alt="DIEM staked" loading="lazy" width="1200" height="630"></a><figcaption><b>diem</b> — DIEM staked and its trend</figcaption></figure>
   <figure><a href="/card/cheapest.svg"><img src="/card/cheapest.svg" alt="Cheapest to run" loading="lazy" width="1200" height="630"></a><figcaption><b>cheapest</b> — cheapest models to run</figcaption></figure>
@@ -268,14 +269,15 @@
   <figure><a href="/card/spread.svg"><img src="/card/spread.svg" alt="One model, four sources" loading="lazy" width="1200" height="630"></a><figcaption><b>spread</b> — one model, bars for venice / openrouter / antseed / surplus (<span class="mono">?slug=&lt;slug&gt;</span>)</figcaption></figure>
   <figure><a href="/cards"><img src="/card/overview.svg?fresh=1" alt="All stat cards" loading="lazy" width="1200" height="630"></a><figcaption><b>/cards</b> — every card on one page</figcaption></figure>
 </div>
-<p class="tiny muted">By URL, SVG or PNG: <span class="mono">/card/overview.{svg,png}</span> · <span class="mono">/card/gaps.{svg,png}</span> · <span class="mono">/card/diem.{svg,png}</span> · <span class="mono">/card/cheapest.{svg,png}</span> · <span class="mono">/card/antseed.{svg,png}</span> · <span class="mono">/card/surplus.{svg,png}</span> · <span class="mono">/card/sources.{svg,png}</span> · <span class="mono">/card/cache.{svg,png}</span> · <span class="mono">/card/spread.svg?slug=&lt;slug&gt;</span> · <span class="mono">/card/spread.png?slug=&lt;slug&gt;</span></p>
+<p class="tiny muted">By URL, SVG or PNG: <span class="mono">/card/overview.{svg,png}</span> · <span class="mono">/card/index.{svg,png}</span> · <span class="mono">/card/gaps.{svg,png}</span> · <span class="mono">/card/diem.{svg,png}</span> · <span class="mono">/card/cheapest.{svg,png}</span> · <span class="mono">/card/antseed.{svg,png}</span> · <span class="mono">/card/surplus.{svg,png}</span> · <span class="mono">/card/sources.{svg,png}</span> · <span class="mono">/card/cache.{svg,png}</span> · <span class="mono">/card/spread.svg?slug=&lt;slug&gt;</span> · <span class="mono">/card/spread.png?slug=&lt;slug&gt;</span></p>
 
 <h2 id="api">API for agents</h2>
 <div class="panel">
   <p class="tiny muted">No key. JSON, each response stamped with <code>fetched_at</code> and its <code>source</code>. A failed read is <code>null</code>, never <code>0</code>. Every model has a page at <span class="mono">/m/&lt;slug&gt;</span>; changes are also an Atom feed at <span class="mono">/feed.xml</span>. <a href="/llms.txt">/llms.txt</a> describes the whole API.</p>
   <ul class="list" id="api-list">
     <li><span class="mono">GET /api/prices</span><span class="r muted tiny">every priced row: Venice, OpenRouter, AntSeed, Surplus, cheapest, % gap; free rows listed apart</span></li>
-    <li><span class="mono">GET /api/stats</span><span class="r muted tiny">on-chain inference stats: gaps, cheapest, source wins, cache savings, DIEM trend, AntSeed sellers/volumes, Surplus markets</span></li>
+    <li><span class="mono">GET /api/stats</span><span class="r muted tiny">on-chain inference stats: gaps, cheapest, source wins, cache savings, DIEM trend, AntSeed sellers/volumes, Surplus markets, and <code>index</code> — the daily price index stored per UTC day (today, yesterday, delta, 60-day history)</span></li>
+    <li><span class="mono">GET /api/movers?n=12</span><span class="r muted tiny">biggest movers since yesterday: largest price change per 1M tokens on any source, with both prices and direction</span></li>
     <li><span class="mono">GET /api/gaps?n=8</span><span class="r muted tiny">biggest % gaps between cheapest and priciest source</span></li>
     <li><span class="mono">GET /api/sellers?n=10</span><span class="r muted tiny">AntSeed sellers by 24h settled revenue, with share</span></li>
     <li><span class="mono">GET /api/model?slug=gemini-4-carbon</span><span class="r muted tiny">one model + its history</span></li>
@@ -283,6 +285,7 @@
     <li><span class="mono">GET /api/changes</span><span class="r muted tiny">what moved vs the last stored UTC day</span></li>
     <li><span class="mono">GET /api/alerts</span><span class="r muted tiny">the same diff as a flat alert list</span></li>
     <li><span class="mono">GET /feed.xml</span><span class="r muted tiny">Atom 1.0 feed of the day's changes</span></li>
+    <li><span class="mono">GET /sitemap.xml</span><span class="r muted tiny">home, /stats, /llms.txt and every /m/&lt;slug&gt; model page</span></li>
     <li><span class="mono">GET /api/cheapest?n=20</span><span class="r muted tiny">matched, priced models, lowest blended price first</span></li>
     <li><span class="mono">GET /api/history?slug=gemini-4-carbon</span><span class="r muted tiny">price per source by day</span></li>
     <li><span class="mono">GET /api/watchlist?slugs=a,b,c</span><span class="r muted tiny">the rows for a watchlist</span></li>
@@ -290,11 +293,11 @@
     <li><span class="mono">GET /api/antseed</span><span class="r muted tiny">AntSeed network summary, top sellers and trends</span></li>
     <li><span class="mono">GET /api/surplus</span><span class="r muted tiny">Surplus Intelligence status and live-market stats</span></li>
     <li><span class="mono">GET /api/board</span><span class="r muted tiny">everything this page shows, in one call</span></li>
-    <li><span class="mono">GET /card/&lt;name&gt;.svg</span><span class="r muted tiny">stat card SVG: overview, gaps, diem, cheapest, antseed, surplus, sources, cache, spread</span></li>
+    <li><span class="mono">GET /card/&lt;name&gt;.svg</span><span class="r muted tiny">stat card SVG: overview, index, gaps, diem, cheapest, antseed, surplus, sources, cache, spread</span></li>
     <li><span class="mono">GET /card/&lt;name&gt;.png</span><span class="r muted tiny">the same stat card as a PNG (image/png, 1200×630, 10-min cache) — no image model needed</span></li>
     <li><span class="mono">GET /card/spread.png?slug=&lt;slug&gt;</span><span class="r muted tiny">one model as bars: blended price per source, with its in/out price</span></li>
     <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page</span></li>
-    <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
+    <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: daily price index with history chart and vs-yesterday delta, biggest movers, gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
     <li><span class="mono">GET /badge/&lt;slug&gt;.svg</span><span class="r muted tiny">embeddable SVG badge: "&lt;source&gt; cheapest $in/$out"; /badge/site.svg for the board</span></li>
     <li><span class="mono">GET /api/prices.csv</span><span class="r muted tiny">the table as CSV</span></li>
     <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered</span></li>

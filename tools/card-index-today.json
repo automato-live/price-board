@@ -1,0 +1,56 @@
+{
+  "card": "index",
+  "at": "2026-12-28T10:03:00Z",
+  "stats": {
+    "fetched_at": "2026-12-28T10:03:00.000Z",
+    "pricing": {
+      "median_gap_pct": 74.5,
+      "avg_gap_pct": 71.1,
+      "gaps_compared": 141
+    },
+    "counts": {
+      "venice_text_priced": 198,
+      "openrouter_priced": 496,
+      "antseed_models": 416,
+      "surplus_reference_models": 277,
+      "surplus_markets": 551,
+      "matched_any": 141,
+      "free_rows": 50,
+      "paid_rows": 148
+    },
+    "index": {
+      "today": {
+        "day": "2026-12-28",
+        "median_gap_pct": 74.5,
+        "avg_gap_pct": 71.1,
+        "matched": 141,
+        "free_rows": 50,
+        "source_wins": { "venice": 0, "openrouter": 1, "antseed": 58, "surplus": 82, "total": 141 },
+        "cheapest_blend_usd": 0.0004,
+        "median_cheapest_usd": 0.4423,
+        "diem_staked": 29594.36,
+        "total_models": { "venice": 198, "openrouter": 496, "antseed": 416, "surplus": 277, "surplus_markets": 551, "free_rows": 50 }
+      },
+      "yesterday": null,
+      "delta": null,
+      "history": [
+        {
+          "day": "2026-12-28",
+          "median_gap_pct": 74.5,
+          "avg_gap_pct": 71.1,
+          "matched": 141,
+          "free_rows": 50,
+          "source_wins": { "venice": 0, "openrouter": 1, "antseed": 58, "surplus": 82, "total": 141 },
+          "cheapest_blend_usd": 0.0004,
+          "median_cheapest_usd": 0.4423,
+          "diem_staked": 29594.36,
+          "total_models": { "venice": 198, "openrouter": 496, "antseed": 416, "surplus": 277, "surplus_markets": 551, "free_rows": 50 }
+        }
+      ],
+      "days": 1,
+      "from_day": "2026-12-28",
+      "to_day": "2026-12-28",
+      "stored_today": true
+    }
+  }
+}

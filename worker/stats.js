@@ -525,3 +525,174 @@ export function inferenceStats(board, { snaps = null } = {}) {
     },
   };
 }
+
+// ── the daily inference price index (v6) ──
+// One row per UTC day, stored in D1 table price_index on the first request of the day and never
+// rewritten (a part the first read of the day could not read is filled in once). Every number comes
+// from the same rows /api/stats serves; a failed read stays null, never 0.
+
+/** The index row for one board read: median/avg gap across matched models, matched and free row
+ *  counts, which source is cheapest how often, the cheapest and median cheapest blended price
+ *  (USD per 1M tokens), DIEM staked (counts only) and the priced model count per source. */
+export function priceIndex(board, day = null) {
+  const rows = board?.rows ?? [];
+  const d = day ?? (board?.fetched_at ? String(board.fetched_at).slice(0, 10) : null);
+  const paid = paidRows(rows).filter((r) => r && r.free !== true);
+  const matched = paid.filter((r) => r && r.matched && r.cheapest && r.cheapest.blend !== null && r.cheapest.blend !== undefined);
+  const gaps = paid
+    .filter((r) => r && r.matched && typeof r.gap_pct === 'number' && Number.isFinite(r.gap_pct))
+    .map((r) => r.gap_pct);
+  const blends = matched.map((r) => Number(r.cheapest.blend)).filter((b) => Number.isFinite(b));
+  const wins = sourceWins(rows);
+  const c = board?.counts ?? {};
+  const countRows = (k) => paid.filter((r) => r && r[k] && r[k].blend !== null && r[k].blend !== undefined).length;
+  const n = (v, fallback) => {
+    const x = num(v);
+    return x === null ? fallback : Math.round(x);
+  };
+  const free = freeRows(rows).length;
+  const diem = board?.diem;
+  const diemStaked = diem && diem.unavailable !== true && diem.staked !== null && diem.staked !== undefined ? Number(diem.staked) : null;
+  const medGap = median(gaps);
+  const avgGap = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : null;
+  const medCheap = median(blends);
+  return {
+    day: d,
+    median_gap_pct: medGap === null ? null : round(medGap, 1),
+    avg_gap_pct: avgGap === null ? null : round(avgGap, 1),
+    matched: matched.length,
+    free_rows: free,
+    source_wins: {
+      venice: wins.venice ?? 0,
+      openrouter: wins.openrouter ?? 0,
+      antseed: wins.antseed ?? 0,
+      surplus: wins.surplus ?? 0,
+      total: wins.total ?? 0,
+    },
+    cheapest_blend_usd: blends.length ? round(Math.min(...blends), 4) : null,
+    median_cheapest_usd: medCheap === null ? null : round(medCheap, 4),
+    diem_staked: diemStaked,
+    total_models: {
+      venice: n(c.venice_text_priced, rows.length),
+      openrouter: n(c.openrouter_priced, countRows('openrouter')),
+      antseed: n(c.antseed_models, countRows('antseed')),
+      surplus: n(c.surplus_reference_models, countRows('surplus')),
+      surplus_markets: n(c.surplus_markets, null),
+      free_rows: free,
+    },
+  };
+}
+
+/** One index row per UTC day, never rewritten — except to fill in a part the first read of the day
+ *  could not read (a source or the DIEM read that was down). A value already stored stays. */
+export function mergePriceIndex(existing, fresh) {
+  if (!existing) return { changed: Boolean(fresh), row: fresh ? { ...fresh } : null };
+  const row = { ...existing, source_wins: { ...(existing.source_wins ?? {}) }, total_models: { ...(existing.total_models ?? {}) } };
+  if (!fresh) return { changed: false, row };
+  let changed = false;
+  for (const k of ['median_gap_pct', 'avg_gap_pct', 'free_rows', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'matched']) {
+    const cur = row[k];
+    const nv = fresh[k];
+    if (nv === null || nv === undefined) continue;
+    if (k === 'matched') {
+      if (!(Number(cur) > 0) && Number(nv) > 0) { row[k] = nv; changed = true; }
+      continue;
+    }
+    if (cur === null || cur === undefined) { row[k] = nv; changed = true; }
+  }
+  const cw = row.source_wins ?? {};
+  const fw = fresh.source_wins ?? {};
+  if (!(Number(cw.total) > 0) && Number(fw.total) > 0) {
+    row.source_wins = { ...fw };
+    changed = true;
+  }
+  const ft = fresh.total_models ?? {};
+  for (const k of Object.keys(ft)) {
+    const nv = ft[k];
+    if (nv === null || nv === undefined) continue;
+    const cur = row.total_models[k];
+    if (cur === null || cur === undefined || Number(nv) > Number(cur)) {
+      row.total_models[k] = nv;
+      changed = true;
+    }
+  }
+  return { changed, row };
+}
+
+/** Day-over-day change of the index: signed differences, null when either side is missing. */
+export function indexDelta(today, yesterday) {
+  if (!today || !yesterday) return null;
+  const diff = (k, d) => {
+    const a = today[k];
+    const b = yesterday[k];
+    if (a === null || a === undefined || b === null || b === undefined) return null;
+    if (!Number.isFinite(Number(a)) || !Number.isFinite(Number(b))) return null;
+    return round(Number(a) - Number(b), d);
+  };
+  const wins = {};
+  for (const s of ['venice', 'openrouter', 'antseed', 'surplus', 'total']) {
+    const a = today.source_wins?.[s];
+    const b = yesterday.source_wins?.[s];
+    wins[s] = typeof a === 'number' && typeof b === 'number' ? a - b : null;
+  }
+  return {
+    against_day: yesterday.day ?? null,
+    median_gap_pct: diff('median_gap_pct', 1),
+    avg_gap_pct: diff('avg_gap_pct', 1),
+    matched: diff('matched', 0),
+    free_rows: diff('free_rows', 0),
+    cheapest_blend_usd: diff('cheapest_blend_usd', 4),
+    median_cheapest_usd: diff('median_cheapest_usd', 4),
+    diem_staked: diff('diem_staked', 2),
+    source_wins: wins,
+  };
+}
+
+/** Biggest movers since yesterday: the largest price change per 1M tokens on any source, from the
+ *  day's diff (diffSnapshots against the last earlier stored snapshot). Ranked by |USD change| per
+ *  1M tokens, ties by |% change|. Each mover carries both prices and its direction. */
+export function biggestMovers(diff, rows = [], n = 12) {
+  const prices = Array.isArray(diff?.prices) ? diff.prices : [];
+  const names = new Map();
+  for (const r of rows ?? []) if (r && r.slug) names.set(r.slug, r.name ?? r.slug);
+  const all = [];
+  for (const p of prices) {
+    if (!p || !p.slug) continue;
+    const from = num(p.from);
+    const to = num(p.to);
+    if (from === null || to === null || from === to) continue;
+    const delta = round(to - from, 4);
+    if (delta === null) continue;
+    all.push({
+      slug: p.slug,
+      name: names.get(p.slug) ?? p.slug,
+      source: p.source ?? null,
+      field: p.field ?? null,
+      from,
+      to,
+      delta_usd: delta,
+      abs_delta_usd: round(Math.abs(delta), 4),
+      pct: p.pct === null || p.pct === undefined ? null : round(Number(p.pct), 1),
+      dir: delta > 0 ? 'up' : 'down',
+      spot: p.spot === true,
+      url: `/m/${encodeURIComponent(p.slug)}`,
+    });
+  }
+  all.sort((a, b) => b.abs_delta_usd - a.abs_delta_usd
+    || Math.abs(b.pct ?? 0) - Math.abs(a.pct ?? 0)
+    || String(a.slug).localeCompare(String(b.slug))
+    || String(a.source).localeCompare(String(b.source))
+    || String(a.field).localeCompare(String(b.field)));
+  const cap = Math.max(1, Math.min(50, Number(n) || 12));
+  const movers = all.slice(0, cap).map((m, i) => ({ rank: i + 1, ...m }));
+  return {
+    count: movers.length,
+    total_changes: prices.length,
+    ranked_by: 'abs USD change per 1M tokens (input and output listed separately)',
+    against_day: diff?.against_day ?? null,
+    movers,
+    note: movers.length
+      ? null
+      : (diff?.against_day ? 'no comparable price change against the last stored day' : 'no earlier day snapshot is stored yet, so there is nothing to compare against'),
+  };
+}

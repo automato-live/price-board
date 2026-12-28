@@ -1,26 +1,31 @@
-// worker/index.js — the live inference price board (v2).
+// worker/index.js — the live inference price board (v6).
 // Fetches Venice's, OpenRouter's and Surplus Intelligence's public price lists and AntSeed's trusted
 // listings at request time (cached ~10 min in memory, per isolate), reads DIEM supply/staked from
 // Base over 5 public RPCs (last good read kept in D1), stores one snapshot per UTC day in D1
-// (table `snapshots`), and serves the board, per-model pages, an Atom feed and a JSON API for agents.
+// (table `snapshots`) and one daily inference price index row per UTC day (table `price_index`),
+// and serves the board, per-model pages, an Atom feed, a sitemap and a JSON API for agents.
 //
 // Routes:
 //   GET /                          the board (public/index.html)
 //   GET /m/<slug>                  one model, server-rendered, with an inline SVG history chart
-//   GET /stats                     server-rendered inference statistics page with inline SVG charts
+//   GET /stats                     server-rendered inference statistics page: daily price index
+//                                  + history chart + index vs yesterday, biggest movers, inline SVG charts
 //   GET /badge/site.svg            embeddable shields-style site badge
 //   GET /badge/<slug>.svg          embeddable shields-style badge for one model
 //   GET /feed.xml                  Atom 1.0 feed of the day's changes
+//   GET /sitemap.xml               home, /stats, /llms.txt and every /m/<slug>, lastmod = today
 //   GET /llms.txt                  what this board is, its endpoints, units and sources
 //   GET /api/prices                every row: Venice, OpenRouter, AntSeed, Surplus, cheapest, % gap
 //   GET /api/model?slug=<id>       one model, with its history
 //   GET /api/changes               what changed vs the last stored UTC day snapshot
 //   GET /api/alerts                the same diff as JSON, shaped for alerts
+//   GET /api/movers?n=12           biggest movers since yesterday: largest price change per 1M tokens
 //   GET /api/cheapest?n=20         matched, priced models ranked by cheapest blended price
 //   GET /api/history?slug=<id>     price per source by day, from snapshots
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
 //   GET /api/antseed               AntSeed network summary (antseedstats.com, CC BY 4.0)
+//   GET /api/stats                 the on-chain inference statistics + `index` (today + 60-day history)
 //   GET /api/health                what is fresh and what failed
 // Everything JSON carries fetched_at and source. A failed read is null, never 0.
 
@@ -29,11 +34,12 @@ import {
   parseVenice, parseOpenRouter, parseAntSeed, parseSurplusPrices, parseSurplusMarkets,
   buildRows, cheapestList, freeRows, paidRows,
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId,
-  diemWithFallback, modelPageHtml, atomFeed, llmsTxt,
+  diemWithFallback, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
 } from './lib.js';
 import {
   parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers,
   biggestGaps, sourceWins, diemTrend, antseedTrend, historySparks, surplusStats, inferenceStats,
+  priceIndex, mergePriceIndex, indexDelta, biggestMovers,
 } from './stats.js';
 import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
@@ -368,8 +374,137 @@ async function loadSnapshots(env, limit = 60) {
   }
 }
 
+// ── D1: one daily inference price index row per UTC day (table price_index) ──
+// Columns: day (PK), median_gap_pct, avg_gap_pct, matched, free_rows, source_wins (json),
+// cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models (json), created_at, updated_at.
+const PRICE_INDEX_COLS = 'day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models';
+
+async function ensurePriceIndex(env) {
+  if (!env?.DB) return false;
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS price_index (day TEXT PRIMARY KEY, median_gap_pct REAL, avg_gap_pct REAL, matched INTEGER, free_rows INTEGER, source_wins TEXT, cheapest_blend_usd REAL, median_cheapest_usd REAL, diem_staked REAL, total_models TEXT, created_at TEXT NOT NULL, updated_at TEXT)').run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const parseJsonCell = (v, fallback = null) => {
+  if (v === null || v === undefined) return fallback;
+  if (typeof v === 'object') return v;
+  try { return JSON.parse(v); } catch { return fallback; }
+};
+
+/** One D1 price_index row -> the index shape a JSON client sees (json columns parsed, nulls kept). */
+function rowToPriceIndex(r) {
+  if (!r || !r.day) return null;
+  const n = (v) => (v === null || v === undefined ? null : Number(v));
+  return {
+    day: r.day,
+    median_gap_pct: n(r.median_gap_pct),
+    avg_gap_pct: n(r.avg_gap_pct),
+    matched: n(r.matched),
+    free_rows: n(r.free_rows),
+    source_wins: parseJsonCell(r.source_wins, null),
+    cheapest_blend_usd: n(r.cheapest_blend_usd),
+    median_cheapest_usd: n(r.median_cheapest_usd),
+    diem_staked: n(r.diem_staked),
+    total_models: parseJsonCell(r.total_models, null),
+  };
+}
+
+/** Stored index rows, oldest first, at most `limit` days. [] on any failure (never a throw). */
+async function loadPriceIndex(env, limit = 60) {
+  if (!env?.DB) return [];
+  try {
+    await ensurePriceIndex(env);
+    const r = await env.DB.prepare(`SELECT ${PRICE_INDEX_COLS} FROM price_index ORDER BY day DESC LIMIT ?`).bind(limit).all();
+    return (r?.results ?? []).map(rowToPriceIndex).filter(Boolean).reverse();
+  } catch {
+    return [];
+  }
+}
+
+/** Store today's index row once. INSERT OR IGNORE on the day primary key; when the day already has a
+ *  row it is never rewritten, except to fill in a part the first read of the day could not read.
+ *  Idempotent per day: a second call with the same board writes nothing. */
+async function storePriceIndex(env, board) {
+  const day = utcDay();
+  if (!env?.DB) return { stored: false, day, reason: 'no database bound' };
+  if (!(await ensurePriceIndex(env))) return { stored: false, day, reason: 'database unavailable' };
+  const fresh = priceIndex(board, day);
+  try {
+    const existing = await env.DB.prepare(`SELECT ${PRICE_INDEX_COLS} FROM price_index WHERE day = ?`).bind(day).first();
+    if (!existing) {
+      await env.DB.prepare('INSERT OR IGNORE INTO price_index (day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .bind(
+          day, fresh.median_gap_pct, fresh.avg_gap_pct, fresh.matched, fresh.free_rows,
+          JSON.stringify(fresh.source_wins ?? null), fresh.cheapest_blend_usd, fresh.median_cheapest_usd,
+          fresh.diem_staked, JSON.stringify(fresh.total_models ?? null), nowIso(), nowIso(),
+        ).run();
+      return { stored: true, day };
+    }
+    const merged = mergePriceIndex(rowToPriceIndex(existing), fresh);
+    if (!merged.changed || !merged.row) return { stored: false, day, reason: 'already stored today' };
+    const row = merged.row;
+    await env.DB.prepare('UPDATE price_index SET median_gap_pct = ?, avg_gap_pct = ?, matched = ?, free_rows = ?, source_wins = ?, cheapest_blend_usd = ?, median_cheapest_usd = ?, diem_staked = ?, total_models = ?, updated_at = ? WHERE day = ?')
+      .bind(
+        row.median_gap_pct, row.avg_gap_pct, row.matched, row.free_rows,
+        JSON.stringify(row.source_wins ?? null), row.cheapest_blend_usd, row.median_cheapest_usd,
+        row.diem_staked, JSON.stringify(row.total_models ?? null), nowIso(), day,
+      ).run();
+    return { stored: false, updated: true, day };
+  } catch (e) {
+    return { stored: false, day, reason: String(e?.message ?? e).slice(0, 120) };
+  }
+}
+
+/** The index as /api/stats serves it: today's row (the live read merged with the stored row),
+ *  the last earlier stored day, the day-over-day delta and up to 60 stored days, oldest first. */
+async function indexFor(env, board) {
+  const day = utcDay();
+  const live = priceIndex(board, day);
+  const stored = await loadPriceIndex(env, 60);
+  const storedToday = stored.find((r) => r.day === day) ?? null;
+  let today = live;
+  let history = stored;
+  if (storedToday) {
+    const m = mergePriceIndex(storedToday, live);
+    today = { ...(m.row ?? storedToday), day };
+    history = stored.map((r) => (r.day === day ? today : r));
+  } else {
+    history = [...stored, today];
+  }
+  history = history.slice(-60);
+  const prev = history.filter((r) => r.day && r.day < day).slice(-1)[0] ?? null;
+  return {
+    today,
+    yesterday: prev,
+    delta: indexDelta(today, prev),
+    history,
+    days: history.length,
+    from_day: history[0]?.day ?? null,
+    to_day: today.day,
+    stored_today: Boolean(storedToday),
+    source: { index: 'D1 table price_index, one row per UTC day, written on the first request of the day' },
+    note: 'one row per UTC day: median gap (cheapest vs priciest source across matched models), matched count, source wins, median and lowest cheapest blended price (USD per 1M tokens), DIEM staked (counts only), priced model count per source; today is the live read merged with the stored row; a failed read is null, never 0',
+  };
+}
+
 /** Store today's snapshot once (first request of the UTC day). Returns { stored, day }. */
 async function storeDailySnapshot(env, board) {
+  const out = await storeSnapshotOnce(env, board);
+  // the daily price index row is written by the same job, once per UTC day (idempotent per day)
+  try {
+    out.index = await storePriceIndex(env, board);
+  } catch (e) {
+    out.index = { stored: false, day: utcDay(), reason: String(e?.message ?? e).slice(0, 120) };
+  }
+  return out;
+}
+
+/** The snapshot half of storeDailySnapshot: today's snapshot once (first request of the UTC day). */
+async function storeSnapshotOnce(env, board) {
   const day = utcDay();
   if (!env?.DB) return { stored: false, day, reason: 'no database bound' };
   if (!(await ensureSnapshots(env))) return { stored: false, day, reason: 'database unavailable' };
@@ -471,8 +606,9 @@ async function statsFor(env, board) {
   const curSnap = today ?? makeSnapshot(board, day);
   const diff = diffSnapshots(prev, curSnap);
   const stats = inferenceStats(board, { snaps });
+  const index = await indexFor(env, board);
   return {
-    day, snaps, today, prev, diff, stats,
+    day, snaps, today, prev, diff, stats, index,
     diem_series: stats.diem.trend.days,
     antseed_series: stats.antseed.trend.days,
     sparks: historySparks(snaps, board.rows, { days: 14 }),
@@ -525,6 +661,7 @@ async function handleApi(req, env, url, boardIn) {
     const s = await statsFor(env, board);
     return json({
       ...s.stats,
+      index: s.index,
       source: SOURCES,
       cards: CARD_NAMES.map((n) => `/card/${n}.svg`),
       cards_png: CARD_NAMES.map((n) => `/card/${n}.png`),
@@ -532,6 +669,20 @@ async function handleApi(req, env, url, boardIn) {
       cards_page: '/cards',
       stats_page: '/stats',
       badges: { site: '/badge/site.svg', model: '/badge/<slug>.svg' },
+    });
+  }
+  if (p === '/api/movers') {
+    const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 12));
+    const { day, snaps, prev, diff } = await dayDiff(env, board);
+    const m = biggestMovers(diff, board.rows, n);
+    return json({
+      fetched_at,
+      source: { now: SOURCES, snapshots: 'D1 table snapshots, one row per UTC day, written on the first request of the day' },
+      day,
+      against_day: prev?.day ?? null,
+      snapshot_days: snaps.map((s) => s.day),
+      ...m,
+      note: m.note ?? 'ranked by the size of the change in USD per 1M tokens on any source; input and output are listed separately; a Surplus spot ask is a live spot market that varies per offer',
     });
   }
   if (p === '/api/gaps') {
@@ -673,7 +824,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -711,7 +862,9 @@ export default {
       if (cardMatch) {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
-        const { stats } = await statsFor(env, board);
+        const { stats, index } = await statsFor(env, board);
+        // the index card reads s.index (today, yesterday, delta, history), the rest read the board stats
+        const cardStats = { ...stats, index };
         const name = cardMatch[1];
         const format = (cardMatch[2] ?? 'svg').toLowerCase();
         const key = resolveCardName(name);
@@ -741,7 +894,7 @@ export default {
           const hit = pngMem.get(memKey);
           let pngBytes = hit && Date.now() - hit.at < CACHE_MS ? hit.bytes : null;
           if (!pngBytes) {
-            const out = await statCardPng(name, stats, opts);
+            const out = await statCardPng(name, cardStats, opts);
             if (!out) return json({ error: 'no such card', card: name, fetched_at: board.fetched_at, cards_png: CARD_NAMES.map((n) => `/card/${n}.png`) }, 404);
             pngBytes = out.png;
             pngMem.set(memKey, { at: Date.now(), bytes: pngBytes });
@@ -755,7 +908,7 @@ export default {
             },
           });
         }
-        const svg = statCardSvg(name, stats, opts);
+        const svg = statCardSvg(name, cardStats, opts);
         if (!svg) return json({ error: 'no such card', card: name, fetched_at: board.fetched_at, cards: CARD_NAMES.map((n) => `/card/${n}.svg`) }, 404);
         return new Response(svg, {
           headers: {
@@ -786,8 +939,18 @@ export default {
       if (p === '/stats' || p === '/stats/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
-        const { stats } = await statsFor(env, board);
-        return html(statsPageHtml(stats, { origin: url.origin, fetchedAt: board.fetched_at }));
+        const { stats, index, diff, prev, day } = await statsFor(env, board);
+        const movers = biggestMovers(diff, board.rows, 12);
+        return html(statsPageHtml(stats, { origin: url.origin, fetchedAt: board.fetched_at, index, movers, againstDay: prev?.day ?? null, day }));
+      }
+
+      if (p === '/sitemap.xml') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const xml = sitemapXml({ origin: url.origin, day: utcDay(), slugs: (board.rows ?? []).map((r) => r.slug) });
+        return new Response(xml, {
+          headers: { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=600' },
+        });
       }
 
       if (p === '/cards' || p === '/cards/' || p === '/card' || p === '/card/') {

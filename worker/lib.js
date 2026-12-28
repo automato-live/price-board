@@ -44,7 +44,7 @@ export const DIEM = {
 export const MICRO = 1e6;
 
 /** The stat-card names served at /card/<name>.svg and /card/<name>.png. */
-export const CARD_LIST = 'overview, gaps, diem, cheapest, antseed, surplus, sources, cache, spread';
+export const CARD_LIST = 'overview, index, gaps, diem, cheapest, antseed, surplus, sources, cache, spread';
 
 // The one stated assumption behind "cheaper place": one blended price per source.
 export const BLEND = { input: 0.75, output: 0.25 };
@@ -1057,20 +1057,23 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/api/antseed — AntSeed network summary
 - ${base}/api/surplus — Surplus Intelligence read status (reference models, markets, matched)
 - ${base}/api/board — everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks)
-- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), gap_histogram (matched priced models by gap bucket: >=99%, 90-99%, 75-90%, 50-75%, <50%), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend (diem.trend.days), AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list), top sellers by revenue with their share, antseed.concentration (top-1/top-3/top-10 share of 24h settled volume, organic and TEE seller counts, sellers read), Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers) and surplus.spot_stats (median live_discount_pct across matched models, median sellers per spot market, markets count, top discounts)
+- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), gap_histogram (matched priced models by gap bucket: >=99%, 90-99%, 75-90%, 50-75%, <50%), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend (diem.trend.days), AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list), top sellers by revenue with their share, antseed.concentration (top-1/top-3/top-10 share of 24h settled volume, organic and TEE seller counts, sellers read), Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers), surplus.spot_stats (median live_discount_pct across matched models, median sellers per spot market, markets count, top discounts), and index: the daily inference price index stored once per UTC day in D1 table price_index — index.today (the live read merged with the stored row), index.yesterday (the last earlier stored day, or null), index.delta (signed change vs yesterday, null when either side is missing: against_day, median_gap_pct, avg_gap_pct, matched, free_rows, cheapest_blend_usd, median_cheapest_usd, diem_staked, source_wins), index.history (up to 60 stored days, oldest first), index.days, index.from_day, index.to_day, index.stored_today. Each index row: day, median_gap_pct, avg_gap_pct (cheapest vs priciest source across matched models), matched (matched priced models), free_rows (free listings kept apart), source_wins = { venice, openrouter, antseed, surplus, total } (how often each source was cheapest for a matched model), cheapest_blend_usd (lowest blended price on the board), median_cheapest_usd (median of each matched model's cheapest blend), diem_staked (counts only), total_models = { venice, openrouter, antseed, surplus, surplus_markets, free_rows } (models priced per source)
 - ${base}/api/sellers?n=10 — AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume
 - ${base}/api/gaps?n=8 — biggest % gaps between the cheapest and priciest priced source, with avg/median gap
+- ${base}/api/movers?n=12 — biggest movers since yesterday: the largest price change per 1M tokens on any source (input and output separately) against the last stored UTC day snapshot, with from, to, delta_usd, pct and dir (up/down)
 - ${base}/api/prices.csv — the table as CSV
 - ${base}/api/health — which sources answered
 - ${base}/card/<name>.svg — a 1200x630 stat-card SVG rendered from the live read, for posting: ${CARD_LIST}
 - ${base}/card/<name>.png — the same 1200x630 stat card as a PNG (image/png, 10-min cache), for posting without an image model: ${CARD_LIST}
+- ${base}/card/index.svg and ${base}/card/index.png — the daily inference price index card (aliases: daily-index, price-index): today's median gap, matched models, avg gap, lowest and median cheapest blended price, DIEM staked, free rows, the cheapest-source wins (a bar + the counts: Surplus, AntSeed, OpenRouter, Venice), and on the right the index vs yesterday or an honest first-day note, plus a median gap sparkline once 2+ days are stored
 - ${base}/card/spread.png?slug=<slug> — one model as bars: blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price
 - ${base}/cards — every stat card on one gallery page
-- ${base}/stats — server-rendered inference-statistics page (no client script): today's snapshot, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked with a staked-over-time line from daily snapshots, Surplus spot discounts, a "what this is and isn't" note and copy-paste badge snippets
+- ${base}/stats — server-rendered inference-statistics page (no client script): today's snapshot, the daily price index with a history chart and an index-vs-yesterday delta line, biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked with a staked-over-time line from daily snapshots, Surplus spot discounts, a "what this is and isn't" note and copy-paste badge snippets
 - ${base}/badge/site.svg — embeddable shields-style SVG badge: "inference prices" + matched models and median gap; links back to ${base}/
 - ${base}/badge/<slug>.svg — embeddable shields-style SVG badge for one model: "<source> cheapest $in/$out" per 1M tokens; links to /m/<slug>
 - ${base}/m/<slug> — server-rendered page for one model: every source, cheapest, gap, inline SVG history chart, watchlist toggle, badge and copy-paste snippets
 - ${base}/feed.xml — Atom 1.0 feed of the day's changes, entries link to /m/<slug>
+- ${base}/sitemap.xml — sitemap: home, /stats, /llms.txt and every /m/<slug> model page, lastmod = today
 - ${base}/llms.txt — this file
 
 ## Matching
@@ -1086,6 +1089,36 @@ Ids are normalized: strip the vendor prefix (before the last '/'), lowercase, sp
 - DIEM: Base eth_call on 0xF4d97F2da56e8c3098f3a8D538DB630A2606a024, 0x18160ddd (totalSupply) and 0x817b1cd2 (totalStaked)
 
 An AntSeed listing is what a seller advertises, not a sale. Nothing here is investment advice.
+`;
+}
+
+/** /sitemap.xml: home, /stats, /llms.txt and every /m/<slug> model page, absolute URLs from the
+ *  request origin, lastmod = today (the UTC day of the read). Every loc and lastmod is XML-escaped. */
+export function sitemapXml({ origin, day = null, slugs = [] } = {}) {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  const lastmod = String(day ?? new Date().toISOString().slice(0, 10));
+  const urls = [];
+  const add = (path, changefreq, priority) => urls.push({ loc: `${base}${path}`, changefreq, priority });
+  add('/', 'hourly', '1.0');
+  add('/stats', 'daily', '0.9');
+  add('/llms.txt', 'daily', '0.5');
+  const seen = new Set();
+  for (const raw of Array.isArray(slugs) ? slugs : []) {
+    const slug = String(raw ?? '').trim();
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    urls.push({ loc: `${base}/m/${encodeURIComponent(slug)}`, changefreq: 'daily', priority: '0.6' });
+  }
+  const body = urls.map((u) => `  <url>
+    <loc>${xesc(u.loc)}</loc>
+    <lastmod>${xesc(lastmod)}</lastmod>
+    <changefreq>${u.changefreq}</changefreq>
+    <priority>${u.priority}</priority>
+  </url>`).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${body}
+</urlset>
 `;
 }
 

@@ -6,11 +6,13 @@ import {
   parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers, biggestGaps, sourceWins,
   diemTrend, antseedTrend, historySparks, surplusStats, inferenceStats, cacheSavings, fmtNum, fmtUsd,
   gapHistogram, antseedConcentration, surplusSpotStats, GAP_BUCKETS,
+  priceIndex, mergePriceIndex, indexDelta, biggestMovers,
 } from '../worker/stats.js';
 import {
-  gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg,
+  gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg, indexHistorySvg,
   badgeSvg, modelBadge, siteBadge, badgeSnippets, badgePrice, truncate,
 } from '../worker/charts.js';
+import { sitemapXml } from '../worker/lib.js';
 import { statsPageHtml } from '../worker/stats-page.js';
 import { CARD_NAMES, statCardSvg, cardsIndexHtml } from '../worker/cards.js';
 
@@ -586,6 +588,275 @@ test('statsPageHtml: server-rendered from stats, no script, honest on failed rea
   assert.ok(bad.includes('never shown as 0') && bad.includes('empty, not zero'));
   assert.ok(!/\$0(\.00)?\b/.test(bad), 'no $0 for a failed read');
   assert.ok(!/NaN|undefined/.test(bad));
+});
+
+// ── v6: the daily inference price index, biggest movers, the sitemap and the new /stats sections ──
+
+const IDX_BOARD = {
+  fetched_at: '2026-12-28T06:00:00.000Z',
+  counts: { venice_text_priced: 3, openrouter_priced: 3, antseed_models: 2, surplus_reference_models: 2, surplus_markets: 2, matched_any: 2 },
+  diem: { supply: 37694.5, staked: 29594.09, share_pct: 78.51, stale: false },
+  rows: [
+    { slug: 'model-a', name: 'Model A', key: 'modela', matched: true, free: false, gap_pct: 80,
+      cheapest: { source: 'antseed', blend: 0.5, input: 0.4, output: 0.8 },
+      venice: { input: 2, output: 10, blend: 4 }, openrouter: { input: 2, output: 10, blend: 4 }, antseed: { input: 0.4, output: 0.8, blend: 0.5 } },
+    { slug: 'model-b', name: 'Model B', key: 'modelb', matched: true, free: false, gap_pct: 60,
+      cheapest: { source: 'surplus', blend: 0.25, input: 0.2, output: 0.4 },
+      surplus: { input: 0.2, output: 0.4, blend: 0.25, spot: true }, venice: { input: 1, output: 2, blend: 1.25 } },
+    { slug: 'model-c', name: 'Model C', key: 'modelc', matched: false, free: false, gap_pct: null,
+      cheapest: { source: 'venice', blend: 3, input: 2, output: 6 }, venice: { input: 2, output: 6, blend: 3 } },
+    { slug: 'free-d', name: 'Free D', key: 'freed', matched: false, free: true, gap_pct: null },
+  ],
+};
+
+test('priceIndex: one row per UTC day from a board read (gap, matched, free, wins, cheapest, DIEM, per-source counts)', () => {
+  const idx = priceIndex(IDX_BOARD, '2026-12-28');
+  assert.equal(idx.day, '2026-12-28');
+  assert.equal(idx.median_gap_pct, 70);
+  assert.equal(idx.avg_gap_pct, 70);
+  assert.equal(idx.matched, 2);
+  assert.equal(idx.free_rows, 1);
+  assert.deepEqual(idx.source_wins, { venice: 0, openrouter: 0, antseed: 1, surplus: 1, total: 2 });
+  assert.equal(idx.cheapest_blend_usd, 0.25);
+  assert.equal(idx.median_cheapest_usd, 0.375);
+  assert.equal(idx.diem_staked, 29594.09);
+  assert.deepEqual(idx.total_models, { venice: 3, openrouter: 3, antseed: 2, surplus: 2, surplus_markets: 2, free_rows: 1 });
+  // a failed DIEM read is null, never 0; no matched model leaves gaps null, never 0
+  const noDiem = priceIndex({ ...IDX_BOARD, diem: { unavailable: true, reason: 'rpc down' } }, '2026-12-28');
+  assert.equal(noDiem.diem_staked, null);
+  const empty = priceIndex({ fetched_at: '2026-12-28T06:00:00.000Z', rows: [], diem: { unavailable: true } });
+  assert.equal(empty.day, '2026-12-28');
+  assert.equal(empty.median_gap_pct, null);
+  assert.equal(empty.avg_gap_pct, null);
+  assert.equal(empty.matched, 0);
+  assert.equal(empty.cheapest_blend_usd, null);
+  assert.equal(empty.median_cheapest_usd, null);
+  assert.equal(empty.diem_staked, null);
+});
+
+test('mergePriceIndex: a stored day is never rewritten; a missing part is filled in once (idempotent)', () => {
+  const fresh = priceIndex(IDX_BOARD, '2026-12-28');
+  // nothing stored yet: insert the fresh row
+  const first = mergePriceIndex(null, fresh);
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.row, fresh);
+  // the same board again: no change at all
+  const again = mergePriceIndex({ ...fresh }, fresh);
+  assert.equal(again.changed, false);
+  assert.deepEqual(again.row, fresh);
+  // a first read of the day that failed DIEM and had no matched rows: the parts fill in once
+  const partial = {
+    ...fresh, median_gap_pct: null, avg_gap_pct: null, matched: 0, cheapest_blend_usd: null,
+    median_cheapest_usd: null, diem_staked: null,
+    source_wins: { venice: 0, openrouter: 0, antseed: 0, surplus: 0, total: 0 },
+    total_models: { venice: 3, openrouter: 0, antseed: 0, surplus: 0, surplus_markets: 0, free_rows: 1 },
+  };
+  const filled = mergePriceIndex(partial, fresh);
+  assert.equal(filled.changed, true);
+  assert.equal(filled.row.median_gap_pct, 70);
+  assert.equal(filled.row.matched, 2);
+  assert.equal(filled.row.diem_staked, 29594.09);
+  assert.equal(filled.row.cheapest_blend_usd, 0.25);
+  assert.equal(filled.row.source_wins.total, 2);
+  assert.equal(filled.row.total_models.openrouter, 3);
+  // values already stored stay: a stored gap of 71.0 is not replaced by 70
+  const stored = { ...fresh, median_gap_pct: 71 };
+  const kept = mergePriceIndex(stored, fresh);
+  assert.equal(kept.changed, false);
+  assert.equal(kept.row.median_gap_pct, 71);
+  // and after the fill-in, a second pass changes nothing
+  assert.equal(mergePriceIndex({ ...filled.row }, fresh).changed, false);
+});
+
+test('indexDelta: signed day-over-day differences, null when either side is missing', () => {
+  const today = priceIndex(IDX_BOARD, '2026-12-28');
+  const yesterday = { ...today, day: '2026-12-27', median_gap_pct: 75.1, avg_gap_pct: 69, matched: 5, diem_staked: 29500.06, median_cheapest_usd: 0.5, cheapest_blend_usd: 0.5, source_wins: { venice: 1, openrouter: 0, antseed: 3, surplus: 1, total: 5 } };
+  const d = indexDelta(today, yesterday);
+  assert.equal(d.against_day, '2026-12-27');
+  assert.equal(d.median_gap_pct, -5.1);
+  assert.equal(d.avg_gap_pct, 1);
+  assert.equal(d.matched, -3);
+  assert.equal(d.diem_staked, 94.03);
+  assert.equal(d.median_cheapest_usd, -0.125);
+  assert.equal(d.cheapest_blend_usd, -0.25);
+  assert.deepEqual(d.source_wins, { venice: -1, openrouter: 0, antseed: -2, surplus: 0, total: -3 });
+  assert.equal(indexDelta(today, null), null);
+  const gapNull = indexDelta({ ...today, median_gap_pct: null }, yesterday);
+  assert.equal(gapNull.median_gap_pct, null);
+});
+
+test('biggestMovers: largest USD change per 1M tokens first, top n, with both prices and direction', () => {
+  const diff = {
+    against_day: '2026-12-27',
+    prices: [
+      { slug: 'model-a', source: 'venice', field: 'input', from: 2, to: 3, pct: 50, dir: 'up' },
+      { slug: 'model-b', source: 'antseed', field: 'output', from: 4, to: 1, pct: -75, dir: 'down' },
+      { slug: 'model-c', source: 'openrouter', field: 'input', from: 0.5, to: 0.55, pct: 10, dir: 'up' },
+      { slug: 'model-a', source: 'surplus', field: 'output', from: 10, to: 12, pct: 20, dir: 'up', spot: true },
+    ],
+    added: [], removed: [],
+  };
+  const m = biggestMovers(diff, IDX_BOARD.rows, 12);
+  assert.equal(m.count, 4);
+  assert.equal(m.total_changes, 4);
+  assert.equal(m.against_day, '2026-12-27');
+  // ranked by |USD change| per 1M tokens: 4 -> 1 (-$3) first, then 10 -> 12 (+$2), then 2 -> 3 (+$1)
+  assert.equal(m.movers[0].slug, 'model-b');
+  assert.equal(m.movers[0].name, 'Model B');
+  assert.equal(m.movers[0].source, 'antseed');
+  assert.equal(m.movers[0].field, 'output');
+  assert.equal(m.movers[0].from, 4);
+  assert.equal(m.movers[0].to, 1);
+  assert.equal(m.movers[0].delta_usd, -3);
+  assert.equal(m.movers[0].abs_delta_usd, 3);
+  assert.equal(m.movers[0].dir, 'down');
+  assert.equal(m.movers[0].pct, -75);
+  assert.equal(m.movers[0].url, '/m/model-b');
+  assert.equal(m.movers[0].rank, 1);
+  assert.equal(m.movers[1].slug, 'model-a');
+  assert.equal(m.movers[1].source, 'surplus');
+  assert.equal(m.movers[1].spot, true, 'surplus spot is flagged');
+  assert.equal(m.movers[1].delta_usd, 2);
+  assert.equal(m.movers[1].dir, 'up');
+  assert.equal(m.movers[2].slug, 'model-a');
+  assert.equal(m.movers[2].source, 'venice');
+  assert.equal(m.movers[2].field, 'input');
+  assert.equal(m.movers[2].from, 2);
+  assert.equal(m.movers[2].to, 3);
+  assert.equal(m.movers[2].delta_usd, 1);
+  assert.equal(m.movers[2].dir, 'up');
+  assert.equal(m.movers[3].slug, 'model-c');
+  assert.equal(biggestMovers(diff, IDX_BOARD.rows, 2).movers.length, 2, 'n caps the list');
+  // no earlier snapshot: empty, and honest about why
+  const first = biggestMovers(null, IDX_BOARD.rows, 12);
+  assert.equal(first.count, 0);
+  assert.deepEqual(first.movers, []);
+  assert.ok(first.note.includes('no earlier day snapshot'));
+  const noEarlier = biggestMovers({ against_day: null, prices: [] }, IDX_BOARD.rows, 12);
+  assert.equal(noEarlier.count, 0);
+  assert.ok(noEarlier.note.includes('no earlier day snapshot'));
+});
+
+test('indexHistorySvg: a line per day for median gap and matched models, a single day is a point, null is a gap', () => {
+  const two = indexHistorySvg([
+    { day: '2026-12-27', median_gap_pct: 75.1, matched: 138 },
+    { day: '2026-12-28', median_gap_pct: 74.5, matched: 141 },
+  ]);
+  assert.ok(two.startsWith('<svg') && two.endsWith('</svg>'));
+  assert.equal((two.match(/<polyline/g) || []).length, 2, 'one line for the gap, one for matched');
+  assert.ok(two.includes('2026-12-27') && two.includes('2026-12-28'));
+  assert.ok(!/NaN|undefined/.test(two));
+  const one = indexHistorySvg([{ day: '2026-12-28', median_gap_pct: 74.5, matched: 141 }]);
+  assert.equal((one.match(/<polyline/g) || []).length, 0, 'one day draws points, not a line');
+  assert.equal((one.match(/<circle/g) || []).length, 2);
+  const gap = indexHistorySvg([
+    { day: '2026-12-26', median_gap_pct: null, matched: 120 },
+    { day: '2026-12-27', median_gap_pct: 75.1, matched: null },
+    { day: '2026-12-28', median_gap_pct: 74.5, matched: 141 },
+  ]);
+  assert.ok(!/NaN|undefined/.test(gap));
+  assert.ok(gap.includes('<circle'), 'a null value is a gap in the line, never a 0 point');
+  assert.equal(indexHistorySvg([]), '');
+  assert.equal(indexHistorySvg(null), '');
+});
+
+test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, lastmod today', () => {
+  const xml = sitemapXml({ origin: 'https://board.example/', day: '2026-12-28', slugs: ['model-a', 'model-b', 'model-a', 'a&b'] });
+  assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+  assert.ok(xml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">') && xml.trimEnd().endsWith('</urlset>'));
+  for (const loc of ['https://board.example/', 'https://board.example/stats', 'https://board.example/llms.txt', 'https://board.example/m/model-a', 'https://board.example/m/model-b', 'https://board.example/m/a%26b']) {
+    assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
+  }
+  assert.equal((xml.match(/<loc>/g) || []).length, 6, 'duplicate slugs listed once');
+  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 6, 'every url lastmod today');
+  assert.ok(!xml.includes('https://board.example//'), 'no double slash');
+  // no slugs: still home, stats and llms.txt
+  const bare = sitemapXml({ origin: 'https://board.example', day: '2026-12-28', slugs: [] });
+  assert.equal((bare.match(/<loc>/g) || []).length, 3);
+  // default day is today's UTC date
+  const today = new Date().toISOString().slice(0, 10);
+  assert.ok(sitemapXml({ origin: 'https://board.example' }).includes(`<lastmod>${today}</lastmod>`));
+});
+
+test('v6 statsPageHtml: daily price index section (chart + delta line) and biggest movers since yesterday', () => {
+  const today = {
+    day: '2026-12-28', median_gap_pct: 74.5, avg_gap_pct: 71, matched: 141, free_rows: 50,
+    source_wins: { venice: 0, openrouter: 1, antseed: 51, surplus: 89, total: 141 },
+    cheapest_blend_usd: 0.0001, median_cheapest_usd: 0.04, diem_staked: 29594.09,
+    total_models: { venice: 198, openrouter: 496, antseed: 416, surplus: 277, surplus_markets: 549, free_rows: 50 },
+  };
+  const yesterday = { ...today, day: '2026-12-27', median_gap_pct: 75.1, avg_gap_pct: 70.5, matched: 138, diem_staked: 29400, cheapest_blend_usd: 0.0002, median_cheapest_usd: 0.039 };
+  const index = { today, yesterday, delta: indexDelta(today, yesterday), history: [yesterday, today], days: 2, from_day: '2026-12-27', to_day: '2026-12-28' };
+  const movers = biggestMovers({
+    against_day: '2026-12-27',
+    prices: [
+      { slug: 'model-a', source: 'venice', field: 'input', from: 2, to: 3, pct: 50, dir: 'up' },
+      { slug: 'model-b', source: 'antseed', field: 'output', from: 4, to: 1, pct: -75, dir: 'down' },
+    ],
+  }, IDX_BOARD.rows, 12);
+  const page = statsPageHtml(GOOD_STATS, { origin: 'https://board.example', fetchedAt: '2026-12-28T06:00:00.000Z', index, movers });
+  for (const s of ['Daily price index', 'id="index"', 'id="index-delta"', 'Index vs 2026-12-27', 'median gap -0.6 pts', 'matched +3', 'median cheapest +$0.001', 'DIEM staked +194.09', 'lowest -$0.0001', 'Index history', 'Biggest movers since yesterday', 'id="movers"', 'model-a', 'Model A', 'up', 'down', '+$1.00', '-$3.00', 'spot']) {
+    assert.ok(page.includes(s), `stats page has: ${s}`);
+  }
+  assert.equal((page.match(/<polyline/g) || []).length >= 2, true, 'the index history chart draws its lines');
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'pre', 'span', 'header', 'footer']) {
+    const open = (page.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (page.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `${t} balances`);
+  }
+  assert.ok(!/NaN|undefined/.test(page));
+  // first day of the index: no delta, and the movers section says why it is empty
+  const firstDay = statsPageHtml(GOOD_STATS, { origin: 'https://board.example', index: { today, yesterday: null, delta: null, history: [today], days: 1, from_day: '2026-12-28' }, movers: biggestMovers(null, IDX_BOARD.rows, 12) });
+  assert.ok(firstDay.includes('no earlier day is stored yet'));
+  assert.ok(firstDay.includes('no earlier day snapshot'));
+  assert.ok(!/NaN|undefined/.test(firstDay));
+  // a stored day with a failed read shows an em dash, never 0
+  const partial = statsPageHtml(GOOD_STATS, { index: { today: { ...today, median_gap_pct: null, diem_staked: null, median_cheapest_usd: null }, yesterday: null, delta: null, history: [{ ...today, median_gap_pct: null, diem_staked: null, median_cheapest_usd: null }], days: 1 } });
+  assert.ok(partial.includes('Index: median gap') && partial.includes('—'));
+  assert.ok(partial.includes('<div class="k">DIEM staked</div><div class="v">—</div>'), 'a null DIEM staked is an em dash, never 0');
+  assert.ok(!/\$0\.00\b/.test(partial), 'no $0.00 for a failed read');
+  assert.ok(!/NaN|undefined/.test(partial));
+});
+
+test('v6 index card: median gap and matched models, first-day note, then the delta and a sparkline once a second day is stored', () => {
+  assert.ok(CARD_NAMES.includes('index'), 'index is a card name');
+  const base = { fetched_at: '2026-12-28T09:46:00.000Z' };
+  assert.ok(statCardSvg('index', base).includes('no index row yet'), 'no index: says so, never 0');
+  const today = { day: '2026-12-28', median_gap_pct: 74.5, avg_gap_pct: 70.5, matched: 141, free_rows: 50, cheapest_blend_usd: 0.0005, median_cheapest_usd: null, diem_staked: 29594.35 };
+  const first = statCardSvg('index', { ...base, index: { today, yesterday: null, delta: null, history: [today], days: 1 } }, { at: '2026-12-28T09:46:00.000Z' });
+  for (const s of ['Daily inference price index', '74.5%', '141 matched models', 'avg 70.5%', 'lowest $0.0005', 'DIEM staked 29,594.35', 'FIRST DAY OF THE INDEX']) assert.ok(first.includes(s), `index card has ${s}`);
+  assert.ok(!/NaN|undefined/.test(first));
+  const y = { ...today, day: '2026-12-27', median_gap_pct: 75.1 };
+  const withHist = statCardSvg('index', { ...base, index: { today, yesterday: y, delta: indexDelta(today, y), history: [y, today], days: 2 } }, { at: '2026-12-28T09:46:00.000Z' });
+  for (const s of ['INDEX VS 2026-12-27', 'median gap -0.6 pts', 'matched models 0', 'median gap over 2 stored days']) assert.ok(withHist.includes(s), `index card with history has ${s}`);
+  assert.ok(withHist.includes('<polyline'), 'a sparkline is drawn when 2+ days are stored');
+  assert.ok(!/NaN|undefined/.test(withHist));
+  const alias = { ...base, index: { today, yesterday: null, delta: null, history: [today] } };
+  assert.equal(statCardSvg('daily-index', alias), statCardSvg('index', alias), 'daily-index is an alias');
+});
+
+test('v6 index card: source wins (a bar and the counts), the median cheapest blend, and the source whose wins moved most', () => {
+  const base = { fetched_at: '2026-12-28T10:03:00.000Z' };
+  const today = {
+    day: '2026-12-28', median_gap_pct: 74.5, avg_gap_pct: 71.1, matched: 141, free_rows: 50,
+    source_wins: { venice: 0, openrouter: 1, antseed: 58, surplus: 82, total: 141 },
+    cheapest_blend_usd: 0.0004, median_cheapest_usd: 0.4423, diem_staked: 29594.36,
+  };
+  const first = statCardSvg('index', { ...base, index: { today, yesterday: null, delta: null, history: [today], days: 1 } }, { at: base.fetched_at });
+  for (const s of ['74.5%', '141 matched models', 'lowest $0.0004', 'median cheapest $0.4423', 'DIEM staked 29,594.36', 'CHEAPEST SOURCE, 141 MATCHED MODELS', 'Surplus 82', 'AntSeed 58', 'OpenRouter 1', 'Venice 0', 'FIRST DAY OF THE INDEX']) {
+    assert.ok(first.includes(s), `index card has ${s}`);
+  }
+  assert.ok(!first.includes('no index row yet'), 'a stored row is never drawn as the empty state');
+  assert.ok(!/NaN|undefined/.test(first));
+  // yesterday: surplus won 3 fewer, antseed 3 more -> the largest move is shown signed
+  const y = { ...today, day: '2026-12-27', source_wins: { venice: 0, openrouter: 1, antseed: 55, surplus: 85, total: 141 } };
+  const withDelta = statCardSvg('index', { ...base, index: { today, yesterday: y, delta: indexDelta(today, y), history: [y, today], days: 2 } }, { at: base.fetched_at });
+  for (const s of ['INDEX VS 2026-12-27', 'Surplus cheapest -3', 'median gap 0.0 pts', 'median gap over 2 stored days']) assert.ok(withDelta.includes(s), `index card delta has ${s}`);
+  assert.ok(!/NaN|undefined/.test(withDelta));
+  // an index row with no recorded wins says so, never 0 Surplus / 0 AntSeed
+  const noWins = statCardSvg('index', { ...base, index: { today: { ...today, source_wins: null }, yesterday: null, delta: null, history: [] } }, { at: base.fetched_at });
+  assert.ok(noWins.includes('not recorded in this index row'), 'missing source wins is said, not drawn as zeros');
+  assert.ok(!/Surplus 0|AntSeed 0/.test(noWins));
 });
 
 console.log(`\n${passed} stats tests passed${process.exitCode ? ' (with failures)' : ''}`);
