@@ -1,0 +1,16 @@
+{
+  "name": "model_price",
+  "description": "What one AI model costs on Venice, OpenRouter and AntSeed in USD per 1M tokens, read live from each public price list: input and output per source, the cheapest source, the % gap between cheapest and priciest, the blended price (0.75 x input + 0.25 x output), plus DIEM supply and staked. Returns JSON with fetched_at and its sources. Give a model slug such as gemini-4-carbon, qwen4-max or openai-gpt-6-astra; a Venice id or an OpenRouter id (google/gemini-4-carbon) also resolves.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "slug": {
+        "type": "string",
+        "description": "model slug, e.g. gemini-4-carbon (Venice id or OpenRouter id like google/gemini-4-carbon also work)"
+      }
+    },
+    "required": ["slug"]
+  },
+  "app": "price-board",
+  "price": 0.01
+}

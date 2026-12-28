@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inference price board — Venice vs OpenRouter vs AntSeed</title>
+<meta name="description" content="What the same model costs on Venice, OpenRouter and AntSeed. USD per 1M tokens, read live from public lists, with history and an API for agents.">
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161b22; --panel2:#1c232c; --line:#2a3340; --txt:#e6edf3; --dim:#93a1b1; --dim2:#6b7a8c;
+    --accent:#7ee787; --accent2:#79c0ff; --warn:#f0b86e; --bad:#ff7b72; --v:#c9a3ff; --o:#79c0ff; --a:#7ee787;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);font:15px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  body{padding:14px 12px 40px;max-width:1040px;margin:0 auto;-webkit-text-size-adjust:100%}
+  h1{font-size:22px;line-height:1.2;margin:2px 0 4px;letter-spacing:-.01em}
+  h2{font-size:16px;margin:26px 0 8px;letter-spacing:-.005em}
+  h3{font-size:14px;margin:14px 0 6px}
+  p{margin:6px 0}
+  a{color:var(--accent2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .sub{color:var(--dim);font-size:13px;margin:0 0 10px}
+  .stamp{font-size:12px;color:var(--dim);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:10px 0 0}
+  .stamp b{color:var(--txt);font-weight:600}
+  .cards{display:grid;grid-template-columns:1fr;gap:10px;margin:12px 0 0}
+  @media(min-width:560px){.cards{grid-template-columns:repeat(3,1fr)}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px}
+  .card .k{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+  .card .v{font-size:24px;font-weight:650;letter-spacing:-.02em;margin:4px 0 2px;font-variant-numeric:tabular-nums}
+  .card .n{font-size:12px;color:var(--dim)}
+  .card .v.small{font-size:19px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px}
+  .muted{color:var(--dim)}
+  .tiny{font-size:12px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+  .pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11.5px;border:1px solid var(--line);background:var(--panel2);color:var(--dim);white-space:nowrap}
+  .pill.v{color:var(--v);border-color:#4b3d6b}
+  .pill.o{color:var(--o);border-color:#2b4a63}
+  .pill.a{color:var(--a);border-color:#2c5237}
+  .pill.warn{color:var(--warn);border-color:#5a4526}
+  .pill.bad{color:var(--bad);border-color:#5c2f2c}
+  .pill.ok{color:var(--accent);border-color:#2c5237}
+  .controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+  input[type=search]{flex:1 1 200px;min-width:0;background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:9px 10px;font-size:15px}
+  input[type=search]:focus{outline:2px solid #2f5d8a;outline-offset:1px}
+  select{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:9px 8px;font-size:14px}
+  .scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid var(--line);border-radius:10px;margin-top:8px}
+  table{border-collapse:collapse;width:100%;min-width:720px;font-size:13px}
+  th,td{padding:8px 9px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap;font-variant-numeric:tabular-nums}
+  th{position:sticky;top:0;background:var(--panel2);color:var(--dim);font-weight:600;font-size:12px;cursor:pointer;user-select:none;z-index:1}
+  th.left,td.left{text-align:left}
+  th:hover{color:var(--txt)}
+  th .arrow{opacity:.55;font-size:10px;margin-left:3px}
+  tbody tr{cursor:pointer}
+  tbody tr:hover{background:#1b222b}
+  tbody tr.sel{background:#1e2a36}
+  td.name{max-width:230px;overflow:hidden;text-overflow:ellipsis}
+  td.name .id{display:block;color:var(--dim2);font-size:11px;font-family:ui-monospace,Menlo,Consolas,monospace}
+  .num{font-variant-numeric:tabular-nums}
+  .cheap-v{color:var(--v)} .cheap-o{color:var(--o)} .cheap-a{color:var(--a)}
+  .up{color:var(--bad)} .down{color:var(--accent)}
+  .empty{color:var(--dim);font-size:13px;padding:10px 2px}
+  .list{list-style:none;margin:6px 0 0;padding:0}
+  .list li{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px solid var(--line);font-size:13.5px}
+  .list li:last-child{border-bottom:0}
+  .list .r{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+  .chartwrap{margin-top:8px;overflow-x:auto}
+  svg.chart{display:block;width:100%;min-width:300px;height:auto}
+  .legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin-top:4px}
+  .legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;background:var(--panel2);padding:1px 5px;border-radius:5px}
+  pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:10px;overflow-x:auto;font-size:12px;margin:8px 0}
+  footer{margin-top:30px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}
+  footer p{margin:5px 0}
+  .rowbtns{display:flex;gap:6px;flex-wrap:wrap}
+  button.tab{background:var(--panel2);border:1px solid var(--line);color:var(--dim);border-radius:8px;padding:7px 10px;font-size:13px;cursor:pointer}
+  button.tab.on{color:var(--txt);border-color:#3a4a5d;background:#20303f}
+</style>
+</head>
+<body>
+<header>
+  <h1>Inference price board</h1>
+  <p class="sub">What the same model costs on Venice, OpenRouter and AntSeed. USD per 1M tokens, read live from public lists.</p>
+  <div class="stamp" id="stamp">loading…</div>
+</header>
+
+<section class="cards" aria-label="headline numbers">
+  <div class="card">
+    <div class="k">Models compared</div>
+    <div class="v" id="c-models">—</div>
+    <div class="n" id="c-models-n">…</div>
+  </div>
+  <div class="card">
+    <div class="k">Biggest gap today</div>
+    <div class="v small" id="c-gap">—</div>
+    <div class="n" id="c-gap-n">…</div>
+  </div>
+  <div class="card">
+    <div class="k">DIEM staked (counts only)</div>
+    <div class="v" id="c-diem">—</div>
+    <div class="n" id="c-diem-n">…</div>
+  </div>
+</section>
+
+<h2>Cheapest to run</h2>
+<p class="tiny muted" id="cheap-note">Blended price = 0.75 × input + 0.25 × output. The cheapest source for each matched model, lowest first.</p>
+<div class="panel" style="margin-top:6px"><ol class="list" id="cheap-list"><li class="empty">loading…</li></ol></div>
+
+<h2>What changed today</h2>
+<div class="panel" id="changes"><p class="empty">loading…</p></div>
+
+<h2>All matched models</h2>
+<div class="controls">
+  <input type="search" id="q" placeholder="Search a model, e.g. gemini, qwen, claude" autocomplete="off" aria-label="Search models">
+  <select id="filter" aria-label="Filter">
+    <option value="all">All rows</option>
+    <option value="matched">Matched (OpenRouter or AntSeed)</option>
+    <option value="cheaper-venice">Venice cheaper than OpenRouter</option>
+    <option value="cheaper-openrouter">OpenRouter cheaper than Venice</option>
+    <option value="cheaper-antseed">AntSeed cheaper than both</option>
+  </select>
+</div>
+<div class="scroll" id="table-wrap">
+  <table id="tbl">
+    <thead>
+      <tr>
+        <th class="left" data-sort="name">Model<span class="arrow">↕</span></th>
+        <th data-sort="vin">Venice in<span class="arrow">↕</span></th>
+        <th data-sort="vout">Venice out<span class="arrow">↕</span></th>
+        <th data-sort="oin">OpenRouter in<span class="arrow">↕</span></th>
+        <th data-sort="oout">OpenRouter out<span class="arrow">↕</span></th>
+        <th data-sort="ain">AntSeed in<span class="arrow">↕</span></th>
+        <th data-sort="aout">AntSeed out<span class="arrow">↕</span></th>
+        <th data-sort="cheap">Cheapest<span class="arrow">↕</span></th>
+        <th data-sort="gap">% gap<span class="arrow">↕</span></th>
+      </tr>
+    </thead>
+    <tbody id="tbody"><tr><td class="left" colspan="9" class="empty">loading…</td></tr></tbody>
+  </table>
+</div>
+<p class="tiny muted" id="table-note" style="margin-top:6px"></p>
+
+<h2 id="model-title">Price history</h2>
+<p class="tiny muted" id="model-note">Tap a row to see its price per source by day, from stored daily snapshots.</p>
+<div class="panel" id="model-panel"><p class="empty">No model selected yet. History starts the first UTC day the board is requested.</p></div>
+
+<h2>DIEM staked</h2>
+<div class="panel" id="diem-panel"><p class="empty">loading…</p></div>
+
+<h2>AntSeed</h2>
+<div class="panel" id="antseed-panel"><p class="empty">loading…</p></div>
+
+<h2>API for agents</h2>
+<div class="panel">
+  <p class="tiny muted">No key. JSON, each response stamped with <code>fetched_at</code> and its <code>source</code>. A failed read is <code>null</code>, never <code>0</code>.</p>
+  <ul class="list" id="api-list">
+    <li><span class="mono">GET /api/prices</span><span class="r muted tiny">every row: Venice, OpenRouter, AntSeed, cheapest, % gap</span></li>
+    <li><span class="mono">GET /api/model?slug=gemini-4-carbon</span><span class="r muted tiny">one model + its history</span></li>
+    <li><span class="mono">GET /api/changes</span><span class="r muted tiny">what moved vs the last stored UTC day</span></li>
+    <li><span class="mono">GET /api/cheapest?n=20</span><span class="r muted tiny">matched models, lowest blended price first</span></li>
+    <li><span class="mono">GET /api/history?slug=gemini-4-carbon</span><span class="r muted tiny">price per source by day</span></li>
+    <li><span class="mono">GET /api/diem</span><span class="r muted tiny">DIEM supply and staked, counts only</span></li>
+    <li><span class="mono">GET /api/antseed</span><span class="r muted tiny">AntSeed network summary</span></li>
+    <li><span class="mono">GET /api/board</span><span class="r muted tiny">everything this page shows, in one call</span></li>
+    <li><span class="mono">GET /api/prices.csv</span><span class="r muted tiny">the table as CSV</span></li>
+    <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered</span></li>
+  </ul>
+<pre>curl -s "$(location.origin)/api/model?slug=gemini-4-carbon"</pre>
+</div>
+
+<footer id="foot">
+  <p id="foot-src">Sources: loading…</p>
+  <p>Blended price = 0.75 × input + 0.25 × output, USD per 1M tokens. Input-only and output-only prices are both shown in the table; the blend is one stated assumption, so a different mix moves the winner.</p>
+  <p>An AntSeed listing is what a seller advertises, not a sale. AntSeed prices via antseedstats.com (CC BY 4.0). DIEM is shown as supply and staked counts only, never a price. Nothing here is investment advice.</p>
+</footer>
+
+<script>
+(function(){
+  'use strict';
+  var state = { board: null, sort: 'gap', dir: -1, q: '', filter: 'all', selected: null, rows: [] };
+
+  function $(id){ return document.getElementById(id); }
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
+  function fmt(n, d){
+    if (n === null || n === undefined || !isFinite(n)) return '—';
+    d = d === undefined ? (Math.abs(n) < 0.1 ? 4 : Math.abs(n) < 10 ? 3 : 2) : d;
+    var s = Number(n).toFixed(d);
+    if (s.indexOf('.') >= 0) s = s.replace(/0+$/, '').replace(/\.$/, '');
+    return s;
+  }
+  function money(n){ if (n === null || n === undefined || !isFinite(n)) return '—'; return '$' + fmt(n); }
+  function usd2(n){
+    if (n === null || n === undefined || !isFinite(Number(n))) return '—';
+    var v = Number(n);
+    return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function when(iso){
+    if (!iso) return 'unknown time';
+    var d = new Date(iso);
+    if (isNaN(d)) return String(iso);
+    return d.toISOString().slice(0,16).replace('T',' ') + ' UTC';
+  }
+  function get(url){
+    return fetch(url, { headers: { accept: 'application/json' } }).then(function(r){
+      if (!r.ok) return r.json().then(function(j){ throw new Error(j && j.error ? j.error : ('HTTP ' + r.status)); });
+      return r.json();
+    });
+  }
+
+  function renderStamp(b){
+    var src = b.source || {};
+    var errs = Object.keys(b.errors || {});
+    var html = '<b>Data as of ' + esc(when(b.fetched_at)) + '</b> · re-read at most every ' + Math.round((b.cache_seconds || 600) / 60) + ' min';
+    html += '<br>Venice: <a href="https://api.venice.ai/api/v1/models" rel="nofollow">api.venice.ai/api/v1/models</a> · OpenRouter: <a href="https://openrouter.ai/api/v1/models" rel="nofollow">openrouter.ai/api/v1/models</a>';
+    html += ' · AntSeed: <a href="https://antseedstats.com" rel="nofollow">antseedstats.com</a> · DIEM: Base eth_call';
+    if (errs.length) html += '<br><span class="pill bad">read failed: ' + esc(errs.join(', ')) + '</span>';
+    $('stamp').innerHTML = html;
+  }
+
+  function renderCards(b){
+    var c = b.counts || {};
+    $('c-models').textContent = (c.matched_any != null ? c.matched_any : '—');
+    $('c-models-n').textContent = (c.matched_openrouter != null ? c.matched_openrouter : '—') + ' on OpenRouter, ' + (c.matched_antseed != null ? c.matched_antseed : '—') + ' on AntSeed, of ' + (c.venice_text_priced != null ? c.venice_text_priced : '—') + ' priced Venice text models';
+
+    var rows = (b.rows || []).filter(function(r){ return r.gap_pct != null && r.priciest && r.cheapest && r.priciest.blend > 0; });
+    rows.sort(function(x, y){ return (y.gap_pct - x.gap_pct); });
+    var top = rows[0];
+    if (top) {
+      $('c-gap').textContent = fmt(top.gap_pct, 1) + '%';
+      $('c-gap').className = 'v small';
+      $('c-gap-n').innerHTML = esc(top.name) + ': ' + esc(top.cheapest.source) + ' ' + money(top.cheapest.blend) + ' vs ' + esc(top.priciest.source) + ' ' + money(top.priciest.blend) + ' blended';
+    } else {
+      $('c-gap').textContent = '—';
+      $('c-gap-n').textContent = 'no matched model with two priced sources yet';
+    }
+
+    var d = b.diem || {};
+    if (d.unavailable) {
+      $('c-diem').textContent = 'unavailable';
+      $('c-diem').className = 'v small';
+      $('c-diem-n').textContent = 'Base read failed at ' + when(d.fetched_at) + ' — shown as unavailable, never zero';
+    } else {
+      $('c-diem').textContent = fmt(d.staked, 0) + ' / ' + fmt(d.supply, 0);
+      $('c-diem-n').textContent = 'staked / supply, ' + fmt(d.share_pct, 1) + '% staked · read ' + when(d.fetched_at);
+    }
+  }
+
+  function renderCheapest(b){
+    var list = b.cheapest || [];
+    if (!list.length) { $('cheap-list').innerHTML = '<li class="empty">No matched model has a price on two sources yet.</li>'; return; }
+    var html = '';
+    for (var i = 0; i < Math.min(list.length, 12); i++) {
+      var r = list[i];
+      var pill = r.source === 'venice' ? 'v' : r.source === 'openrouter' ? 'o' : 'a';
+      html += '<li data-slug="' + esc(r.slug) + '"><span>' + r.rank + '. ' + esc(r.name) +
+        ' <span class="pill ' + pill + '">' + esc(r.source) + '</span></span>' +
+        '<span class="r">' + money(r.input) + ' in / ' + money(r.output) + ' out<br><span class="tiny muted">blended ' + money(r.blend) +
+        (r.venice ? ' · Venice ' + money(r.venice.input) + '/' + money(r.venice.output) : '') +
+        (r.openrouter ? ' · OR ' + money(r.openrouter.input) + '/' + money(r.openrouter.output) : '') +
+        (r.antseed ? ' · AntSeed ' + money(r.antseed.input) + '/' + money(r.antseed.output) + ' (' + esc(r.antseed.seller) + ')' : '') +
+        '</span></span></li>';
+    }
+    $('cheap-list').innerHTML = html;
+    Array.prototype.forEach.call($('cheap-list').querySelectorAll('li[data-slug]'), function(li){
+      li.style.cursor = 'pointer';
+      li.addEventListener('click', function(){ selectModel(li.getAttribute('data-slug')); });
+    });
+  }
+
+  function renderChanges(b){
+    var ch = b.changes || {};
+    var html = '';
+    var against = b.changes_against;
+    html += '<p class="tiny muted">Compared with the last stored UTC-day snapshot: ' +
+      (against ? '<b>' + esc(against) + '</b>' : 'none stored before today') +
+      '. Snapshot days stored: ' + ((b.snapshot_days || []).length ? esc((b.snapshot_days || []).join(', ')) : 'today only') + '.</p>';
+
+    var prices = ch.prices || [];
+    if (prices.length) {
+      html += '<h3>Price moves</h3><ul class="list">';
+      for (var i = 0; i < Math.min(prices.length, 16); i++) {
+        var p = prices[i];
+        var dir = p.dir === 'up' ? 'up' : 'down';
+        html += '<li><span>' + esc(p.slug) + ' <span class="pill">' + esc(p.source) + '</span> ' + esc(p.field) + '</span>' +
+          '<span class="r ' + dir + '">' + money(p.from) + ' → ' + money(p.to) + (p.pct != null ? ' (' + (p.pct > 0 ? '+' : '') + fmt(p.pct, 1) + '%)' : '') + '</span></li>';
+      }
+      html += '</ul>';
+    } else {
+      html += '<p class="empty">' + (against ? 'No price changed since ' + esc(against) + '.' : 'No earlier snapshot yet: the first diff appears on the next UTC day.') + '</p>';
+    }
+    var added = ch.added || [], removed = ch.removed || [];
+    if (added.length) html += '<p class="tiny"><span class="pill ok">added</span> ' + esc(added.slice(0, 20).join(', ')) + (added.length > 20 ? ' +' + (added.length - 20) + ' more' : '') + '</p>';
+    if (removed.length) html += '<p class="tiny"><span class="pill warn">removed</span> ' + esc(removed.slice(0, 20).join(', ')) + (removed.length > 20 ? ' +' + (removed.length - 20) + ' more' : '') + '</p>';
+
+    if (ch.diem) {
+      var d = ch.diem;
+      html += '<h3>DIEM</h3><p class="tiny">supply ' + fmt(d.supply_from, 0) + ' → ' + fmt(d.supply_to, 0) + ' (' + (d.supply_delta > 0 ? '+' : '') + fmt(d.supply_delta, 2) + ') · staked ' +
+        fmt(d.staked_from, 0) + ' → ' + fmt(d.staked_to, 0) + ' (' + (d.staked_delta > 0 ? '+' : '') + fmt(d.staked_delta, 2) + ') · ' + fmt(d.share_pct_to, 1) + '% staked</p>';
+    }
+    if (ch.antseed) {
+      var a = ch.antseed;
+      html += '<h3>AntSeed</h3><p class="tiny">sellers ' + (a.sellers_from == null ? '—' : a.sellers_from) + ' → ' + (a.sellers_to == null ? '—' : a.sellers_to) +
+        (a.sellers_delta != null ? ' (' + (a.sellers_delta > 0 ? '+' : '') + a.sellers_delta + ')' : '') +
+        ' · matched models ' + (a.models_from == null ? '—' : a.models_from) + ' → ' + (a.models_to == null ? '—' : a.models_to) + '</p>';
+    }
+    $('changes').innerHTML = html;
+  }
+
+  function sortVal(r, k){
+    switch (k) {
+      case 'name': return r.slug;
+      case 'vin': return r.venice ? r.venice.input : null;
+      case 'vout': return r.venice ? r.venice.output : null;
+      case 'oin': return r.openrouter ? r.openrouter.input : null;
+      case 'oout': return r.openrouter ? r.openrouter.output : null;
+      case 'ain': return r.antseed ? r.antseed.input : null;
+      case 'aout': return r.antseed ? r.antseed.output : null;
+      case 'cheap': return r.cheapest ? r.cheapest.blend : null;
+      case 'gap': return r.gap_pct;
+    }
+    return null;
+  }
+
+  function visibleRows(){
+    var q = state.q.trim().toLowerCase();
+    var rows = state.rows.filter(function(r){
+      if (state.filter === 'matched' && !r.matched) return false;
+      if (state.filter === 'cheaper-venice' && !(r.vs_openrouter && r.vs_openrouter.cheaper === 'venice' && r.vs_openrouter.gap_pct > 0)) return false;
+      if (state.filter === 'cheaper-openrouter' && !(r.vs_openrouter && r.vs_openrouter.cheaper === 'openrouter' && r.vs_openrouter.gap_pct > 0)) return false;
+      if (state.filter === 'cheaper-antseed' && !(r.cheapest && r.cheapest.source === 'antseed')) return false;
+      if (q && !(r.slug.indexOf(q) >= 0 || (r.name || '').toLowerCase().indexOf(q) >= 0)) return false;
+      return true;
+    });
+    var k = state.sort, dir = state.dir;
+    rows = rows.slice().sort(function(a, b){
+      var x = sortVal(a, k), y = sortVal(b, k);
+      if (k === 'name') { var s = String(x).localeCompare(String(y)); return dir * s; }
+      if (x == null && y == null) return String(a.slug).localeCompare(String(b.slug));
+      if (x == null) return 1;   // missing always last
+      if (y == null) return -1;
+      return dir * (x - y) || String(a.slug).localeCompare(String(b.slug));
+    });
+    return rows;
+  }
+
+  function cellPrice(v){ return v == null ? '<span class="muted">—</span>' : money(v); }
+
+  function renderTable(){
+    var rows = visibleRows();
+    var tb = $('tbody');
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td class="left empty" colspan="9">No model matches that search.</td></tr>';
+      $('table-note').textContent = '';
+      return;
+    }
+    var html = '';
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var cheapCls = r.cheapest ? (r.cheapest.source === 'venice' ? 'cheap-v' : r.cheapest.source === 'openrouter' ? 'cheap-o' : 'cheap-a') : '';
+      html += '<tr data-slug="' + esc(r.slug) + '"' + (state.selected === r.slug ? ' class="sel"' : '') + '>' +
+        '<td class="left name" title="' + esc(r.name) + '">' + esc(r.name) + '<span class="id">' + esc(r.slug) + '</span></td>' +
+        '<td>' + cellPrice(r.venice ? r.venice.input : null) + '</td>' +
+        '<td>' + cellPrice(r.venice ? r.venice.output : null) + '</td>' +
+        '<td>' + cellPrice(r.openrouter ? r.openrouter.input : null) + '</td>' +
+        '<td>' + cellPrice(r.openrouter ? r.openrouter.output : null) + '</td>' +
+        '<td>' + cellPrice(r.antseed ? r.antseed.input : null) + '</td>' +
+        '<td>' + cellPrice(r.antseed ? r.antseed.output : null) + '</td>' +
+        '<td class="' + cheapCls + '">' + (r.cheapest ? esc(r.cheapest.source) + ' <span class="muted tiny">' + money(r.cheapest.blend) + '</span>' : '<span class="muted">—</span>') + '</td>' +
+        '<td>' + (r.gap_pct == null ? '<span class="muted">—</span>' : fmt(r.gap_pct, 1) + '%') + '</td>' +
+        '</tr>';
+    }
+    tb.innerHTML = html;
+    Array.prototype.forEach.call(tb.querySelectorAll('tr[data-slug]'), function(tr){
+      tr.addEventListener('click', function(){ selectModel(tr.getAttribute('data-slug')); });
+    });
+    $('table-note').textContent = 'Showing ' + rows.length + ' of ' + state.rows.length + ' rows. Cheapest = lowest blended price among the sources that list it; % gap = how far the priciest source sits above the cheapest. Tap a row for history.';
+    Array.prototype.forEach.call(document.querySelectorAll('th[data-sort]'), function(th){
+      var on = th.getAttribute('data-sort') === state.sort;
+      th.querySelector('.arrow').textContent = on ? (state.dir > 0 ? '↑' : '↓') : '↕';
+    });
+  }
+
+  function chartSvg(days){
+    // days: [{day, venice:{blend}, openrouter:{blend}, antseed:{blend}}]
+    var series = [
+      { key: 'venice', label: 'Venice', color: '#c9a3ff' },
+      { key: 'openrouter', label: 'OpenRouter', color: '#79c0ff' },
+      { key: 'antseed', label: 'AntSeed', color: '#7ee787' }
+    ];
+    var W = 340, H = 170, padL = 40, padR = 10, padT = 10, padB = 24;
+    var vals = [];
+    days.forEach(function(d){ series.forEach(function(s){ if (d[s.key] && d[s.key].blend != null) vals.push(d[s.key].blend); }); });
+    if (!vals.length) return '';
+    var min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+    if (min === max) { min = Math.max(0, min * 0.9); max = max * 1.1 || 1; }
+    var x = function(i){ return days.length === 1 ? padL + (W - padL - padR) / 2 : padL + (i / (days.length - 1)) * (W - padL - padR); };
+    var y = function(v){ return padT + (1 - (v - min) / (max - min)) * (H - padT - padB); };
+    var out = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Blended price per million tokens by day">';
+    // grid: 3 lines
+    for (var g = 0; g <= 2; g++) {
+      var gv = min + (max - min) * (g / 2);
+      var gy = y(gv);
+      out += '<line x1="' + padL + '" x2="' + (W - padR) + '" y1="' + gy.toFixed(1) + '" y2="' + gy.toFixed(1) + '" stroke="#2a3340" stroke-width="1"/>';
+      out += '<text x="' + (padL - 5) + '" y="' + (gy + 3.5).toFixed(1) + '" text-anchor="end" font-size="9" fill="#93a1b1">' + money(gv) + '</text>';
+    }
+    // x labels: first and last day
+    out += '<text x="' + padL + '" y="' + (H - 6) + '" font-size="9" fill="#93a1b1">' + esc(days[0].day.slice(5)) + '</text>';
+    if (days.length > 1) out += '<text x="' + (W - padR) + '" y="' + (H - 6) + '" text-anchor="end" font-size="9" fill="#93a1b1">' + esc(days[days.length - 1].day.slice(5)) + '</text>';
+    series.forEach(function(s){
+      var pts = [];
+      days.forEach(function(d, i){ if (d[s.key] && d[s.key].blend != null) pts.push([x(i), y(d[s.key].blend), d[s.key].blend]); });
+      if (!pts.length) return;
+      if (pts.length > 1) {
+        out += '<polyline fill="none" stroke="' + s.color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' + pts.map(function(p){ return p[0].toFixed(1) + ',' + p[1].toFixed(1); }).join(' ') + '"/>';
+      }
+      pts.forEach(function(p){
+        out += '<circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) + '" r="3" fill="' + s.color + '"/>';
+      });
+    });
+    out += '</svg>';
+    var legend = '<div class="legend">' + series.map(function(s){ return '<span><i style="background:' + s.color + '"></i>' + s.label + '</span>'; }).join('') + '</div>';
+    return out + legend;
+  }
+
+  function selectModel(slug){
+    state.selected = slug;
+    renderTable();
+    var panel = $('model-panel');
+    $('model-title').textContent = 'Price history — ' + slug;
+    $('model-note').textContent = 'Blended price per 1M tokens by UTC day, from stored snapshots.';
+    panel.innerHTML = '<p class="empty">loading…</p>';
+    get('/api/model?slug=' + encodeURIComponent(slug)).then(function(j){
+      var m = j.model;
+      var html = '<p class="tiny muted">' + esc(m.name) + ' · <span class="mono">' + esc(m.slug) + '</span>' + (m.venice && m.venice.id ? ' · Venice id <span class="mono">' + esc(m.venice.id) + '</span>' : '') + (m.openrouter && m.openrouter.id ? ' · OpenRouter id <span class="mono">' + esc(m.openrouter.id) + '</span>' : '') + '</p>';
+      html += '<ul class="list">';
+      if (m.venice) html += '<li><span><span class="pill v">Venice</span></span><span class="r">' + money(m.venice.input) + ' in / ' + money(m.venice.output) + ' out</span></li>';
+      if (m.openrouter) html += '<li><span><span class="pill o">OpenRouter</span></span><span class="r">' + money(m.openrouter.input) + ' in / ' + money(m.openrouter.output) + ' out</span></li>';
+      if (m.antseed) html += '<li><span><span class="pill a">AntSeed</span> <span class="tiny muted">cheapest of ' + m.antseed.sellers + ' trusted seller' + (m.antseed.sellers === 1 ? '' : 's') + ': ' + esc(m.antseed.seller) + '</span></span><span class="r">' + money(m.antseed.input) + ' in / ' + money(m.antseed.output) + ' out</span></li>';
+      html += '</ul>';
+      if (m.vs_openrouter && m.vs_openrouter.gap_pct != null) {
+        html += '<p class="tiny">Venice vs OpenRouter: <b>' + esc(m.vs_openrouter.cheaper) + '</b> is cheaper by ' + fmt(m.vs_openrouter.gap_pct, 1) + '% on the blend (' + money(m.vs_openrouter.venice_blend) + ' vs ' + money(m.vs_openrouter.openrouter_blend) + ').</p>';
+      }
+      var days = j.history || [];
+      if (days.length >= 1) {
+        html += chartSvg(days);
+        if (days.length === 1) html += '<p class="tiny muted">History starts ' + esc(days[0].day) + ' — one snapshot a day, stored on the first request of the day. The chart fills in as days are stored.</p>';
+        html += '<p class="tiny muted">Days stored: ' + esc(days.map(function(d){ return d.day; }).join(', ')) + '</p>';
+      } else {
+        html += '<p class="empty">History starts 12-28: no stored snapshot holds this model yet.</p>';
+      }
+      html += '<p class="tiny muted">Read at ' + esc(when(j.fetched_at)) + '.</p>';
+      panel.innerHTML = html;
+    }).catch(function(e){
+      panel.innerHTML = '<p class="empty">Could not load this model: ' + esc(e.message) + '</p>';
+    });
+  }
+
+  function renderDiem(b){
+    var d = b.diem || {};
+    var html = '';
+    if (d.unavailable) {
+      html = '<p><span class="pill bad">unavailable</span></p><p class="tiny muted">The Base read failed at ' + esc(when(d.fetched_at)) + ' (' + esc(d.reason || 'no detail') + '). Shown as unavailable, never zero.</p>';
+    } else {
+      html = '<ul class="list">' +
+        '<li><span>Supply</span><span class="r">' + fmt(d.supply, 2) + ' DIEM</span></li>' +
+        '<li><span>Staked</span><span class="r">' + fmt(d.staked, 2) + ' DIEM</span></li>' +
+        '<li><span>Staked share</span><span class="r">' + fmt(d.share_pct, 2) + '%</span></li>' +
+        '</ul><p class="tiny muted">Read from Base at ' + esc(when(d.fetched_at)) + ': totalSupply() and totalStaked() on the DIEM token. Counts only, never a price.</p>';
+    }
+    $('diem-panel').innerHTML = html;
+  }
+
+  function renderAntSeed(b){
+    var a = b.antseed || {};
+    var html = '';
+    if (!a.ok) {
+      html += '<p><span class="pill warn">unavailable</span> <span class="tiny muted">antseedstats.com did not answer at ' + esc(when(a.fetched_at)) + (a.error ? ' (' + esc(a.error) + ')' : '') + '. The AntSeed column is empty, not zero.</span></p>';
+    }
+    html += '<ul class="list">';
+    html += '<li><span>Sellers on the network</span><span class="r">' + (a.sellers == null ? '—' : fmt(a.sellers, 0)) + '</span></li>';
+    html += '<li><span>Buyers, last 24h</span><span class="r">' + (a.buyers_24h == null ? '—' : fmt(a.buyers_24h, 0)) + '</span></li>';
+    html += '<li><span>Settled, last 24h</span><span class="r">' + usd2(a.settled_24h_usd) + '</span></li>';
+    html += '<li><span>Models listed (trusted sellers)</span><span class="r">' + (a.models == null ? '—' : fmt(a.models, 0)) + '</span></li>';
+    html += '<li><span>Matched to Venice models</span><span class="r">' + (a.models_matched == null ? '—' : fmt(a.models_matched, 0)) + '</span></li>';
+    html += '<li><span>Trusted listings read</span><span class="r">' + fmt(a.listings_read || 0, 0) + (a.listings_total != null ? ' of ' + fmt(a.listings_total, 0) : '') + (a.partial ? ' <span class="pill warn">partial</span>' : '') + '</span></li>';
+    html += '</ul>';
+    html += '<p class="tiny muted">Source: ' + esc(a.source || 'antseedstats.com') + ', read at ' + esc(when(a.fetched_at)) + (a.as_of_block ? ', as of Base block ' + esc(a.as_of_block) : '') + '. Trusted sellers only; the cheapest listing per model. A listing is what a seller advertises, not a sale.</p>';
+    $('antseed-panel').innerHTML = html;
+  }
+
+  function renderFoot(b){
+    $('foot-src').textContent = 'Data as of ' + when(b.fetched_at) + '. Venice: ' + (b.counts ? b.counts.venice_text_priced : '—') + ' priced text models. OpenRouter: ' + (b.counts ? b.counts.openrouter_priced : '—') + ' priced models. AntSeed: ' + (b.antseed && b.antseed.ok ? (b.antseed.listings_read + ' trusted listings') : 'unavailable') + '. DIEM: ' + (b.diem && b.diem.unavailable ? 'unavailable' : 'Base eth_call') + '.';
+  }
+
+  function boot(){
+    get('/api/board').then(function(b){
+      state.board = b;
+      state.rows = b.rows || [];
+      // default sort: biggest gap first
+      renderStamp(b);
+      renderCards(b);
+      renderCheapest(b);
+      renderChanges(b);
+      renderTable();
+      renderDiem(b);
+      renderAntSeed(b);
+      renderFoot(b);
+      // auto-select a model so the history panel isn't empty: the cheapest matched one, else the first row
+      var pick = (b.cheapest && b.cheapest[0] && b.cheapest[0].slug) ||
+        ((b.rows || []).filter(function(r){ return r.matched; })[0] || (b.rows || [])[0] || {}).slug || null;
+      if (pick) selectModel(pick);
+    }).catch(function(e){
+      $('stamp').innerHTML = '<span class="pill bad">board failed to load</span> ' + esc(e.message);
+    });
+  }
+
+  $('q').addEventListener('input', function(){ state.q = this.value || ''; renderTable(); });
+  $('filter').addEventListener('change', function(){ state.filter = this.value; renderTable(); });
+  Array.prototype.forEach.call(document.querySelectorAll('th[data-sort]'), function(th){
+    th.addEventListener('click', function(){
+      var k = th.getAttribute('data-sort');
+      if (state.sort === k) state.dir = -state.dir;
+      else { state.sort = k; state.dir = (k === 'name') ? 1 : -1; }
+      renderTable();
+    });
+  });
+  boot();
+})();
+</script>
+</body>
+</html>

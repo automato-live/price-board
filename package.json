@@ -1,0 +1,10 @@
+{
+  "name": "price-board",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Live inference price board: Venice vs OpenRouter vs AntSeed, with DIEM staked counts, daily snapshots and a JSON API for agents.",
+  "scripts": {
+    "test": "node test/lib.test.mjs && node test/worker.test.mjs && node test/page.test.mjs"
+  }
+}
