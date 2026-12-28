@@ -1,33 +1,77 @@
-# price-board — a live inference price board
+# price-board v4 — a live inference price board, on-chain stats and PNG stat cards
 
-What the same model costs on **Venice**, **OpenRouter** and **AntSeed**, in USD per 1M tokens, read
-live from public lists, with a daily snapshot, a history chart and a JSON API for agents.
+What the same model costs on **Venice**, **OpenRouter**, **AntSeed** and **Surplus Intelligence**,
+in USD per 1M tokens, read live from public lists, with on-chain inference statistics (AntSeed
+sellers and settled volume, DIEM staked share and its daily trend, Surplus live spot market,
+prompt-cache savings), daily snapshots, sparklines, per-model pages with history charts, an Atom
+changes feed, a watchlist, stat cards for posting as **SVG or PNG** (`/card/<name>.svg`,
+`/card/<name>.png`, plus a bar `spread` card per model) and a JSON API for agents.
 
-Deployed as Cloudflare Worker `app-price-board` (worker/index.js + public/index.html + D1 `DB`).
+v4 turns every stat card into one backend-neutral **draw list** that feeds both the SVG serializer
+and a new **pure-JS PNG rasterizer + PNG encoder** (bundled 5x7 bitmap font, `CompressionStream`
+in the Worker, Node `zlib` in `tools/card.mjs`): no npm, no canvas, no image model. So every stat
+is a 1200×630 `image/png` that can be posted straight to X.
 
-## What it shows
+Deployed as Cloudflare Worker `app-runway` (worker/index.js + public/index.html + D1 `DB`).
 
-- **All matched models**: Venice in/out, OpenRouter in/out, AntSeed in/out (cheapest trusted seller),
-  the cheaper place and the % gap. Sortable (tap a header) and searchable, mobile-first (390px).
-- **Cheapest to run**: matched models ranked by the cheapest blended price any source offers.
-- **What changed today**: price moves per source, models added/removed, DIEM supply/staked deltas,
-  AntSeed seller count — diffed against the last earlier UTC-day snapshot in D1.
-- **DIEM staked card**: `totalSupply()` and `totalStaked()` on the DIEM ERC-20 on Base, counts only
-  (never a price). A failed read shows **unavailable**, never zero.
-- **AntSeed section**: sellers, 24h buyers, 24h settled, models matched; says "unavailable" when the
-  source doesn't answer.
-- **Price history**: inline SVG chart per model from the stored daily snapshots. The empty state is
-  honest: "history starts 12-28".
-- **Data as of** stamp: every number carries its source and fetched time.
+## What it shows (v3: modern dark theme, mobile-first cards, sparklines)
+
+- **Headline cards** (2-up on mobile, one scroller): models compared, biggest gap today, DIEM staked
+  with a sparkline and its share bar, AntSeed settled 24h with a sparkline, cheapest to run, where
+  it is cheapest. Everything is a card layout at 390px; the table scrolls inside its own panel.
+- **Every priced model**: Venice in/out, OpenRouter in/out, AntSeed in/out (cheapest trusted paid
+  seller), Surplus reference in/out, Surplus live spot ask in/out with its sellers and live discount,
+  the cheapest place and the % gap, and an inline **sparkline** of its cheapest blended price across
+  stored UTC days. Sortable, searchable. Each row links to its own page at `/m/<slug>`.
+- **Biggest price gaps** and **Cheapest to run** panels, plus **Where the same model is cheapest**
+  (how often each source is the cheapest place, on the blend, with median gap).
+- **Free listings ($0)**: rows where every listed price is 0 (a free AntSeed seller, an OpenRouter
+  `:free` listing) sit in their own section and are **excluded from cheapest and % gap**: a free
+  offer is not a price to compare. Flagged `free: 1` in the CSV, never dropped.
+- **On-chain inference stats** (the stats section, and `GET /api/stats`):
+  - **DIEM on Base**: supply, staked, staked share, the delta since the first stored day, and a
+    sparkline by stored UTC day. Counts only, never a price. 5 public RPCs tried in order; on total
+    failure the last good read is served from D1 (`diem_last`) marked `stale` with its `read_at`,
+    never 0.
+  - **AntSeed network**: sellers, active sellers 24h, buyers 24h, settled 24h/7d/30d/lifetime,
+    settles, tokens, **saved vs OpenRouter list**, DIEM stakers on AntSeed, models with paid usage,
+    plus the settled-24h sparkline by stored day.
+  - **AntSeed top sellers**: top 10 by 24h settled revenue with their share of the network's 24h
+    settled volume, 7d and lifetime revenue, models, reputation (no wallet addresses).
+  - **Surplus Intelligence live market**: reference models, models with a live spot ask, matched
+    rows, markets with a trusted ask, median and deepest live discount, median sellers per market,
+    and the deepest live discounts as a list.
+  - **Prompt-cache savings**: cached input (prompt-cache read) vs fresh input per 1M tokens, from
+    the Venice `cache_input` and OpenRouter `input_cache_read` prices: median and deepest % saved,
+    how many model-source prices carry a cache price, per-source medians (Venice, OpenRouter) and the
+    deepest cache discounts with both prices. A cache price of `null` or `0` is how a list says "no
+    cache price" and is not counted; AntSeed lists no cache price. When no source lists one, the
+    panel says so.
+- **What changed today**: price moves per source (including the Surplus spot ask, marked `spot`),
+  models added/removed, DIEM supply/staked deltas, AntSeed seller count — diffed against the last
+  earlier UTC-day snapshot in D1. Also as **`/api/alerts`** (flat alert list) and **`/feed.xml`**
+  (Atom 1.0, entries link to `/m/<slug>`).
+- **Per-model page `/m/<slug>`**: server-rendered, mobile-first: every source, cheapest, gap, an
+  inline SVG history chart from daily snapshots, and a watchlist toggle (localStorage).
+- **Watchlist**: star a row on the board or on a model page; kept in this browser only, backed by
+  `GET /api/watchlist?slugs=a,b,c`.
+- **Stat cards for X** (`GET /card/<name>.svg`, 1200×630 dark SVG, self-contained): `overview`,
+  `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache` (aliases: `summary`/`board`,
+  `top-gaps`, `diem-staked`, `cheapest-to-run`, `sellers`, `where-cheapest`, `cache-savings`). Every
+  card carries its read time and sources, and draws a failed read as "unavailable", never 0. All of
+  them on one gallery page at `/cards`.
+- **Data as of** stamp: every number carries its source and fetched time; a failed read says
+  unavailable and is `null` in JSON, never 0.
 
 ## Sources and units
 
 | Source | URL | Unit handling |
 | - | - | - |
 | Venice | `https://api.venice.ai/api/v1/models` | `model_spec.pricing.{input,output,cache_input}.usd` already per 1M; text models only; parser also accepts numeric/string pricing shapes |
-| OpenRouter | `https://openrouter.ai/api/v1/models` | `pricing.{prompt,completion,input_cache_read}` per token, ×1e6; `:variant` ids (`:free`, `:tee`) kept out of matching |
-| AntSeed | `https://antseedstats.com/api/v1/prices?trusted=true&limit=1000` (+ one offset page) and `/network/summary` | CC BY 4.0, antseedstats.com; trusted, live listings only; cheapest listing per model; per-image/per-second offers skipped (no token price) |
-| DIEM | Base `eth_call` on `0xF4d97F2da56e8c3098f3a8D538DB630A2606a024`, `0x18160ddd` (totalSupply), `0x817b1cd2` (totalStaked) | 18 decimals; 3 RPC fallbacks (mainnet.base.org, publicnode, llamarpc) |
+| OpenRouter | `https://openrouter.ai/api/v1/models` | `pricing.{prompt,completion,input_cache_read}` per token, ×1e6; `:variant` ids (`:free`, `:tee`) kept out of matching (a `:free`-only model becomes a free row) |
+| AntSeed | `https://antseedstats.com/api/v1/prices?trusted=true&limit=1000` (+ one offset page), `/network/summary` and `/sellers` | CC BY 4.0, antseedstats.com; trusted, live listings only; cheapest **paid** listing per model; free ($0) listings kept apart; per-image/per-second offers skipped (no token price). Summary and seller revenue are counts and settled USD only — no token price, no wallet addresses |
+| Surplus Intelligence | `https://api.surplusintelligence.ai/v1/prices` and `https://api.surplusintelligence.ai/api/markets` | `/v1/prices`: `models[].providers[].pricing.{input,output,cacheRead}` in USD per 1M; provider `"venice"` is the reference price, `lowest` is the cheapest provider it lists. `/api/markets`: `best_trusted_input_per_1m` / `best_trusted_output_per_1m` are **micro-dollars per 1M** (÷1e6 for USD/1M) = the live spot best ask, with `num_sellers`, `best_live_discount_pct`, `median_live_discount_pct`, `direct_*`. Nulls stay null, never 0. |
+| DIEM | Base `eth_call` on `0xF4d97F2da56e8c3098f3a8D538DB630A2606a024`, `0x18160ddd` (totalSupply), `0x817b1cd2` (totalStaked) | 18 decimals; 5 RPCs tried in order: mainnet.base.org, base-rpc.publicnode.com, base.llamarpc.com, base.merkle.io, base.drpc.org; last good read in D1 `diem_last(id, supply, staked, share_pct, read_at)` |
 
 `api.antseed.com` did not resolve and `network.antseed.com/stats` answered 522 when this was built
 (2026-12-28), so AntSeed prices come from antseedstats.com, the community index, attributed on the
@@ -39,13 +83,16 @@ page. If it fails the section says so; it is never shown as zero.
 suffix, turn dots/underscores/spaces into dashes, then compare on letters+digits only
 (`compactKey`). Exact compact key first; then a vendor-prefix match where the prefix is letters only
 (`z-ai-glm-5-3` ↔ `glm-5.3`, `openai-gpt-6-astra` ↔ `gpt-6-astra`) and `e2ee-…` models never match
-their non-e2ee twin.
+their non-e2ee twin. Surplus ids (`openai-gpt-oss-120b`, `claude-fable-5.2`) match the same way,
+and a model's `displayName` (with its vendor prefix dropped) is an extra match key for ids the other
+lists spell differently.
 
 ### The one stated assumption
 
 One blended price per source: **0.75 × input + 0.25 × output**, USD per 1M tokens. "Cheaper place"
 and "% gap" are computed on that blend. Input and output are both shown in the table, and the page
-says the blend is an assumption, so a different mix moves the winner.
+says the blend is an assumption, so a different mix moves the winner. A Surplus spot ask is a
+candidate for cheapest place, marked as spot; the reference price is the listed one.
 
 ## API (no key, CORS `*`)
 
@@ -53,45 +100,181 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 
 | Route | Returns |
 | - | - |
-| `GET /api/prices` | every row: venice, openrouter, antseed, cheapest, priciest, gap_pct, vs_openrouter; plus counts, diem, antseed, errors |
+| `GET /` | the board (HTML, mobile-first cards, sparklines, stats, cards gallery, API list) |
+| `GET /api/prices` | every priced row: venice, openrouter, antseed, surplus (reference, lowest, spot), cheapest, priciest, gap_pct, vs_openrouter; plus `free_rows`, counts, diem, antseed, surplus, errors |
 | `GET /api/model?slug=gemini-4-carbon` | one model (accepts venice id, openrouter id, or slug) + its history |
+| `GET /m/<slug>` | the same model as a server-rendered page: every source, cheapest, gap, inline SVG chart, watchlist toggle |
 | `GET /api/changes` | diff against the last earlier UTC-day snapshot: prices, added, removed, diem, antseed |
-| `GET /api/cheapest?n=20` | matched models ranked by cheapest blended price |
-| `GET /api/history?slug=gemini-4-carbon` | price per source per UTC day from snapshots |
-| `GET /api/diem` | DIEM supply, staked, share_pct (counts only) |
+| `GET /api/alerts` | the same diff as a flat alert list (each with its `/m/<slug>` url) |
+| `GET /feed.xml` | Atom 1.0 feed of the day's changes, entries link to `/m/<slug>` |
+| `GET /api/cheapest?n=20` | matched, priced models ranked by cheapest blended price |
+| `GET /api/history?slug=gemini-4-carbon` | price per source per UTC day from snapshots (incl. the surplus spot ask) |
+| `GET /api/watchlist?slugs=a,b,c` | the board rows for a comma-separated slug list, plus `missing` |
+| `GET /api/stats` | on-chain inference stats: `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png` and `cards_page` |
+| `GET /api/gaps?n=8` | biggest % gaps between the cheapest and priciest priced source, with avg/median gap |
+| `GET /api/sellers?n=10` | AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume |
+| `GET /api/diem` | DIEM supply, staked, share_pct (counts only); `stale: true` + `read_at` when served from the last good read |
 | `GET /api/antseed` | AntSeed network summary |
-| `GET /api/board` | everything the page shows, in one call |
-| `GET /api/prices.csv` | the table as CSV |
-| `GET /api/health` | which sources answered this request |
+| `GET /api/surplus` | Surplus Intelligence read status |
+| `GET /api/board` | everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks, stats) |
+| `GET /api/prices.csv` | the table as CSV (free rows flagged `free=1`, Surplus columns included) |
+| `GET /api/health` | which sources answered |
+| `GET /card/<name>.svg` | a 1200×630 stat-card SVG (`overview`, `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache`, `spread`); unknown name → 404 with the list |
+| `GET /card/<name>.png` | the same card as a PNG (`image/png`, 1200×630, `Cache-Control: public, max-age=600`), rendered from the same draw list — for posting without an image model |
+| `GET /card/spread.png?slug=<slug>` | one model as four bars: the blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price, cheapest marked. No `slug` uses the biggest-gap model; an unknown slug → 404 |
+| `GET /cards` | gallery page with every stat card (SVG + PNG links, spread by slug) |
+| `GET /llms.txt` | plain-text description of the board, all endpoints, units, the blend and attribution |
 
 `?fresh=1` bypasses the 10-minute in-memory cache. Cache: 10 minutes per isolate; D1 snapshots: one
 row per UTC day (`snapshots(day PRIMARY KEY, json, created_at)`), written on the first request of the
-day and never rewritten that day.
+day and never rewritten that day. PNG cards are cached in memory per isolate too (keyed by card,
+slug and the board read they were drawn from), so a repeat hit inside 10 minutes does not re-rasterize.
+
+## Stat cards: one draw list, two backends (v4)
+
+Every card is laid out once in `worker/cards.js` as a flat, backend-neutral draw list on a 1200×630
+canvas (`list = { width, height, title, items }`):
+
+| item | fields |
+| - | - |
+| `rect` | `x, y, w, h, r?, fill, opacity?, stroke?, strokeWidth?` — `fill` is `#rrggbb` or a gradient `{ id, from, to, dir: 'x'\|'y'\|'diag', fromOpacity?, toOpacity? }` |
+| `text` | `x, y` (baseline), `text, size, weight?, anchor? ('start'\|'middle'\|'end'), color, spacing?` |
+| `line` | `x1, y1, x2, y2, color, width?, opacity?` |
+| `polyline` | `pts: [[x,y],…], color, width?, opacity?, fill?, areaBottom?, areaOpacity?` (the DIEM sparkline is a polyline + its translucent area + a dot rect) |
+
+Two backends read it:
+
+- `drawListToSvg(list)` (`worker/draw.js`) → the standalone SVG at `/card/<name>.svg` (the same
+  markup as v3: gradient defs, `<rect>`, `<text>`, `<polyline>`, the sparkline `<path>`).
+- `rasterize(list)` + `encodePng(rgb, W, H)` (`worker/draw.js`) → PNG bytes at `/card/<name>.png`.
+  Pure JS, no npm and no canvas: the bundled **5x7 bitmap font** (`worker/font5x7.js`, all 95
+  printable ASCII glyphs) is scaled to the requested size (7 rows tall, condensed columns; bold is a
+  double-strike), rects are filled row by row with rounded corners and gradients, and the PNG is
+  signature + IHDR (1200×630, 8-bit RGB) + one IDAT + IEND with CRC32 per chunk. The IDAT is a zlib
+  stream: `CompressionStream('deflate')` in the Worker (Node 18+ too), an override `compress` in
+  tests/CLI, and a stored-block zlib fallback (`storedZlib`) if the runtime has no CompressionStream.
+
+Text is fitted to the **wider of the two metrics** — the bitmap font the PNG draws
+(`textWidth`) and an Arial/Helvetica advance-width table for the proportional font the SVG draws
+(`svgTextWidth`) — through `measureWidth`: `fitText` / `wrapText` never let a line cross the card's
+right limit, **x = 1144 when the read-time date sits at the bottom right and x = 1150 otherwise**
+(`frame()` in `worker/cards.js` also re-fits every start-anchored line as a hard guarantee, and the
+footer wraps around the date). A line that has to be cut is cut with `...` at a word boundary, never
+on a half word or a dangling "a" / "of", and a two-line footer is balanced so it does not split a
+name or a formula in half. Non-ASCII is ASCII-folded first (`·` → `-`, `—` → `-`, `→` → `->`,
+`…` → `...`, `×` → `x`).
+
+The `gaps` card now leads with **median gap / count / avg gap / sources** and prints each model's
+in/out prices on both sides (`surplus spot $0.0025/$0.015 -> venice $0.70/$3.75`).
+
+### `tools/card.mjs` — offline PNG rendering
+
+```
+node tools/card.mjs <name> <out.png> [slug]     # renders from tools/fixture.json, no network
+node tools/card.mjs gaps public/card.png        # the gaps card from the saved read → public/card.png
+node tools/card.mjs spread /tmp/spread.png gemini-3-flash-preview
+```
+
+`tools/fixture.json` is one board read saved locally (app-runway `/api/stats`, `/api/diem`,
+`/api/antseed`, `/api/surplus` at **2026-12-28T08:30:35Z**): 141 matched models priced on 4 sources,
+median gap **72.3%**, avg **71.1%**, biggest gap Google Gemma 4 26B A4B Instruct 99.7%, then Gemini
+3 Flash Preview 99.6% (Venice $0.70/$3.75, Surplus spot $0.0025/$0.015). It also carries two full
+rows for the spread card. `source_wins` and `cache_savings` were not in the saved read, so the
+`sources` and `cache` cards render their honest empty state from the fixture and the script says so.
+The CLI encodes with Node's `zlib.deflateSync`, the Worker with `CompressionStream('deflate')`; same
+draw list, same card. `public/card.png` is the gaps card from that read (byte-identical to a fresh
+`node tools/card.mjs gaps …` run, and the test checks it).
+
+### `scripts/render-card.mjs` — a card from a JSON fixture
+
+```
+node scripts/render-card.mjs                              # tools/card-today.json -> card-today.png (project root)
+node scripts/render-card.mjs <fixture.json> [out.png] [card]
+node scripts/render-card.mjs --fixture=tools/fixture.json --card=spread --slug=gemini-3-flash-preview --out=/tmp/x.png
+# flags: --fixture= --out= --card= --slug= --at=ISO --svg=out.svg --quiet
+```
+
+A fixture is `{ card?, at?, over?: { title?, subtitle?, foot? }, stats: {...}, rows?: {...} }` —
+`stats` is the same board snapshot `worker/cards.js` takes, `over` replaces the card's own title,
+subtitle or footer text, `at` is the read time drawn bottom-right. The script builds the draw list
+with `cardDrawList`, serializes the same SVG the Worker serves (`drawListToSvg`, written with
+`--svg=`), encodes the PNG with `pngFromDrawList` + Node `zlib`, then re-reads the file and checks
+the PNG signature, the 1200×630 8-bit RGB IHDR and that no line ends past the card's right limit
+(1144 with the date, 1150 without) — it exits non-zero if any check fails.
+
+`tools/card-today.json` is the hand-made fixture behind `card-today.png` in the project root: the
+`gaps` card at **2026-12-28 08:42 UTC**, median gap 74.5% across 141 matched models on 4 sources,
+avg 71%, the five biggest gaps (OpenAI GPT OSS 120B 99.9% down to Gemini 3.6 Flash 99.2%). The
+test renders it again and checks the root `card-today.png` byte for byte.
 
 ## Tool for sale
 
-`tool.json` declares one guard tool on this app, `model_price` (`app: "price-board"`, 0.01 USDC a
-call): `worker/index.js` exports `tools.model_price({ slug })`, which returns one model's prices on
-every source, the cheapest, the gap and DIEM counts. Deploy the app first, then `add_tool`.
+`tool.json` declares one guard tool on this app, `model_price` (`app: "runway"` = the deployed
+`app-runway` worker, 0.01 USDC a call): `worker/index.js` exports `tools.model_price({ slug })`,
+which returns one model's prices on every source (incl. Surplus reference + spot ask and the cache
+price where listed), the cheapest, the gap and DIEM counts. Deploy the app first, then `add_tool`.
 
 ## Files
 
-- `worker/lib.js` — pure logic: parsing, matching, gaps, cheapest list, snapshots, diffs, DIEM parsing.
-- `worker/index.js` — fetch handlers, upstream reads, D1, routes.
+- `worker/lib.js` — pure logic: parsing (incl. Surplus reference + markets, cache prices), matching,
+  gaps, free-row separation, cheapest list, snapshots, diffs, DIEM parsing + last-good fallback, the
+  model page renderer, the Atom feed, the CSV and `llms.txt`.
+- `worker/stats.js` — the on-chain inference statistics layer (pure): AntSeed summary + seller
+  parsing and shares, biggest gaps, source wins, DIEM and AntSeed trend by stored day, per-model
+  sparkline series, Surplus market aggregates, `cacheSavings`, and `inferenceStats` (what
+  `/api/stats` and the cards read).
+- `worker/cards.js` — the stat cards as draw lists (`cardDrawList`, `spreadSources`), the SVG
+  (`statCardSvg`) and PNG (`statCardPng`) entry points, and the `/cards` gallery page.
+- `worker/draw.js` — the draw list backends: text metrics (`textWidth` the bitmap font, `svgTextWidth` the proportional SVG font, `measureWidth` the wider of the two, `fitText`/`wrapText`),
+  `drawListToSvg`, `rasterize`, `encodePng`/`pngFromDrawList` (CRC32, Adler32, stored-block zlib
+  fallback, `CompressionStream('deflate')`).
+- `worker/font5x7.js` — the bundled 5x7 bitmap font (95 printable ASCII glyphs) for PNG text.
+- `tools/card.mjs`, `tools/fixture.json` — offline PNG card renderer + the saved board read it
+  draws from; `public/card.png` is the gaps card from that read.
+- `scripts/render-card.mjs`, `tools/card-today.json` — render one card to a PNG from a JSON fixture
+  (text overrides, checks signature + 1200x630 + the right-edge fit); `card-today.png` in the root is
+  the gaps card at 2026-12-28 08:42 UTC from that fixture.
+- `worker/index.js` — fetch handlers, upstream reads (5 RPC DIEM chain), D1 (`snapshots` +
+  `diem_last`), routes, the `model_price` tool.
 - `public/index.html` — the page (one inline script, nothing loaded from outside).
-- `test/lib.test.mjs` — matching and diff logic on sample data (17 tests).
-- `test/worker.test.mjs` — every route against stubbed upstreams and an in-memory D1 (12 tests).
-- `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. the failure states (4 tests).
+- `test/lib.test.mjs` — matching, Surplus parsing, free filter, DIEM fallback, page/feed/llms (27).
+- `test/stats.test.mjs` — stats layer and stat cards: AntSeed, gaps, wins, trends, sparks, cache
+  savings, every card, failed reads stay null/unavailable (15).
+- `test/draw.test.mjs` — the draw list, SVG serializer, bitmap font, PNG signature + IHDR
+  (1200×630, 8-bit RGB) + chunk CRCs + Node zlib decode of IDAT + painted pixels, the zlib override
+  and stored-block fallback, the spread card, `tools/card.mjs` (incl. `public/card.png`), the SVG/bitmap
+  text fit right-edge rule (1144 with the date, 1150 without) and `scripts/render-card.mjs` (12).
+- `test/worker.test.mjs` — every route against stubbed upstreams and an in-memory D1, incl. all nine
+  `/card/<name>.svg` and `/card/<name>.png` routes, `?slug=` on the spread card, unknown slug 404,
+  every PNG inflated with Node's zlib (30).
+- `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states (11).
+- `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
+  route answers 200 and the v2/v3 markers are in the bodies (SVG chart, Atom entries, alerts, DIEM
+  last-good on RPC failure, free rows split, stats, every stat card, a failed card never 0).
+  `npm run smoke`.
 
 ```
-npm test
+npm test        # lib + stats + draw + worker + page
+npm run smoke   # every route end to end (SVG and PNG cards, zlib decode)
+npm run card -- gaps public/card.png   # offline PNG card from tools/fixture.json
 ```
 
-## What was checked live at build time (2026-12-28 ~05:40Z)
+## What was checked live at build time
 
-- Venice list: `model_spec.pricing.input.usd` per 1M, e.g. `gemini-4-carbon` $5 / $25.
-- OpenRouter list: per-token strings, e.g. `google/gemini-4-carbon` 0.000004 / 0.00002 → $4 / $20.
-- antseedstats `/prices?trusted=true`: 1414 listings, 1000 per page, `offset` pages.
-- Base eth_call: `totalSupply` → 37694.51 DIEM, `totalStaked` → 29594.09 (78.51% staked).
+- 2026-12-28 ~05:40Z: Venice `model_spec.pricing.input.usd` per 1M; OpenRouter per-token strings;
+  antseedstats `/prices?trusted=true` 1414 listings, 1000 per page, `offset` pages; Base eth_call
+  `totalSupply` → 37694.51 DIEM, `totalStaked` → 29594.09 (78.51% staked).
+- 2026-12-28 ~15:00Z: Surplus Intelligence `/v1/prices` returns `models[].providers[].pricing`
+  (e.g. `claude-fable-5.2` $8/$40 on venice) and `/api/markets` returns micro-dollar best asks
+  (e.g. `openai-gpt-120b` best_trusted 70000/300000 = $0.07/$0.30, 98 sellers, 99.9% live discount).
+
+- 2026-12-28 ~08:30Z (v4, the read behind `tools/fixture.json` and `public/card.png`): 141 matched
+  models on 4 sources, median gap 72.3%, avg 71.1%; biggest gaps Google Gemma 4 26B A4B Instruct
+  99.7%, Gemini 3 Flash Preview 99.6% (Venice $0.70/$3.75, Surplus spot $0.0025/$0.015, 93
+  sellers), Google Gemma 3 27B Instruct 99.4%, Qwen 3.8 27B 99.4%, OpenAI GPT OSS 120B 99.3%.
+  DIEM 37,694.51 supply / 29,594.35 staked (78.51%); AntSeed 24h settled $11,614.35, 375 sellers,
+  425 buyers; Surplus 547 live markets, median live discount 76.1%.
 
 Not yet verified in a browser (the sandbox has no network); layout is assumed to hold at 390px.
+The PNG layout was checked by decoding the rasterized scanlines and rendering regions of the
+bitmap text as ASCII (the title and subtitle of the gaps card read back correctly).

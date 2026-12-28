@@ -5,7 +5,9 @@
 import assert from 'node:assert/strict';
 import {
   normalizeId, compactKey, prefixMatch, parseVenice, parseOpenRouter, parseAntSeed,
+  parseSurplusPrices, parseSurplusMarkets, freeRows, paidRows, diemWithFallback,
   buildRows, cheapestList, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
+  modelPageHtml, atomFeed, llmsTxt,
 } from '../worker/lib.js';
 
 let passed = 0;
@@ -129,20 +131,169 @@ test('parseOpenRouter scales per-token prices by 1e6 and flags variants', () => 
   assert.equal(byId['bad/prices'], undefined, 'unparseable prices dropped');
 });
 
-test('parseAntSeed keeps trusted live listings, cheapest per model, skips unpriced', () => {
+test('parseAntSeed keeps trusted live listings, cheapest PAID offer per model, free kept apart', () => {
   const m = parseAntSeed(ANTSEED_LISTINGS);
   const neon = m.get(compactKey('gemini-4-neon'));
   assert.ok(neon, 'gemini-4-neon present');
   assert.equal(neon.listings, 3, 'untrusted and dead listings excluded');
   assert.equal(neon.sellers, 3);
-  assert.equal(neon.seller, 'FreeSeller', 'free trusted listing is cheapest');
-  assert.equal(neon.free, true);
-  assert.equal(neon.input, 0);
+  assert.equal(neon.seller, 'HallPass', 'the free listing does not win the paid cheapest offer');
+  assert.equal(neon.input, 1.48, 'paid cheapest: HallPass 1.48, not FreeSeller 0');
+  assert.equal(neon.free, true, 'a free seller also lists it');
+  assert.equal(neon.free_listings, 1);
+  assert.equal(neon.free_seller, 'FreeSeller');
+  assert.equal(neon.paid, true);
   const astra = m.get(compactKey('openai-gpt-6-astra'));
   assert.equal(astra.input, 0.04);
   assert.equal(m.get(compactKey('pixverse-c1-image-to-video')), undefined, 'no token price: skipped');
   assert.ok(m.get(compactKey('z-ai-glm-5-3')), 'z-ai-glm-5-3 kept under its own compact key');
   assert.equal(m.size, 4);
+  // a model listed ONLY by a free seller is a free offer, not a priced one
+  const only = parseAntSeed([{ seller: '0xfff', seller_name: 'FreeOnly', model: 'free-model', input_usd_per_m: 0, output_usd_per_m: 0, trusted: true, live: true, free: true }]);
+  const f = only.get(compactKey('free-model'));
+  assert.equal(f.paid, false);
+  assert.equal(f.free, true);
+  assert.equal(f.input, 0);
+});
+
+// ── Surplus Intelligence ──
+const SURPLUS_PRICES = {
+  models: [
+    {
+      model: 'claude-fable-5.2', displayName: 'Anthropic: Claude Fable 5.2', modelProvider: 'Anthropic',
+      providers: [
+        { provider: 'openrouter', providerName: 'OpenRouter', providerModelId: 'anthropic/claude-fable-5.2', pricing: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 } },
+        { provider: 'venice', providerName: 'Venice AI', providerModelId: 'claude-fable-5-2', pricing: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 } },
+        { provider: 'anthropic', providerName: 'Anthropic', providerModelId: 'claude-fable-5-2', pricing: { input: 9, output: 45, cacheRead: 0.9 } },
+      ],
+    },
+    {
+      model: 'openai-gpt-oss-120b', displayName: 'OpenAI: GPT-OSS 120B', modelProvider: 'OpenAI',
+      providers: [
+        { provider: 'venice', providerName: 'Venice AI', providerModelId: 'openai-gpt-oss-120b', pricing: { input: 0.1, output: 0.5 } },
+      ],
+    },
+    { model: 'no-prices-model', displayName: 'No prices', modelProvider: 'X', providers: [{ provider: 'venice', pricing: { input: null, output: null } }] },
+    { model: 'google/gemini-4-carbon', displayName: 'Google: Gemini 4 Carbon', modelProvider: 'Google', providers: [{ provider: 'venice', providerName: 'Venice AI', providerModelId: 'gemini-4-carbon', pricing: { input: 5, output: 25 } }] },
+  ],
+};
+const SURPLUS_MARKETS = {
+  markets: [
+    { model: 'openai-gpt-oss-120b', best_trusted_input_per_1m: 70000, best_trusted_output_per_1m: 300000, best_input_per_1m: 70000, best_output_per_1m: 300000, direct_input_per_1m: 700000, direct_output_per_1m: 3000000, best_live_discount_pct: 99.9, median_live_discount_pct: 85, num_sellers: 98, healthy_seller_count: 337 },
+    { model: 'claude-fable-5.2', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, healthy_seller_count: 9 },
+    { model: 'nothing-on-sale', best_trusted_input_per_1m: null, best_trusted_output_per_1m: null, best_input_per_1m: null, best_output_per_1m: null, num_sellers: 0 },
+  ],
+};
+
+test('parseSurplusPrices reads the reference matrix: venice = reference, lowest = cheapest provider', () => {
+  const sp = parseSurplusPrices(SURPLUS_PRICES);
+  assert.equal(sp.length, 3, 'a model with no price anywhere is dropped');
+  const fable = sp.find((m) => m.id === 'claude-fable-5.2');
+  assert.equal(fable.slug, 'claude-fable-5-2');
+  assert.equal(fable.reference.provider, 'venice');
+  assert.equal(fable.reference.input, 8);
+  assert.equal(fable.reference.output, 40);
+  assert.equal(fable.lowest.provider, 'openrouter', 'cheapest provider listed is openrouter 8/40 (ties venice, first seen)');
+  assert.equal(fable.lowest.input, 8);
+  assert.equal(fable.providers.length, 3);
+  assert.ok(fable.altKey, 'display name is an extra match key');
+  const oss = sp.find((m) => m.id === 'openai-gpt-oss-120b');
+  assert.equal(oss.reference.input, 0.1);
+  assert.equal(oss.lowest.provider, 'venice');
+  const carbon = sp.find((m) => m.slug === 'gemini-4-carbon');
+  assert.equal(carbon.reference.input, 5, 'vendor prefix stripped from the surplus id');
+});
+
+test('parseSurplusMarkets converts micro-dollars per 1M to USD per 1M and keeps nulls null', () => {
+  const mk = parseSurplusMarkets(SURPLUS_MARKETS);
+  assert.equal(mk.length, 3, 'a market with no ask is still listed (its ask blend is null)');
+  const oss = mk.find((m) => m.id === 'openai-gpt-oss-120b');
+  assert.equal(oss.ask.input, 0.07);
+  assert.equal(oss.ask.output, 0.3);
+  assert.equal(oss.ask.blend, 0.1275, 'blend(0.07, 0.3) = 0.75*0.07 + 0.25*0.3');
+  assert.equal(oss.ask.source_side, 'trusted');
+  assert.equal(oss.live_discount_pct, 99.9);
+  assert.equal(oss.median_live_discount_pct, 85);
+  assert.equal(oss.sellers, 98);
+  assert.equal(oss.healthy_sellers, 337);
+  assert.equal(oss.direct.input, 0.7);
+  assert.equal(oss.direct.output, 3);
+  const fable = mk.find((m) => m.id === 'claude-fable-5.2');
+  assert.equal(fable.ask.input, 4, '4000000 micro-dollars = $4 per 1M');
+  assert.equal(fable.ask.output, 20);
+  assert.equal(fable.live_discount_pct, null, 'a null discount stays null, never 0');
+  const none = mk.find((m) => m.id === 'nothing-on-sale');
+  assert.equal(none.ask.input, null);
+  assert.equal(none.ask.blend, null, 'no ask: null blend, never 0');
+  assert.equal(none.ask.output, null);
+  assert.equal(none.sellers, 0);
+});
+
+test('buildRows matches Surplus ids by compact key and by display name', () => {
+  const sp = parseSurplusPrices(SURPLUS_PRICES);
+  const mk = parseSurplusMarkets(SURPLUS_MARKETS);
+  const v = parseVenice({ data: [
+    { id: 'claude-fable-5-2', type: 'text', model_spec: { name: 'Claude Fable 5.2', pricing: { input: { usd: 8 }, output: { usd: 40 } } } },
+    { id: 'openai-gpt-oss-120b', type: 'text', model_spec: { name: 'GPT-OSS 120B', pricing: { input: { usd: 0.12 }, output: { usd: 0.6 } } } },
+    { id: 'gemini-4-carbon', type: 'text', model_spec: { name: 'Gemini 4 Carbon', pricing: { input: { usd: 5 }, output: { usd: 25 } } } },
+  ] });
+  const r = buildRows(v, [], new Map(), { prices: sp, markets: mk });
+  const oss = r.find((x) => x.slug === 'openai-gpt-oss-120b');
+  assert.ok(oss.surplus, 'surplus matched by exact compact key');
+  assert.equal(oss.surplus.reference.input, 0.1);
+  assert.equal(oss.surplus.spot.input, 0.07, 'the spot ask is carried in USD per 1M');
+  assert.equal(oss.surplus.spot.sellers, 98);
+  assert.equal(oss.surplus.spot.live_discount_pct, 99.9);
+  assert.equal(oss.surplus.spot.spot_market, true);
+  // spot ask blend 0.1275 is below venice 0.24 -> spot is the cheapest candidate, flagged as spot
+  assert.equal(oss.cheapest.source, 'surplus');
+  assert.equal(oss.cheapest.spot, true);
+  assert.equal(oss.cheapest.blend, 0.1275);
+  assert.equal(oss.gap_pct, 46.9, '(0.24-0.1275)/0.24');
+  const fable = r.find((x) => x.slug === 'claude-fable-5-2');
+  assert.equal(fable.surplus.spot.input, 4, 'spot ask from markets: $4 in');
+  assert.equal(fable.surplus.reference.input, 8);
+  // venice 8/40 -> blend 16; spot ask 4/20 -> blend 8, so the spot ask is cheapest and flagged as spot
+  assert.equal(fable.cheapest.source, 'surplus');
+  assert.equal(fable.cheapest.spot, true);
+  assert.equal(fable.gap_pct, 50, '(16-8)/16');
+  // a listed price tying the spot ask keeps the listed source (spot loses ties)
+  const v3 = parseVenice({ data: [{ id: 'claude-fable-5-2', type: 'text', model_spec: { name: 'Claude Fable 5.2', pricing: { input: { usd: 4 }, output: { usd: 20 } } } }] });
+  const tie = buildRows(v3, [], new Map(), { prices: sp, markets: mk }).find((x) => x.slug === 'claude-fable-5-2');
+  assert.equal(tie.cheapest.source, 'venice', 'a tie goes to the listed source, not the spot ask');
+  assert.equal(tie.gap_pct, 0);
+  const carbon = r.find((x) => x.slug === 'gemini-4-carbon');
+  assert.equal(carbon.surplus.reference.input, 5, 'surplus id google/gemini-4-carbon matched gemini-4-carbon');
+  assert.equal(carbon.surplus.spot, null, 'no market for it: spot is null, not 0');
+  // no live market: the lowest listed provider is a listed price, not a spot ask
+  assert.equal(carbon.cheapest.source, 'venice');
+  assert.equal(carbon.cheapest.spot, false);
+});
+
+test('free rows: every price 0 goes to its own list, out of cheapest and gap', () => {
+  const v = parseVenice({ data: [
+    { id: 'free-model', type: 'text', model_spec: { name: 'Free', pricing: { input: { usd: 0 }, output: { usd: 0 } } } },
+    { id: 'paid-model', type: 'text', model_spec: { name: 'Paid', pricing: { input: { usd: 1 }, output: { usd: 2 } } } },
+  ] });
+  const as = parseAntSeed([{ seller: '0xfff', seller_name: 'FreeOnly', model: 'free-model', input_usd_per_m: 0, output_usd_per_m: 0, trusted: true, live: true, free: true }]);
+  const r = buildRows(v, [], as);
+  const free = r.find((x) => x.slug === 'free-model');
+  assert.equal(free.free, true);
+  assert.equal(free.cheapest, null, 'a free row never wins cheapest');
+  assert.equal(free.priciest, null);
+  assert.equal(free.gap_pct, null, 'a free row never makes a % gap');
+  assert.equal(freeRows(r).length, 1);
+  assert.equal(paidRows(r).length, 1);
+  assert.equal(paidRows(r)[0].slug, 'paid-model');
+  assert.equal(cheapestList(r, 20).some((c) => c.slug === 'free-model'), false, 'free rows are not in cheapest');
+  // a model priced by one source but free on another is NOT a free row: the $0 offer stays out of the offers
+  const v2 = parseVenice({ data: [{ id: 'mixed-model', type: 'text', model_spec: { name: 'Mixed', pricing: { input: { usd: 2 }, output: { usd: 4 } } } }] });
+  const as2 = parseAntSeed([{ seller: '0xfff', seller_name: 'FreeOnly', model: 'mixed-model', input_usd_per_m: 0, output_usd_per_m: 0, trusted: true, live: true, free: true }]);
+  const mixed = buildRows(v2, [], as2).find((x) => x.slug === 'mixed-model');
+  assert.equal(mixed.free, false, 'venice lists a real price, so the row is a priced row');
+  assert.equal(mixed.cheapest.source, 'venice', 'the $0 listing never wins cheapest');
+  assert.equal(mixed.antseed.paid, false);
+  assert.equal(mixed.antseed.free_seller, 'FreeOnly');
 });
 
 // ── matching + gaps ──
@@ -178,7 +329,12 @@ test('buildRows joins on normalized slug and vendor-prefix ids', () => {
   assert.equal(row('venice-uncensored-1-2').cheapest.source, 'venice');
   assert.equal(row('e2ee-glm-5-3-p').openrouter, null, 'e2ee model does not borrow the plain listing');
   assert.equal(rows.some((r) => r.slug === 'model-x'), false, 'OpenRouter-only models are not rows');
-  assert.equal(rows.length, 9);
+  assert.equal(rows.length, 10, '9 priced Venice rows + the :free-only listing as its own free row');
+  assert.equal(row('glm-5-3').free, true, 'the :free-only listing is a free row');
+  assert.equal(row('glm-5-3').free_only, true);
+  assert.equal(row('glm-5-3').cheapest, null, 'a free row never has a cheapest');
+  assert.equal(freeRows(rows).length, 1);
+  assert.equal(paidRows(rows).length, 9);
 });
 
 test('gap and vs_openrouter are computed on the blend', () => {
@@ -234,7 +390,7 @@ const snap28 = makeSnapshot(board, '2026-12-28');
 
 test('makeSnapshot stores compact rows and counts', () => {
   assert.equal(snap28.day, '2026-12-28');
-  assert.equal(snap28.rows.length, 9);
+  assert.equal(snap28.rows.length, 10, '9 priced rows + the free row');
   const carbon = snap28.rows.find((r) => r.s === 'gemini-4-carbon');
   assert.deepEqual(carbon.v, [5, 25]);
   assert.deepEqual(carbon.o, [4, 20]);
@@ -355,6 +511,144 @@ test('parseDiem: bad reads are null, never zero', () => {
   assert.equal(parseDiem('0x0', staked), null, 'zero supply is a failed read, not a real zero');
   assert.equal(parseDiem('nonsense', staked), null);
   assert.equal(parseDiem(supply, undefined), null);
+});
+
+test('diemWithFallback: fresh read wins, a failed read serves the last good one marked stale, else unavailable', () => {
+  const fresh = { supply: 37700.5, staked: 29620.1, share_pct: 78.57, fetched_at: '2026-12-28T10:00:00.000Z' };
+  const last = { supply: 37694.51, staked: 29594.09, share_pct: 78.51, read_at: '2026-12-27T22:00:00.000Z' };
+  const a = diemWithFallback(fresh, last, '2026-12-28T10:00:00.000Z');
+  assert.equal(a.supply, 37700.5);
+  assert.equal(a.stale, false);
+  const b = diemWithFallback({ unavailable: true, reason: 'all 5 RPCs failed' }, last, '2026-12-28T10:00:00.000Z');
+  assert.equal(b.stale, true);
+  assert.equal(b.supply, 37694.51, 'last good read served');
+  assert.equal(b.read_at, '2026-12-27T22:00:00.000Z', 'with the time it was read');
+  assert.ok(b.reason.includes('RPC'));
+  const c = diemWithFallback({ unavailable: true, reason: 'all 5 RPCs failed' }, null, '2026-12-28T10:00:00.000Z');
+  assert.equal(c.unavailable, true);
+  assert.equal(c.supply, undefined, 'no last good read: unavailable, never 0');
+  assert.equal(diemWithFallback(null, null, 'x').unavailable, true);
+});
+
+test('diffSnapshots reports a Surplus spot ask move and leaves the other sources alone', () => {
+  const a = JSON.parse(JSON.stringify(snap28));
+  a.day = '2026-12-27';
+  const b = JSON.parse(JSON.stringify(snap28));
+  b.day = '2026-12-28';
+  a.rows.find((r) => r.s === 'openai-gpt-6-astra').x = [0.1, 0.4];
+  b.rows.find((r) => r.s === 'openai-gpt-6-astra').x = [0.05, 0.2];
+  const d = diffSnapshots(a, b);
+  const xs = d.prices.filter((p) => p.source === 'surplus');
+  assert.equal(xs.length, 2, 'input and output moves of the spot ask');
+  const xi = xs.find((p) => p.field === 'input');
+  assert.equal(xi.from, 0.1);
+  assert.equal(xi.to, 0.05);
+  assert.equal(xi.pct, -50);
+  assert.equal(xi.spot, true, 'a surplus move is marked as a spot ask');
+  assert.equal(d.prices.filter((p) => p.source === 'venice').length, 0, 'unchanged listed prices are not reported');
+});
+
+test('makeSnapshot stores the spot ask and the free flag', () => {
+  const rows2 = buildRows(
+    parseVenice({ data: [
+      { id: 'openai-gpt-oss-120b', type: 'text', model_spec: { name: 'GPT-OSS 120B', pricing: { input: { usd: 0.12 }, output: { usd: 0.6 } } } },
+      { id: 'free-model', type: 'text', model_spec: { name: 'Free', pricing: { input: { usd: 0 }, output: { usd: 0 } } } },
+    ] }),
+    [], new Map(),
+    { prices: parseSurplusPrices(SURPLUS_PRICES), markets: parseSurplusMarkets(SURPLUS_MARKETS) },
+  );
+  const snap = makeSnapshot({ fetched_at: 'x', rows: rows2, diem: { supply: 1, staked: 1, share_pct: 100 }, antseed: { ok: false }, surplus: { ok: true, markets: 3, reference_models: 3 }, counts: {} }, '2026-12-28');
+  const oss = snap.rows.find((r) => r.s === 'openai-gpt-oss-120b');
+  assert.deepEqual(oss.x, [0.07, 0.3], 'spot ask in USD per 1M stored as x');
+  assert.equal(oss.f, 0);
+  assert.equal(snap.rows.find((r) => r.s === 'free-model').f, 1);
+  assert.equal(snap.surplus.markets, 3);
+  const h = historyFor([snap], 'openai-gpt-oss-120b');
+  assert.equal(h.days[0].surplus.blend, 0.1275);
+  assert.equal(h.days[0].surplus.spot, true);
+});
+
+test('modelPageHtml: every source, cheapest, gap, inline SVG chart, watchlist toggle, no external assets', () => {
+  const sp = parseSurplusPrices(SURPLUS_PRICES);
+  const mk = parseSurplusMarkets(SURPLUS_MARKETS);
+  const r = buildRows(parseVenice({ data: [{ id: 'openai-gpt-oss-120b', type: 'text', model_spec: { name: 'GPT-OSS 120B', pricing: { input: { usd: 0.12 }, output: { usd: 0.6 } } } }] }), [], new Map(), { prices: sp, markets: mk });
+  const row = r.find((x) => x.slug === 'openai-gpt-oss-120b');
+  const page = modelPageHtml(row, [
+    { day: '2026-12-27', venice: { input: 0.12, output: 0.6, blend: 0.24 }, openrouter: null, antseed: null, surplus: { input: 0.1, output: 0.4, blend: 0.175, spot: true } },
+    { day: '2026-12-28', venice: { input: 0.12, output: 0.6, blend: 0.24 }, openrouter: null, antseed: null, surplus: { input: 0.07, output: 0.3, blend: 0.1275, spot: true } },
+  ], { fetchedAt: '2026-12-28T10:00:00.000Z', day: '2026-12-28' });
+  assert.ok(page.startsWith('<!doctype html>'));
+  assert.ok(page.includes('name="viewport"'), 'mobile viewport');
+  assert.ok(page.includes('<svg'), 'inline SVG chart');
+  assert.ok(page.includes('<polyline'), 'a line with 2 days');
+  assert.ok(page.includes('Surplus spot ask'), 'the spot ask row is shown');
+  assert.ok(page.includes('$0.07'), 'the spot input price is shown in USD per 1M');
+  assert.ok(page.includes('98 sellers'), 'seller count shown');
+  assert.ok(page.includes('99.9'), 'live discount shown');
+  assert.ok(page.includes('Cheapest:'), 'cheapest place shown');
+  assert.ok(page.includes('gap'), 'the % gap is explained');
+  assert.ok(page.includes("localStorage"), 'watchlist toggle uses localStorage');
+  assert.ok(page.includes('/api/model?slug=openai-gpt-oss-120b'), 'links to its JSON');
+  assert.ok(!/src="https?:/.test(page), 'nothing loaded from outside');
+  assert.ok(!/<link[^>]+rel="stylesheet"/.test(page), 'no external stylesheet');
+  for (const t of ['div', 'table', 'tbody', 'thead', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'footer', 'button']) {
+    const open = (page.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (page.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `${t} tags balance`);
+  }
+  // a free row page says so and has no cheapest
+  const fr = buildRows(parseVenice({ data: [{ id: 'free-model', type: 'text', model_spec: { name: 'Free', pricing: { input: { usd: 0 }, output: { usd: 0 } } } }] }), [], new Map()).find((x) => x.slug === 'free-model');
+  const fp = modelPageHtml(fr, [], { fetchedAt: 'x' });
+  assert.ok(fp.includes('free listing'));
+  assert.ok(fp.includes('Free listing: no priced offer to compare'));
+  assert.ok(fp.includes('No stored snapshot holds this model yet'));
+  assert.ok(!fp.includes('<polyline'), 'no chart with no history');
+});
+
+test('atomFeed: valid Atom 1.0 with an entry per change, each linking to /m/<slug>', () => {
+  const xml = atomFeed({
+    origin: 'https://app-price-board.example',
+    day: '2026-12-28',
+    fetchedAt: '2026-12-28T10:00:00.000Z',
+    againstDay: '2026-12-27',
+    changes: {
+      prices: [
+        { slug: 'z-ai-glm-5-3', source: 'antseed', field: 'input', from: 0.25, to: 0.2, pct: -20, dir: 'down' },
+        { slug: 'openai-gpt-oss-120b', source: 'surplus', field: 'input', from: 0.1, to: 0.07, pct: -30, dir: 'down', spot: true },
+      ],
+      added: ['openai-gpt-6-astra (antseed)'],
+      removed: ['old-model'],
+      diem: { supply_from: 37694.5, supply_to: 37694.51, supply_delta: 0.01, staked_from: 29594.1, staked_to: 29594.09, staked_delta: -0.01, share_pct_to: 78.51 },
+    },
+  });
+  assert.ok(xml.startsWith('<?xml version="1.0" encoding="utf-8"?>'));
+  assert.ok(xml.includes('<feed xmlns="http://www.w3.org/2005/Atom">'));
+  assert.ok(xml.includes('<title>Inference price board — changes (2026-12-28)</title>'));
+  assert.equal((xml.match(/<entry>/g) || []).length, 5, '2 price moves + 1 added + 1 removed + 1 diem');
+  assert.equal((xml.match(/<\/entry>/g) || []).length, 5);
+  assert.ok(xml.includes('<link href="https://app-price-board.example/m/z-ai-glm-5-3"/>'), 'price move links to the model page');
+  assert.ok(xml.includes('https://app-price-board.example/m/openai-gpt-oss-120b#2026-12-28-surplus-input'), 'a unique entry id');
+  assert.ok(xml.includes('rose') || xml.includes('fell'), 'the move direction in words');
+  assert.ok(xml.includes('spot ask that varies per offer'), 'the surplus spot note is carried');
+  assert.ok(xml.includes('DIEM staked 29594.1 → 29594.09'), 'diem delta entry');
+  assert.ok(!/&(?!amp;|lt;|gt;|quot;|#39;)/.test(xml.replace(/<\?xml[^>]*\?>/, '')), 'no bare ampersands');
+  const empty = atomFeed({ origin: 'https://x.example', day: '2026-12-28', fetchedAt: 't', changes: { prices: [], added: [], removed: [] } });
+  assert.equal((empty.match(/<entry>/g) || []).length, 0, 'a quiet day is an empty but valid feed');
+  assert.ok(empty.includes('<feed xmlns="http://www.w3.org/2005/Atom">'));
+});
+
+test('llmsTxt describes the board, all endpoints, units, the blend and source attribution', () => {
+  const t = llmsTxt({ origin: 'https://app-price-board.example', fetchedAt: '2026-12-28T10:00:00.000Z', counts: { venice_text_priced: 148, matched_any: 80 } });
+  for (const s of ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/cheapest', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/board', '/api/prices.csv', '/api/health', '/m/<slug>', '/feed.xml', '/llms.txt']) {
+    assert.ok(t.includes(s), `mentions ${s}`);
+  }
+  assert.ok(t.includes('0.75 x input + 0.25 x output'), 'states the blend');
+  assert.ok(t.includes('USD per 1M tokens'), 'states the unit');
+  assert.ok(t.includes('micro-dollars'), 'states the surplus unit handling');
+  assert.ok(t.includes('antseedstats.com') && t.includes('CC BY 4.0'), 'AntSeed attribution');
+  assert.ok(t.includes('Surplus Intelligence'), 'Surplus attribution');
+  assert.ok(t.includes('never 0'), 'states the null rule');
+  assert.ok(t.includes('https://app-price-board.example/m/<slug>'));
 });
 
 console.log(`\n${passed} tests passed${process.exitCode ? ' (with failures)' : ''}`);

@@ -1,0 +1,313 @@
+// node test/smoke.mjs — boots worker/index.js against stubbed upstreams + an in-memory D1 and
+// checks every route answers 200 and that the v2 done-when markers are actually in the bodies.
+// Not a unit test: a local end-to-end run of the routes a user or agent hits.
+
+import assert from 'node:assert/strict';
+
+const VENICE = { data: [
+  { id: 'gemini-4-carbon', type: 'text', model_spec: { name: 'Gemini 4 Carbon', pricing: { input: { usd: 5 }, output: { usd: 25 }, cache_input: { usd: 0.25 } } } },
+  { id: 'z-ai-glm-5-3', type: 'text', model_spec: { name: 'GLM 5.3', pricing: { input: { usd: 1.75 }, output: { usd: 5.5 } } } },
+] };
+const OPENROUTER = { data: [
+  { id: 'google/gemini-4-carbon', name: 'Gemini 4 Carbon', pricing: { prompt: '0.000004', completion: '0.00002', input_cache_read: '0.0000002' } },
+  { id: 'z-ai/glm-5.3', name: 'GLM 5.3', pricing: { prompt: '0.00000175', completion: '0.0000055' } },
+  { id: 'x/free-giveaway-model:free', name: 'Free Giveaway', pricing: { prompt: '0', completion: '0' } },
+] };
+const ANTSEED = { data: { total: 2, listings: [
+  { model: 'gemini-4-carbon', seller: 'HallPass', seller_name: 'HallPass', input_usd_per_m: 0.8, output_usd_per_m: 1.99, trusted: true, live: true },
+  { model: 'free-giveaway-model', seller: 'FreeCo', seller_name: 'FreeCo', input_usd_per_m: 0, output_usd_per_m: 0, trusted: true, live: true, free: true },
+] }, meta: { as_of_block: 1 } };
+const ANTSEED_SUMMARY = { data: { active_users: { sellers: 108, buyers: 5000, total: 8000, diem_stakers: 77 }, windows: { '24h': { buyers: 444, sellers: 86, settles: 17877, settled_usd: '12323.80' }, '7d': { settled_usd: '156701.72', sellers: 127, buyers: 786 }, '30d': { settled_usd: '419627.01' } }, lifetime: { settles: 1327158, settled_usd: '869493.03', buyers: 2742, sellers: 375 }, paid_usage_24h: { requests: 869863, tokens: 74881081813, models: 331 }, savings_vs_openrouter: { saved_usd: '468197.94' }, run_rate: { week_over_week_pct: 29.1 } }, meta: { as_of_ts: 1798435507, as_of_block: 76267467 } };
+const ANTSEED_SELLERS = { data: { total: 375, sellers: [
+  { name: 'GesundAI', revenue_usd: '227781.38', revenue_24h_usd: '6703.33', revenue_7d_usd: '87972.57', revenue_30d_usd: '193599.83', models: 7, settles: 238262, reputation: 100, organic: true, verified: true, live: true },
+  { name: 'Inspectant', revenue_usd: '64439.91', revenue_24h_usd: '2328.50', revenue_7d_usd: '21460.07', revenue_30d_usd: '49295.44', models: 47, settles: 75435, reputation: 87.9, organic: false, verified: true, live: true },
+  { name: 'Banter', revenue_usd: '26304.69', revenue_24h_usd: '511.74', revenue_7d_usd: '2601.17', revenue_30d_usd: '19210.78', models: 50, settles: 33217, reputation: 72, organic: true, verified: true, live: true },
+] }, meta: { as_of_ts: 1798443910 } };
+const SURPLUS_PRICES = { models: [
+  { model: 'gemini-4-carbon', displayName: 'Google: Gemini 4 Carbon', modelProvider: 'Google', providers: [{ provider: 'venice', providerName: 'Venice AI', providerModelId: 'gemini-4-carbon', pricing: { input: 5, output: 25 } }] },
+  { model: 'z-ai-glm-5.3', displayName: 'Z.AI: GLM 5.3', modelProvider: 'Z.AI', providers: [
+    { provider: 'openrouter', providerName: 'OpenRouter', providerModelId: 'z-ai/glm-5.3', pricing: { input: 1.75, output: 5.5 } },
+    { provider: 'venice', providerName: 'Venice AI', providerModelId: 'z-ai-glm-5-3', pricing: { input: 1.75, output: 5.5 } },
+  ] },
+] };
+const SURPLUS_MARKETS = { markets: [
+  { model: 'gemini-4-carbon', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: 12, median_live_discount_pct: 5, num_sellers: 12, healthy_seller_count: 9 },
+] };
+const DIEM_SUPPLY_HEX = '0x' + (37694506118353310000000n).toString(16);
+const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
+
+function fakeD1() {
+  const rows = new Map();
+  let diemLast = null;
+  const stmt = (sql) => {
+    let args = [];
+    const s = {
+      bind(...a) { args = a; return s; },
+      async first() {
+        if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
+        if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
+        if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
+        return null;
+      },
+      async all() {
+        if (/SELECT day, json FROM snapshots ORDER BY day DESC LIMIT \?/.test(sql)) {
+          const list = [...rows.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
+          return { results: list.map((r) => ({ day: r.day, json: r.json })) };
+        }
+        return { results: [] };
+      },
+      async run() {
+        if (/INSERT OR IGNORE INTO snapshots/.test(sql)) { if (!rows.has(args[0])) rows.set(args[0], { day: args[0], json: args[1], created_at: args[2] }); }
+        if (/INSERT OR REPLACE INTO diem_last/.test(sql)) diemLast = { supply: args[0], staked: args[1], share_pct: args[2], read_at: args[3] };
+        return { success: true };
+      },
+    };
+    return s;
+  };
+  return { rows, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; } };
+}
+
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url);
+  const j = (o) => new Response(JSON.stringify(o), { status: 200, headers: { 'content-type': 'application/json' } });
+  if (u.startsWith('https://api.venice.ai/')) return j(VENICE);
+  if (u.startsWith('https://openrouter.ai/')) return j(OPENROUTER);
+  if (u.startsWith('https://antseedstats.com/api/v1/prices')) return j(ANTSEED);
+  if (u.startsWith('https://antseedstats.com/api/v1/network/summary')) return j(ANTSEED_SUMMARY);
+  if (u.startsWith('https://antseedstats.com/api/v1/sellers')) return j(ANTSEED_SELLERS);
+  if (u.startsWith('https://api.surplusintelligence.ai/v1/prices')) return j(SURPLUS_PRICES);
+  if (u.startsWith('https://api.surplusintelligence.ai/api/markets')) return j(SURPLUS_MARKETS);
+  if (u.startsWith('https://mainnet.base.org') || u.includes('publicnode') || u.includes('llamarpc') || u.includes('merkle') || u.includes('drpc')) {
+    const body = JSON.parse(init.body ?? '{}');
+    return j({ jsonrpc: '2.0', id: 1, result: String(body?.params?.[0]?.data ?? '').startsWith('0x18160ddd') ? DIEM_SUPPLY_HEX : DIEM_STAKED_HEX });
+  }
+  return new Response('down', { status: 503 });
+};
+
+const worker = (await import(`../worker/index.js?smoke=1`)).default;
+const db = fakeD1();
+const env = { DB: db };
+
+const call = async (path) => {
+  const res = await worker.fetch(new Request('https://app-price-board.example' + path), env, {});
+  const text = await res.text();
+  let body = null;
+  try { body = JSON.parse(text); } catch {}
+  return { res, text, body };
+};
+
+const routes = [
+  '/', '/api/prices', '/api/board', '/api/model?slug=gemini-4-carbon', '/api/changes', '/api/alerts',
+  '/api/cheapest', '/api/history?slug=gemini-4-carbon', '/api/watchlist?slugs=gemini-4-carbon,z-ai-glm-5-3',
+  '/api/diem', '/api/antseed', '/api/surplus', '/api/health', '/api/prices.csv', '/llms.txt', '/feed.xml',
+  '/m/gemini-4-carbon', '/m/z-ai-glm-5-3',
+  '/api/stats', '/api/gaps?n=5', '/api/sellers?n=5', '/cards',
+  '/card/overview.svg', '/card/gaps.svg', '/card/diem.svg', '/card/cheapest.svg',
+  '/card/antseed.svg', '/card/surplus.svg', '/card/sources.svg', '/card/cache.svg', '/card/spread.svg',
+  '/card/overview.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
+  '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
+  '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
+];
+let fails = 0;
+for (const r of routes) {
+  const { res, text } = await call(r);
+  const ok = res.status === 200 || (r === '/' && res.status === 404);
+  if (!ok) fails++;
+  console.log(`${res.status} ${ok ? 'ok ' : 'BAD'} ${r} (${text.length} bytes)`);
+}
+
+// v2 done-when markers
+const diem = (await call('/api/diem')).body;
+assert.ok(diem.diem.supply > 0 && diem.diem.staked > 0, 'DIEM staked shown');
+assert.equal(diem.stale, false);
+console.log(`DIEM: supply ${diem.diem.supply}, staked ${diem.diem.staked}, share ${diem.diem.share_pct}%, rpc ${diem.diem.rpc}, stale ${diem.stale}`);
+
+const board = (await call('/api/board')).body;
+assert.ok(board.free_rows.length >= 1, 'free rows separated');
+assert.ok(board.free_rows.every((r) => r.free === true && r.cheapest === null), 'free rows carry no cheapest');
+assert.ok(board.rows.some((r) => r.free === true), '/api/board flags free rows in rows');
+assert.ok(board.rows.some((r) => r.surplus && r.surplus.reference), 'surplus column present');
+const prices = (await call('/api/prices')).body;
+assert.ok(prices.rows.every((r) => r.free !== true), '/api/prices rows are priced only');
+assert.equal(prices.free_rows.length, board.free_rows.length, 'both routes list the same free rows');
+assert.equal(prices.rows.length + prices.free_rows.length, board.rows.length, 'priced + free = all rows');
+console.log(`rows: ${prices.rows.length} priced + ${prices.free_rows.length} free; cheapest #1: ${board.cheapest?.[0]?.slug} ${board.cheapest?.[0]?.source} ${board.cheapest?.[0]?.blend}`);
+
+const mp = await call('/m/gemini-4-carbon');
+assert.ok(mp.text.includes('<svg'), 'model page has an inline SVG chart');
+assert.ok(mp.text.includes('<circle'), 'a single day still plots a point');
+assert.ok(mp.text.includes('Venice') && mp.text.includes('OpenRouter') && mp.text.includes('Surplus'), 'model page shows every source');
+assert.ok(mp.text.includes('watch'), 'model page has a watchlist toggle');
+console.log('model page (1 day): svg chart with a point + every source + watchlist toggle');
+
+// with a prior day stored, the chart draws a line and /api/changes has a diff
+const today = new Date().toISOString().slice(0, 10);
+const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+db.rows.set(yday, {
+  day: yday,
+  json: JSON.stringify({
+    day: yday, fetched_at: yday + 'T05:00:00.000Z',
+    rows: [
+      { k: 'gemini4carbon', s: 'gemini-4-carbon', v: [4.5, 25], o: [4, 20], a: null, x: null, f: 0 },
+      { k: 'zaiglm53', s: 'z-ai-glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: null, x: null, f: 0 },
+    ],
+    diem: { supply: 37694.5, staked: 29594.1, share_pct: 78.51 },
+    antseed: { sellers: 100, settled_24h_usd: '11000.00', models: 1 },
+  }),
+  created_at: 'x',
+});
+const w3 = (await import(`../worker/index.js?smoke=3`)).default;
+const mp2 = await w3.fetch(new Request('https://app-price-board.example/m/gemini-4-carbon'), env, {});
+const mp2text = await mp2.text();
+assert.ok(/<polyline[^>]+points="/.test(mp2text), 'multi-day chart draws a polyline');
+assert.ok(mp2text.includes('Days stored'), 'model page lists stored days');
+console.log('model page (2 days): polyline chart + days stored');
+const alerts2 = await (await w3.fetch(new Request('https://app-price-board.example/api/alerts'), env, {})).json();
+assert.equal(alerts2.against_day, yday, 'diffed against yesterday');
+assert.ok(alerts2.alerts.some((a) => a.type === 'price' && a.slug === 'gemini-4-carbon'), 'a price alert for the venice move');
+console.log(`alerts vs ${yday}: ${alerts2.count} (${alerts2.alerts.map((a) => a.type).join(', ')})`);
+const feed2 = await (await w3.fetch(new Request('https://app-price-board.example/feed.xml'), env, {})).text();
+assert.ok(feed2.includes('<entry>') && feed2.includes('/m/gemini-4-carbon'), 'Atom entries link to model pages');
+console.log(`feed.xml entries vs ${yday}: ${(feed2.match(/<entry>/g) || []).length}`);
+
+const feed = await call('/feed.xml');
+assert.ok(feed.text.includes('<feed') && feed.text.includes('xmlns="http://www.w3.org/2005/Atom"'), 'Atom feed');
+console.log(`feed.xml: ${feed.text.length} bytes, entries: ${(feed.text.match(/<entry>/g) || []).length}`);
+
+const alerts = (await call('/api/alerts')).body;
+assert.ok(Array.isArray(alerts.alerts));
+console.log(`alerts: ${alerts.count} (against_day ${alerts.against_day})`);
+
+const llms = await call('/llms.txt');
+for (const ep of ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/watchlist?slugs=', '/api/diem', '/feed.xml', '/m/<slug>', '/api/prices.csv', '/llms.txt']) {
+  assert.ok(llms.text.includes(ep), `llms.txt names ${ep}`);
+}
+console.log(`llms.txt: ${llms.text.length} bytes, names every endpoint`);
+
+// stale DIEM: all RPCs fail after a good read -> last good with its timestamp, never 0
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (/base\.org|publicnode|llamarpc|merkle|drpc/.test(String(url))) return new Response('down', { status: 503 });
+  return realFetch(url, init);
+};
+const worker2 = (await import(`../worker/index.js?smoke=2`)).default;
+const stale = await worker2.fetch(new Request('https://app-price-board.example/api/diem?fresh=1'), env, {});
+const staleBody = await stale.json();
+assert.equal(staleBody.stale, true, 'stale DIEM flagged');
+assert.ok(staleBody.read_at, 'last-good timestamp shown');
+assert.ok(staleBody.diem.staked > 0, 'last good value, never 0');
+console.log(`stale DIEM: stale=${staleBody.stale} read_at=${staleBody.read_at} staked=${staleBody.diem.staked}`);
+
+// ── v3: on-chain inference stats + stat cards ──
+const stats = (await call('/api/stats')).body;
+assert.ok(stats.diem.trend.points >= 1, 'DIEM trend has a point');
+assert.equal(stats.pricing.source_wins.total, 2, 'two matched priced rows');
+assert.equal(stats.pricing.source_wins.antseed, 1, 'antseed is cheapest on one of them');
+assert.equal(stats.pricing.biggest_gaps[0].slug, 'gemini-4-carbon');
+assert.ok(stats.pricing.biggest_gaps[0].gap_pct > 80, 'carbon gap > 80%');
+assert.equal(stats.antseed.sellers_total, 108);
+assert.equal(stats.antseed.top_sellers[0].name, 'GesundAI');
+assert.ok(stats.antseed.top_sellers[0].share_24h_pct > 50, 'top seller share of 24h settled');
+assert.equal(stats.surplus.stats.markets, 1);
+assert.equal(stats.surplus.stats.with_ask, 1);
+assert.ok(Array.isArray(stats.cards) && stats.cards.includes('/card/gaps.svg'));
+console.log(`stats: gaps #1 ${stats.pricing.biggest_gaps[0].slug} ${stats.pricing.biggest_gaps[0].gap_pct}% · source wins ${JSON.stringify(stats.pricing.source_wins.share_pct)} · top seller ${stats.antseed.top_sellers[0].name} ${stats.antseed.top_sellers[0].share_24h_pct}%`);
+
+const sellers = (await call('/api/sellers')).body;
+assert.equal(sellers.ok, true);
+assert.equal(sellers.sellers_total, 108);
+assert.equal(sellers.sellers[0].name, 'GesundAI');
+assert.ok(sellers.sellers[0].share_24h_pct > 50);
+console.log(`sellers: ${sellers.sellers.length} listed of ${sellers.sellers_read} read, #1 ${sellers.sellers[0].name} $${sellers.sellers[0].revenue_24h_usd}`);
+
+const gapsRoute = (await call('/api/gaps?n=5')).body;
+assert.equal(gapsRoute.rows[0].slug, 'gemini-4-carbon');
+assert.ok(gapsRoute.median_gap_pct !== undefined);
+
+const card = await call('/card/gaps.svg');
+assert.ok(card.res.headers.get('content-type').includes('image/svg+xml'));
+assert.ok(card.text.startsWith('<svg') && card.text.includes('</svg>'));
+assert.ok(card.text.includes('Gemini 4 Carbon'), 'the gaps card names the model');
+assert.ok(card.text.includes('%'), 'and shows the gap %');
+const diemCard = await call('/card/diem.svg');
+assert.ok(diemCard.text.includes('29,594.09') && diemCard.text.includes('78.51%'), 'diem card shows staked and share');
+const ov = await call('/card/overview.svg');
+assert.ok(ov.text.includes('$12,323.80'), 'overview card shows AntSeed 24h settled');
+const cheapestCard = await call('/card/cheapest.svg');
+assert.ok(cheapestCard.text.includes('Cheapest to run') && cheapestCard.text.includes('antseed'), 'cheapest card lists the source');
+const antCard = await call('/card/antseed.svg');
+assert.ok(antCard.text.includes('GesundAI'), 'antseed card shows the top seller');
+const cacheCard = await call('/card/cache.svg');
+assert.ok(cacheCard.text.includes('Prompt-cache savings') && cacheCard.text.includes('95%'), 'cache card shows the median saved %');
+assert.ok(cacheCard.text.includes('Gemini 4 Carbon'), 'cache card names the model');
+assert.equal(stats.cache_savings.pairs, 2, 'gemini cache price on Venice and OpenRouter');
+assert.equal(stats.cache_savings.median_saved_pct, 95);
+const unknownCard = await call('/card/nope.svg');
+assert.equal(unknownCard.res.status, 404);
+assert.ok(Array.isArray(unknownCard.body.cards) && unknownCard.body.cards.length === 9, '404 lists the cards');
+assert.ok(unknownCard.body.cards_png.includes('/card/gaps.png'), '404 lists the PNG cards');
+console.log(`cards: gaps ${card.text.length}b, diem ${diemCard.text.length}b, overview ${ov.text.length}b, cheapest ${cheapestCard.text.length}b; unknown -> 404 with list`);
+
+// v4: the same cards as PNG (pure-JS rasterizer + PNG encoder), and the spread card for one model
+const zlibSmoke = await import('node:zlib');
+const checkPng = async (path) => {
+  const res = await worker.fetch(new Request('https://app-price-board.example' + path), env, {});
+  assert.equal(res.status, 200, path + ' answers 200');
+  assert.equal(res.headers.get('content-type'), 'image/png', path + ' is image/png');
+  assert.ok((res.headers.get('cache-control') ?? '').includes('max-age=600'), path + ' caches for 10 minutes');
+  const bytes = Buffer.from(await res.arrayBuffer());
+  assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', path + ' PNG signature');
+  assert.equal(bytes.readUInt32BE(16), 1200, path + ' is 1200 wide');
+  assert.equal(bytes.readUInt32BE(20), 630, path + ' is 630 tall');
+  assert.equal(bytes[24], 8, path + ' is 8-bit');
+  assert.equal(bytes[25], 2, path + ' is RGB');
+  let off = 8;
+  let inflated = null;
+  while (off < bytes.length) {
+    const len = bytes.readUInt32BE(off);
+    const type = bytes.toString('ascii', off + 4, off + 8);
+    if (type === 'IDAT') inflated = zlibSmoke.inflateSync(bytes.subarray(off + 8, off + 8 + len));
+    off += 12 + len;
+  }
+  assert.ok(inflated && inflated.length === 630 * (1 + 1200 * 3), path + ' inflates to 630 RGB scanlines with zlib');
+  return bytes;
+};
+const gapsPng = await checkPng('/card/gaps.png');
+await checkPng('/card/overview.png');
+await checkPng('/card/diem.png');
+await checkPng('/card/cheapest.png');
+await checkPng('/card/antseed.png');
+await checkPng('/card/surplus.png');
+await checkPng('/card/sources.png');
+await checkPng('/card/cache.png');
+const spreadPng = await checkPng('/card/spread.png?slug=gemini-4-carbon');
+assert.ok(spreadPng.length > 1000 && gapsPng.length > 1000, 'PNG cards have pixel data');
+const spreadCard = await call('/card/spread.svg?slug=gemini-4-carbon');
+for (const s of ['venice', 'openrouter', 'antseed', 'surplus', '0.75 x input + 0.25 x output']) assert.ok(spreadCard.text.includes(s), 'spread card names ' + s);
+const badSpread = await call('/card/spread.png?slug=no-such-model');
+assert.equal(badSpread.res.status, 404);
+console.log(`v4 cards: 9 PNG cards (gaps ${gapsPng.length}b, spread ${spreadPng.length}b), spread by slug, zlib decode ok`);
+
+// a failed DIEM read on a card says "unavailable", never 0
+const realFetchDi = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (/base\.org|publicnode|llamarpc|merkle|drpc/.test(String(url))) return new Response('down', { status: 503 });
+  return realFetchDi(url, init);
+};
+const worker4 = (await import(`../worker/index.js?smoke=4`)).default;
+const noDiemRes = await worker4.fetch(new Request('https://app-price-board.example/card/diem.svg'), {}, {});
+const noDiemText = await noDiemRes.text();
+assert.ok(noDiemText.includes('unavailable'), 'failed DIEM card says unavailable');
+assert.ok(!/>0(\.00)?</.test(noDiemText), 'never a shown zero for a failed read');
+const noDiemStats = await (await worker4.fetch(new Request('https://app-price-board.example/api/stats'), {}, {})).json();
+assert.equal(noDiemStats.diem.unavailable, true);
+assert.equal(noDiemStats.diem.staked, null, 'stats keeps a failed read null, never 0');
+console.log(`unavailable DIEM card: ${noDiemRes.status}, says unavailable, no zero`);
+
+const csv = await call('/api/prices.csv');
+assert.ok(csv.text.split('\n')[0].includes('surplus_spot_in') && csv.text.includes('free'), 'CSV has surplus columns and free flag');
+
+const page = await call('/');
+console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);
+console.log(fails ? `\n${fails} route(s) failed` : '\nall routes answered');
+process.exitCode = fails ? 1 : 0;

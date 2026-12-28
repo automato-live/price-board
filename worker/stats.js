@@ -1,0 +1,407 @@
+// worker/stats.js — the on-chain inference statistics layer on top of the price board:
+// AntSeed network summary + top sellers, biggest price gaps, which source is cheapest how often,
+// DIEM staked share trend from daily snapshots, per-model sparkline series, and the stats object
+// served at /api/stats and the page. Pure functions, no network, no env.
+// Missing or failed reads are null (rendered as "—" or "unavailable"), never 0.
+
+import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS } from './lib.js';
+
+const median = (arr) => {
+  const a = (arr ?? []).filter((x) => typeof x === 'number' && Number.isFinite(x)).sort((p, q) => p - q);
+  if (!a.length) return null;
+  const m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+};
+
+const commas = (s) => String(s).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+/** 12345.6 -> '12,345.6'; null/NaN -> '—' (never 0). */
+export function fmtNum(n, d = 0) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+  const s = Number(n).toFixed(d);
+  const [i, f] = s.split('.');
+  return commas(i) + (f ? `.${f}` : '');
+}
+
+/** 12323.8 -> '$12,323.80'; null -> '—'. */
+export function fmtUsd(n, d = 2) {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+  return `$${fmtNum(n, d)}`;
+}
+
+/** AntSeed network summary (antseedstats.com /api/v1/network/summary) -> the numbers the board shows.
+ *  Only settled volume, users, tokens and epoch: no token price is carried. Every missing field is null. */
+export function parseAntSeedSummary(json) {
+  const d = json?.data ?? json ?? {};
+  const usd = (v) => { const n = num(v); return n === null ? null : round(n, 2); };
+  const int = (v) => { const n = num(v); return n === null ? null : Math.round(n); };
+  const w = (k) => (d?.windows && typeof d.windows === 'object' ? d.windows[k] ?? {} : {});
+  const h24 = w('24h');
+  const d7 = w('7d');
+  const d30 = w('30d');
+  const out = {
+    sellers: int(d?.active_users?.sellers),
+    buyers_total: int(d?.active_users?.buyers),
+    active_users: int(d?.active_users?.total),
+    diem_stakers: int(d?.active_users?.diem_stakers),
+    sellers_24h: int(h24.sellers),
+    buyers_24h: int(h24.buyers),
+    settles_24h: int(h24.settles),
+    settled_24h_usd: usd(h24.settled_usd),
+    sellers_7d: int(d7.sellers),
+    buyers_7d: int(d7.buyers),
+    settles_7d: int(d7.settles),
+    settled_7d_usd: usd(d7.settled_usd),
+    sellers_30d: int(d30.sellers),
+    buyers_30d: int(d30.buyers),
+    settled_30d_usd: usd(d30.settled_usd),
+    settles_lifetime: int(d?.lifetime?.settles),
+    settled_lifetime_usd: usd(d?.lifetime?.settled_usd),
+    fees_lifetime_usd: usd(d?.lifetime?.fees_usd),
+    buyers_lifetime: int(d?.lifetime?.buyers),
+    sellers_lifetime: int(d?.lifetime?.sellers),
+    requests_lifetime: int(d?.lifetime?.requests),
+    tokens_in_lifetime: int(d?.lifetime?.tokens_in),
+    tokens_out_lifetime: int(d?.lifetime?.tokens_out),
+    tokens_total: int(d?.tokens_consumed?.total),
+    tokens_paid: int(d?.tokens_consumed?.paid),
+    tokens_free: int(d?.tokens_consumed?.free),
+    paid_requests_24h: int(d?.paid_usage_24h?.requests),
+    paid_tokens_24h: int(d?.paid_usage_24h?.tokens),
+    models_paid_24h: int(d?.paid_usage_24h?.models),
+    saved_vs_openrouter_usd: usd(d?.savings_vs_openrouter?.saved_usd),
+    openrouter_list_usd: usd(d?.savings_vs_openrouter?.list_usd),
+    paid_usd: usd(d?.savings_vs_openrouter?.paid_usd),
+    run_rate_7d_usd: usd(d?.run_rate?.settled_7d_usd),
+    week_over_week_pct: num(d?.run_rate?.week_over_week_pct),
+    growth_4w: num(d?.run_rate?.growth_4w),
+    epoch: num(d?.epoch?.number) === null ? null : Math.round(Number(d.epoch.number)),
+    epoch_ends_ts: num(d?.epoch?.ends_ts) === null ? null : Math.round(Number(d.epoch.ends_ts)),
+    as_of_ts: num(json?.meta?.as_of_ts),
+    as_of_block: num(json?.meta?.as_of_block),
+  };
+  return out;
+}
+
+/** antseedstats.com /api/v1/sellers -> seller revenue list, richest first by 24h revenue.
+ *  Addresses are not kept: the board shows names, revenue and model counts only. */
+export function parseAntSeedSellers(json, n = 12) {
+  const raw = json?.data?.sellers;
+  if (!Array.isArray(raw)) return { total: null, sellers: [], as_of_ts: num(json?.meta?.as_of_ts) };
+  const usd = (v) => { const x = num(v); return x === null ? null : round(x, 2); };
+  const list = [];
+  for (const s of raw) {
+    if (!s || typeof s !== 'object') continue;
+    const name = String(s.name ?? '').trim().slice(0, 60);
+    if (!name) continue;
+    list.push({
+      name,
+      verified: s.verified === true,
+      live: s.live !== false,
+      organic: s.organic === true,
+      tee: s.tee_advertised === true,
+      models: num(s.models) === null ? null : Math.round(Number(s.models)),
+      reputation: num(s.reputation) === null ? null : round(Number(s.reputation), 2),
+      settles: num(s.settles) === null ? null : Math.round(Number(s.settles)),
+      requests: num(s.requests) === null ? null : Math.round(Number(s.requests)),
+      revenue_usd: usd(s.revenue_usd),
+      revenue_24h_usd: usd(s.revenue_24h_usd),
+      revenue_7d_usd: usd(s.revenue_7d_usd),
+      revenue_30d_usd: usd(s.revenue_30d_usd),
+    });
+  }
+  list.sort((a, b) => (b.revenue_24h_usd ?? -1) - (a.revenue_24h_usd ?? -1) || (b.revenue_7d_usd ?? -1) - (a.revenue_7d_usd ?? -1) || a.name.localeCompare(b.name));
+  const total = num(json?.data?.total);
+  return { total: total === null ? list.length : Math.round(total), sellers: list.slice(0, n), as_of_ts: num(json?.meta?.as_of_ts) };
+}
+
+/** Add each top seller's share of the network's 24h settled volume (null when either side is unknown). */
+export function antseedTopSellers(sellerList, settled24, n = 10) {
+  const list = Array.isArray(sellerList) ? sellerList : [];
+  const total = num(settled24);
+  const withShare = list.map((s) => ({
+    ...s,
+    share_24h_pct: total !== null && total > 0 && s.revenue_24h_usd !== null && s.revenue_24h_usd !== undefined ? round((s.revenue_24h_usd / total) * 100, 1) : null,
+  }));
+  return withShare.slice(0, n);
+}
+
+/** Biggest % gaps between the cheapest and the priciest priced source on matched, non-free models. */
+export function biggestGaps(rows, n = 8) {
+  const list = paidRows(rows)
+    .filter((r) => r && r.free !== true && r.matched && r.gap_pct !== null && r.gap_pct !== undefined && r.cheapest && r.priciest && r.priciest.blend > 0)
+    .sort((a, b) => b.gap_pct - a.gap_pct || String(a.slug).localeCompare(String(b.slug)))
+    .slice(0, n)
+    .map((r, i) => ({
+      rank: i + 1,
+      slug: r.slug,
+      name: r.name ?? r.slug,
+      gap_pct: r.gap_pct,
+      times: r.cheapest.blend > 0 ? round(r.priciest.blend / r.cheapest.blend, 1) : null,
+      cheapest: { source: r.cheapest.source, input: r.cheapest.input, output: r.cheapest.output, blend: r.cheapest.blend, spot: r.cheapest.spot === true },
+      priciest: { source: r.priciest.source, input: r.priciest.input, output: r.priciest.output, blend: r.priciest.blend, spot: r.priciest.spot === true },
+    }));
+  const all = paidRows(rows)
+    .filter((r) => r && r.free !== true && r.matched && r.gap_pct !== null && r.gap_pct !== undefined)
+    .map((r) => r.gap_pct);
+  const avg = all.length ? round(all.reduce((a, b) => a + b, 0) / all.length, 1) : null;
+  return { rows: list, compared: all.length, avg_gap_pct: avg, median_gap_pct: median(all) === null ? null : round(median(all), 1) };
+}
+
+/** How often each of the four sources is the cheapest place for the same matched model. */
+export function sourceWins(rows) {
+  const wins = { venice: 0, openrouter: 0, antseed: 0, surplus: 0 };
+  let total = 0;
+  const gaps = [];
+  for (const r of paidRows(rows)) {
+    if (!r || r.free === true || !r.matched || !r.cheapest) continue;
+    const s = r.cheapest.source;
+    if (wins[s] === undefined) continue;
+    wins[s] += 1;
+    total += 1;
+    if (r.gap_pct !== null && r.gap_pct !== undefined) gaps.push(r.gap_pct);
+  }
+  const share = {};
+  for (const k of Object.keys(wins)) share[k] = total > 0 ? round((wins[k] / total) * 100, 1) : null;
+  return { ...wins, total, share_pct: share, gap_rows: gaps.length, median_gap_pct: median(gaps) === null ? null : round(median(gaps), 1) };
+}
+
+/** DIEM staked by UTC day from stored snapshots (oldest first), with today's live read appended when
+ *  its day is not stored yet. A failed read never becomes a point: it stays null. */
+export function diemTrend(snapshots, current = null) {
+  const byDay = new Map();
+  for (const s of snapshots ?? []) {
+    const d = s?.diem;
+    if (!s?.day || !d || d.staked === null || d.staked === undefined) continue;
+    byDay.set(s.day, { day: s.day, supply: d.supply ?? null, staked: d.staked, share_pct: d.share_pct ?? null });
+  }
+  const today = current?.fetched_at ? String(current.fetched_at).slice(0, 10) : null;
+  if (today && current && !current.unavailable && current.staked !== null && current.staked !== undefined && !byDay.has(today)) {
+    byDay.set(today, { day: today, supply: current.supply ?? null, staked: current.staked, share_pct: current.share_pct ?? null });
+  }
+  const days = [...byDay.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+  const first = days[0] ?? null;
+  const last = days[days.length - 1] ?? null;
+  const both = first && last && first !== last;
+  return {
+    days,
+    points: days.length,
+    from_day: first?.day ?? null,
+    to_day: last?.day ?? null,
+    staked_delta: both ? round(last.staked - first.staked, 2) : null,
+    share_delta_pct: both && first.share_pct !== null && last.share_pct !== null ? round(last.share_pct - first.share_pct, 2) : null,
+  };
+}
+
+/** AntSeed network totals by UTC day from stored snapshots (sellers, settled 24h), today appended. */
+export function antseedTrend(snapshots, current = null) {
+  const byDay = new Map();
+  for (const s of snapshots ?? []) {
+    const a = s?.antseed;
+    if (!s?.day || !a) continue;
+    if (a.sellers === null || a.sellers === undefined) continue;
+    byDay.set(s.day, { day: s.day, sellers: a.sellers ?? null, settled_24h_usd: num(a.settled_24h_usd), models: a.models ?? null });
+  }
+  const today = current?.fetched_at ? String(current.fetched_at).slice(0, 10) : null;
+  if (today && current && current.ok === true && current.sellers !== null && current.sellers !== undefined && !byDay.has(today)) {
+    byDay.set(today, { day: today, sellers: current.sellers ?? null, settled_24h_usd: num(current.settled_24h_usd), models: current.models_matched ?? null });
+  }
+  const days = [...byDay.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+  const first = days[0] ?? null;
+  const last = days[days.length - 1] ?? null;
+  const both = first && last && first !== last;
+  return {
+    days,
+    points: days.length,
+    from_day: first?.day ?? null,
+    to_day: last?.day ?? null,
+    sellers_delta: both && first.sellers !== null && last.sellers !== null ? last.sellers - first.sellers : null,
+  };
+}
+
+/** Prompt-cache savings: what a cached input token costs vs a fresh input token, on the sources that
+ *  list a cache price (Venice cache_input, OpenRouter input_cache_read). A cache price of null or 0 is
+ *  how a list says "no cache price" and is not counted as a saving; a cache price above the fresh input
+ *  is dropped as bad data. AntSeed lists no cache price, so it is not in here. Free rows stay out. */
+export function cacheSavings(rows) {
+  const pairs = [];
+  for (const r of paidRows(rows)) {
+    if (!r || r.free === true) continue;
+    const add = (source, entry) => {
+      const input = num(entry?.input);
+      const cache = num(entry?.cache);
+      if (input === null || input <= 0 || cache === null || cache <= 0 || cache > input) return;
+      pairs.push({
+        slug: r.slug,
+        name: r.name ?? r.slug,
+        source,
+        input: round(input),
+        cache: round(cache),
+        saved_pct: round(((input - cache) / input) * 100, 1),
+      });
+    };
+    add('venice', r.venice);
+    add('openrouter', r.openrouter);
+  }
+  const spread = (list) => {
+    const vals = list.map((p) => p.saved_pct);
+    const m = median(vals);
+    return {
+      pairs: list.length,
+      models: new Set(list.map((p) => p.slug)).size,
+      median_saved_pct: m === null ? null : round(m, 1),
+      max_saved_pct: vals.length ? round(Math.max(...vals), 1) : null,
+    };
+  };
+  const overall = spread(pairs);
+  const top = pairs
+    .slice()
+    .sort((a, b) => b.saved_pct - a.saved_pct || String(a.slug).localeCompare(String(b.slug)) || a.source.localeCompare(b.source))
+    .slice(0, 6);
+  return {
+    pairs: overall.pairs,
+    models: overall.models,
+    median_saved_pct: overall.median_saved_pct,
+    max_saved_pct: overall.max_saved_pct,
+    by_source: {
+      venice: spread(pairs.filter((p) => p.source === 'venice')),
+      openrouter: spread(pairs.filter((p) => p.source === 'openrouter')),
+    },
+    top,
+    note: 'cached input (prompt-cache read) vs fresh input, USD per 1M tokens, from the Venice and OpenRouter lists; a cache price of null or 0 is treated as not listed; AntSeed lists no cache price',
+  };
+}
+
+const pairOf = (arr) => (Array.isArray(arr) && arr.length === 2 ? { input: arr[0], output: arr[1] } : null);
+
+/** Cheapest blended price stored for one compact snapshot row (null for a free row or no price). */
+function snapRowBlend(row) {
+  if (!row || row.f === 1) return null;
+  const vals = [];
+  for (const p of [row.v, row.o, row.a, row.x]) {
+    const pair = pairOf(p);
+    if (!pair) continue;
+    const b = blend(pair.input, pair.output);
+    if (b !== null) vals.push(round(b, 4));
+  }
+  return vals.length ? Math.min(...vals) : null;
+}
+
+/** Per-model sparkline series: the cheapest blended price on each stored UTC day (last `days` days). */
+export function historySparks(snapshots, rows, { days = 14 } = {}) {
+  const snaps = (snapshots ?? [])
+    .filter((s) => s && s.day)
+    .slice()
+    .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0))
+    .slice(-Math.max(1, days));
+  const by_slug = {};
+  for (const r of rows ?? []) {
+    if (!r || r.free === true || !r.matched) continue;
+    const series = snaps.map((s) => {
+      const row = (s.rows ?? []).find((x) => x && (x.k === r.key || x.s === r.slug));
+      return row ? snapRowBlend(row) : null;
+    });
+    if (series.some((v) => v !== null)) by_slug[r.slug] = series;
+  }
+  return { days: snaps.map((s) => s.day), by_slug };
+}
+
+/** Market-level Surplus Intelligence aggregates from parsed /api/markets rows. Nulls stay null. */
+export function surplusStats(markets) {
+  const list = Array.isArray(markets) ? markets : [];
+  const withAsk = list.filter((m) => m && m.ask && m.ask.blend !== null && m.ask.blend !== undefined);
+  const disc = list.map((m) => m?.live_discount_pct).filter((n) => typeof n === 'number' && Number.isFinite(n));
+  const sellers = list.map((m) => m?.sellers).filter((n) => typeof n === 'number' && Number.isFinite(n));
+  const vols = list.map((m) => m?.volume_24h).filter((n) => typeof n === 'number' && Number.isFinite(n));
+  const reqs = list.map((m) => m?.requests_24h).filter((n) => typeof n === 'number' && Number.isFinite(n));
+  const top = list
+    .filter((m) => m && typeof m.live_discount_pct === 'number' && Number.isFinite(m.live_discount_pct))
+    .sort((a, b) => b.live_discount_pct - a.live_discount_pct)
+    .slice(0, 5)
+    .map((m) => ({
+      slug: m.slug,
+      live_discount_pct: m.live_discount_pct,
+      sellers: m.sellers ?? null,
+      ask: m.ask && m.ask.blend !== null && m.ask.blend !== undefined ? { input: m.ask.input, output: m.ask.output, blend: m.ask.blend, source_side: m.ask.source_side ?? null } : null,
+    }));
+  const medDisc = median(disc);
+  return {
+    markets: list.length,
+    with_ask: withAsk.length,
+    median_live_discount_pct: medDisc === null ? null : round(medDisc, 1),
+    max_live_discount_pct: disc.length ? round(Math.max(...disc), 1) : null,
+    median_sellers: sellers.length ? Math.round(median(sellers)) : null,
+    volume_24h_sum: vols.length ? round(vols.reduce((a, b) => a + b, 0), 2) : null,
+    requests_24h_sum: reqs.length ? Math.round(reqs.reduce((a, b) => a + b, 0)) : null,
+    top_discount: top,
+  };
+}
+
+/** Everything /api/stats returns: the pricing + on-chain inference statistics, from one board read. */
+export function inferenceStats(board, { snaps = null } = {}) {
+  const rows = board?.rows ?? [];
+  const diem = board?.diem ?? {};
+  const ant = board?.antseed ?? {};
+  const sp = board?.surplus ?? {};
+  const paid = paidRows(rows);
+  const matched = paid.filter((r) => r && r.matched && r.cheapest && r.cheapest.blend !== null);
+  const dTrend = diemTrend(snaps ?? [], diem);
+  const aTrend = antseedTrend(snaps ?? [], ant);
+  const summary = ant.summary ?? null;
+  const sellerTotal = ant.top_sellers?.total ?? null;
+  const topSellers = antseedTopSellers(ant.top_sellers?.sellers ?? [], summary?.settled_24h_usd ?? num(ant.settled_24h_usd), 10);
+  const gaps = biggestGaps(rows, 8);
+  const wins = sourceWins(rows);
+  return {
+    fetched_at: board?.fetched_at ?? null,
+    day: board?.fetched_at ? String(board.fetched_at).slice(0, 10) : null,
+    blend_basis: BLEND_BASIS,
+    counts: board?.counts ?? null,
+    pricing: {
+      biggest_gaps: gaps.rows,
+      avg_gap_pct: gaps.avg_gap_pct,
+      median_gap_pct: gaps.median_gap_pct,
+      gaps_compared: gaps.compared,
+      cheapest: cheapestList(rows, 10),
+      source_wins: wins,
+      ripe_for_checking: cheapestList(rows, 200).filter((c) => {
+        const r = rows.find((x) => x.slug === c.slug);
+        return r && r.venice && c.source !== 'venice' && r.venice.blend > 0 && c.blend < r.venice.blend * 0.5;
+      }).length,
+    },
+    free_rows: freeRows(rows).length,
+    matched_rows: matched.length,
+    cache_savings: cacheSavings(rows),
+    diem: {
+      unavailable: diem.unavailable === true,
+      stale: diem.stale === true,
+      supply: diem.unavailable ? null : diem.supply ?? null,
+      staked: diem.unavailable ? null : diem.staked ?? null,
+      share_pct: diem.unavailable ? null : diem.share_pct ?? null,
+      read_at: diem.read_at ?? diem.fetched_at ?? null,
+      reason: diem.reason ?? null,
+      trend: dTrend,
+    },
+    antseed: {
+      ok: ant.ok === true,
+      error: ant.ok ? null : ant.error ?? 'no answer',
+      sales_summary: ant.ok ? summary : null,
+      sellers_total: ant.ok ? (summary?.sellers ?? ant.sellers ?? null) : null,
+      sellers_read: sellerTotal,
+      top_sellers: topSellers,
+      partial: ant.partial === true,
+      listings_read: ant.listings_read ?? null,
+      listings_total: ant.listings_total ?? null,
+      trend: aTrend,
+    },
+    surplus: {
+      ok: sp.ok === true,
+      error: sp.ok ? null : sp.error ?? 'no answer',
+      reference_models: sp.ok ? sp.reference_models ?? null : null,
+      markets: sp.ok ? sp.markets ?? null : null,
+      models_matched: sp.ok ? sp.models_matched ?? null : null,
+      spot_matched: sp.ok ? sp.spot_matched ?? null : null,
+      stats: sp.ok ? sp.stats ?? null : null,
+    },
+  };
+}

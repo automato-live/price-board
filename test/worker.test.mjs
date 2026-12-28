@@ -26,7 +26,7 @@ const VENICE = {
 };
 const OPENROUTER = {
   data: [
-    { id: 'google/gemini-4-carbon', name: 'Google: Gemini 4 Carbon', pricing: { prompt: '0.000004', completion: '0.00002' } },
+    { id: 'google/gemini-4-carbon', name: 'Google: Gemini 4 Carbon', pricing: { prompt: '0.000004', completion: '0.00002', input_cache_read: '0.0000002' } },
     { id: 'z-ai/glm-5.3', name: 'Z.AI: GLM 5.3', pricing: { prompt: '0.00000175', completion: '0.0000055' } },
     { id: 'openai/gpt-6-astra', name: 'OpenAI: GPT-6 Astra', pricing: { prompt: '0.00001', completion: '0.00005' } },
     { id: 'z-ai/glm-5.3:free', name: 'Z.AI: GLM 5.3 (free)', pricing: { prompt: '0', completion: '0' } },
@@ -34,19 +34,45 @@ const OPENROUTER = {
 };
 const ANTSEED_PRICES = {
   data: {
-    total: 3,
+    total: 5,
     listings: [
       { seller: '0xaaa', seller_name: 'HallPass', model: 'openai-gpt-6-astra', input_usd_per_m: 0.04, output_usd_per_m: 0.2, trusted: true, live: true, health: 'healthy' },
       { seller: '0xbbb', seller_name: 'Venice.ai Proxy', model: 'openai-gpt-6-astra', input_usd_per_m: 0.05, output_usd_per_m: 0.25, trusted: true, live: true, health: 'healthy' },
       { seller: '0xaaa', seller_name: 'HallPass', model: 'z-ai-glm-5-3', input_usd_per_m: 0.2, output_usd_per_m: 0.6, trusted: true, live: true, health: 'healthy' },
       { seller: '0xccc', seller_name: 'Untrusted', model: 'z-ai-glm-5-3', input_usd_per_m: 0.001, output_usd_per_m: 0.001, trusted: false, live: true },
+      // a free trusted seller lists a model that is otherwise unpriced: it becomes a free row, not a priced one
+      { seller: '0xfff', seller_name: 'FreeOnly', model: 'free-giveaway-model', input_usd_per_m: 0, output_usd_per_m: 0, trusted: true, live: true, free: true },
     ],
   },
   meta: { as_of_block: 76226966 },
 };
+// Surplus Intelligence: /v1/prices in USD per 1M, /api/markets in micro-dollars per 1M
+const SURPLUS_PRICES = {
+  models: [
+    { model: 'gemini-4-carbon', displayName: 'Google: Gemini 4 Carbon', modelProvider: 'Google', providers: [{ provider: 'venice', providerName: 'Venice AI', providerModelId: 'gemini-4-carbon', pricing: { input: 5, output: 25, cacheRead: 0.25 } }] },
+    { model: 'openai-gpt-oss-120b', displayName: 'OpenAI: GPT-OSS 120B', modelProvider: 'OpenAI', providers: [{ provider: 'venice', providerName: 'Venice AI', providerModelId: 'openai-gpt-oss-120b', pricing: { input: 0.1, output: 0.5 } }] },
+    { model: 'z-ai-glm-5.3', displayName: 'Z.AI: GLM 5.3', modelProvider: 'Z.AI', providers: [
+      { provider: 'openrouter', providerName: 'OpenRouter', providerModelId: 'z-ai/glm-5.3', pricing: { input: 1.75, output: 5.5 } },
+      { provider: 'venice', providerName: 'Venice AI', providerModelId: 'z-ai-glm-5-3', pricing: { input: 1.75, output: 5.5 } },
+    ] },
+  ],
+};
+const SURPLUS_MARKETS = {
+  markets: [
+    { model: 'openai-gpt-oss-120b', best_trusted_input_per_1m: 70000, best_trusted_output_per_1m: 300000, best_input_per_1m: 70000, best_output_per_1m: 300000, direct_input_per_1m: 700000, direct_output_per_1m: 3000000, best_live_discount_pct: 99.9, median_live_discount_pct: 85, num_sellers: 98, healthy_seller_count: 337 },
+    { model: 'gemini-4-carbon', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, healthy_seller_count: 9 },
+  ],
+};
 const ANTSEED_SUMMARY = {
   data: { active_users: { sellers: 108 }, windows: { '24h': { buyers: 444, settled_usd: '12323.80' }, '7d': { settled_usd: '156701.72' } }, lifetime: { settles: 1327158 } },
   meta: { as_of_ts: 1798435507 },
+};
+const ANTSEED_SELLERS = {
+  data: { total: 375, sellers: [
+    { address: '0x983e9de990b9ac8d36d373db5d0b49a4d7f7d826', name: 'GesundAI', revenue_usd: '227781.38', revenue_24h_usd: '6703.33', revenue_7d_usd: '87972.57', revenue_30d_usd: '193599.83', models: 7, settles: 238262, reputation: 100, organic: true, verified: true, live: true },
+    { address: '0xfc36cdd13d21335bc8e10eed79583754d2e48842', name: 'Inspectant', revenue_usd: '64439.91', revenue_24h_usd: '2328.50', revenue_7d_usd: '21460.07', revenue_30d_usd: '49295.44', models: 47, settles: 75435, reputation: 87.9, organic: false, verified: true, live: true },
+  ] },
+  meta: { as_of_ts: 1798443910 },
 };
 const DIEM_SUPPLY_HEX = '0x' + (37694506118353310000000n).toString(16);
 const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
@@ -54,6 +80,7 @@ const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
 // in-memory D1 with just the statements the worker runs
 function fakeD1() {
   const rows = new Map();
+  let diemLast = null;
   const stmt = (sql) => {
     let args = [];
     const s = {
@@ -61,6 +88,7 @@ function fakeD1() {
       async first() {
         if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
         if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
+        if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
         return null;
       },
       async all() {
@@ -74,12 +102,15 @@ function fakeD1() {
         if (/INSERT OR IGNORE INTO snapshots/.test(sql)) {
           if (!rows.has(args[0])) rows.set(args[0], { day: args[0], json: args[1], created_at: args[2] });
         }
+        if (/INSERT OR REPLACE INTO diem_last/.test(sql)) {
+          diemLast = { supply: args[0], staked: args[1], share_pct: args[2], read_at: args[3] };
+        }
         return { success: true };
       },
     };
     return s;
   };
-  return { rows, prepare: stmt };
+  return { rows, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; } };
 }
 
 function stubFetch(opts = {}) {
@@ -103,8 +134,25 @@ function stubFetch(opts = {}) {
       if (opts.antseedFail) return new Response('down', { status: 503 });
       return new Response(JSON.stringify(ANTSEED_SUMMARY), { status: 200 });
     }
-    if (u.startsWith('https://mainnet.base.org') || u.includes('base-rpc') || u.includes('llamarpc')) {
+    if (u.startsWith('https://antseedstats.com/api/v1/sellers')) {
+      if (opts.antseedFail || opts.sellersFail) return new Response('down', { status: 503 });
+      return new Response(JSON.stringify(opts.sellers ?? ANTSEED_SELLERS), { status: 200 });
+    }
+    if (u.startsWith('https://api.surplusintelligence.ai/v1/prices')) {
+      if (opts.surplusPricesFail) return new Response('down', { status: 503 });
+      return new Response(JSON.stringify(opts.surplusPrices ?? SURPLUS_PRICES), { status: 200 });
+    }
+    if (u.startsWith('https://api.surplusintelligence.ai/api/markets')) {
+      if (opts.surplusMarketsFail) return new Response('down', { status: 503 });
+      return new Response(JSON.stringify(opts.surplusMarkets ?? SURPLUS_MARKETS), { status: 200 });
+    }
+    if (/base\.org|base-rpc|llamarpc|merkle\.io|drpc\.org/.test(u)) {
       if (opts.diemFail) return new Response('down', { status: 503 });
+      // diemFailAfter: fail the first N RPC hosts so the fallback chain is exercised
+      if (opts.diemFailAfter != null) {
+        const idx = ['mainnet.base.org', 'base-rpc.publicnode.com', 'base.llamarpc.com', 'base.merkle.io', 'base.drpc.org'].findIndex((h) => u.includes(h));
+        if (idx < opts.diemFailAfter) return new Response('down', { status: 503 });
+      }
       const body = JSON.parse(init.body || '{}');
       const data = body?.params?.[0]?.data;
       const result = data === '0x18160ddd' ? DIEM_SUPPLY_HEX : data === '0x817b1cd2' ? DIEM_STAKED_HEX : '0x';
@@ -135,13 +183,19 @@ await test('GET /api/prices returns matched rows with prices, cheapest and gap',
   assert.equal(res.headers.get('access-control-allow-origin'), '*');
   assert.ok(body.fetched_at);
   assert.ok(body.source.venice.url.includes('api.venice.ai'));
-  assert.equal(body.counts.venice_text_priced, 4);
+  assert.equal(body.counts.venice_text_priced, 6, '4 priced Venice rows + 2 free-only listings');
   assert.equal(body.counts.matched_openrouter, 3);
   assert.equal(body.counts.matched_antseed, 2);
+  assert.equal(body.counts.free_rows, 2, 'the AntSeed free seller and the :free-only listing');
+  assert.equal(body.counts.paid_rows, 4);
   const carbon = body.rows.find((r) => r.slug === 'gemini-4-carbon');
   assert.equal(carbon.venice.input, 5);
   assert.equal(carbon.openrouter.input, 4);
   assert.equal(carbon.openrouter.output, 20);
+  // the surplus spot ask for carbon is $4/$20 (micro-dollars 4000000/20000000) = openrouter, so it ties and the listed source keeps it
+  assert.equal(carbon.surplus.spot.input, 4);
+  assert.equal(carbon.surplus.spot.sellers, 12);
+  assert.equal(carbon.surplus.spot.live_discount_pct, null, 'a null discount is null, never 0');
   assert.equal(carbon.cheapest.source, 'openrouter');
   assert.equal(carbon.gap_pct, 20);
   const astra = body.rows.find((r) => r.slug === 'openai-gpt-6-astra');
@@ -151,16 +205,33 @@ await test('GET /api/prices returns matched rows with prices, cheapest and gap',
   const glm = body.rows.find((r) => r.slug === 'z-ai-glm-5-3');
   assert.equal(glm.openrouter.id, 'z-ai/glm-5.3', 'base listing, not :free');
   assert.equal(glm.antseed.input, 0.2, 'untrusted 0.001 listing ignored');
+  assert.equal(glm.surplus.reference.input, 1.75, 'surplus matched z-ai-glm-5.3 to z-ai-glm-5-3 by compact key');
   assert.equal(body.diem.unavailable, undefined);
   assert.ok(Math.abs(body.diem.supply - 37694.51) < 0.01);
   assert.ok(Math.abs(body.diem.staked - 29594.09) < 0.01);
+  assert.equal(body.diem.stale, false);
   assert.equal(body.antseed.ok, true);
   assert.equal(body.antseed.sellers, 108);
+  assert.equal(body.antseed.free_models, 1);
+  assert.equal(body.surplus.ok, true);
+  assert.equal(body.surplus.markets_ok, true);
+  assert.equal(body.surplus.prices_ok, true);
+  assert.equal(body.surplus.models_matched, 2, 'carbon and glm matched; openai-gpt-oss-120b is surplus-only, not a board row');
+  assert.equal(body.surplus.spot_matched, 1, 'carbon has a live ask; glm does not');
+  // free rows are listed apart, never in the priced rows
+  assert.equal(body.free_rows.length, 2);
+  assert.ok(body.free_rows.every((r) => r.free === true && r.cheapest === null && r.gap_pct === null));
+  assert.equal(body.rows.some((r) => r.free === true), false, '/api/prices rows are the priced rows only');
   // today's snapshot was written on the first API request
   assert.equal(env.DB.rows.size, 1);
   const snap = JSON.parse([...env.DB.rows.values()][0].json);
   assert.equal(snap.day, new Date().toISOString().slice(0, 10));
-  assert.equal(snap.rows.length, 4);
+  assert.equal(snap.rows.length, 6, '4 priced + 2 free rows in the snapshot');
+  assert.equal(snap.rows.find((r) => r.s === 'free-giveaway-model').f, 1);
+  // the good DIEM read was stored as the last good read
+  assert.ok(env.DB.diemLast, 'last good DIEM read stored');
+  assert.ok(Math.abs(env.DB.diemLast.supply - 37694.51) < 0.01);
+  assert.ok(env.DB.diemLast.read_at);
 });
 
 await test('the snapshot is stored once per UTC day, not rewritten on later requests', async () => {
@@ -284,15 +355,19 @@ await test('GET /api/diem, /api/antseed, /api/health, /api/board, /api/prices.cs
   assert.equal(h.body.diem, 'ok');
   assert.equal(h.body.antseed, 'ok');
   const b = await call(worker, env, '/api/board');
-  assert.equal(b.body.rows.length, 4);
+  assert.equal(b.body.rows.length, 6, '4 priced rows + 2 free rows (free flagged, not dropped)');
+  assert.equal(b.body.free_rows.length, 2);
   assert.ok(Array.isArray(b.body.cheapest));
   assert.ok(b.body.changes);
+  assert.equal(b.body.surplus.ok, true);
   const csv = await call(worker, env, '/api/prices.csv');
   assert.equal(csv.res.headers.get('content-type'), 'text/csv; charset=utf-8');
   const lines = csv.text.trim().split('\n');
-  assert.equal(lines.length, 5, 'header + 4 rows');
-  assert.ok(lines[0].startsWith('slug,name,venice_in,venice_out,openrouter_in,openrouter_out,antseed_in,antseed_out'));
+  assert.equal(lines.length, 7, 'header + 6 rows (free rows flagged in a column)');
+  assert.ok(lines[0].startsWith('slug,name,free,venice_in,venice_out,openrouter_in,openrouter_out,antseed_in,antseed_out'));
+  assert.ok(lines[0].includes('surplus_spot_in'), 'surplus columns in the csv');
   assert.ok(lines.some((l) => l.startsWith('gemini-4-carbon,') && l.includes(',4,20,')));
+  assert.ok(lines.some((l) => l.startsWith('free-giveaway-model,') && l.includes(',1,')), 'the free row is flagged free=1');
   const nf = await call(worker, env, '/api/nope');
   assert.equal(nf.res.status, 404);
   assert.ok(Array.isArray(nf.body.endpoints));
@@ -337,8 +412,10 @@ await test('a failed Venice read leaves Venice null and is reported in errors', 
   const { res, body } = await call(worker, env, '/api/prices');
   assert.equal(res.status, 200);
   assert.ok(body.errors.venice);
-  assert.equal(body.rows.length, 0);
-  assert.equal(body.counts.venice_text_priced, 0);
+  assert.equal(body.rows.length, 0, 'no Venice rows');
+  assert.equal(body.free_rows.length, 2, 'the free-only listings still get their own free rows');
+  assert.equal(body.counts.venice_text_priced, 2, 'the 2 free rows only');
+  assert.equal(body.counts.paid_rows, 0);
   assert.equal(body.diem.unavailable, undefined, 'diem still read');
 });
 
@@ -384,6 +461,463 @@ await test('no database bound: the board still answers, snapshot says why', asyn
   assert.equal(c.body.against_day, null);
   const h = await call(worker, env, '/api/history?slug=gemini-4-carbon');
   assert.deepEqual(h.body.days, []);
+});
+
+await test('DIEM: the RPC chain is tried in order, a later RPC answering is enough', async () => {
+  const calls = stubFetch({ diemFailAfter: 2 });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { body } = await call(worker, env, '/api/diem');
+  assert.equal(body.diem.unavailable, undefined);
+  assert.ok(Math.abs(body.diem.supply - 37694.51) < 0.01);
+  assert.equal(body.diem.stale, false);
+  assert.equal(body.diem.rpcs_tried, 3, 'first two RPCs failed, the third answered');
+  assert.equal(body.diem.rpc, 'base.llamarpc.com');
+  assert.ok(calls.some((u) => u.includes('merkle') === false), 'never reached the 4th RPC');
+});
+
+await test('DIEM: all 5 RPCs failing serves the last good read from D1 marked stale, never 0', async () => {
+  const db = fakeD1();
+  db.diemLast = { supply: 37694.51, staked: 29594.09, share_pct: 78.51, read_at: '2026-12-27T22:00:00.000Z' };
+  stubFetch({ diemFail: true });
+  const worker = await freshWorker();
+  const env = { DB: db };
+  const { body } = await call(worker, env, '/api/diem');
+  assert.equal(body.diem.unavailable, undefined, 'not unavailable: a last good read exists');
+  assert.equal(body.diem.stale, true);
+  assert.equal(body.stale, true);
+  assert.equal(body.read_at, '2026-12-27T22:00:00.000Z', 'the time the last good read was taken');
+  assert.equal(body.diem.read_at, '2026-12-27T22:00:00.000Z');
+  assert.ok(Math.abs(body.diem.supply - 37694.51) < 0.01);
+  assert.ok(Math.abs(body.diem.staked - 29594.09) < 0.01);
+  assert.ok(body.diem.reason, 'says why the fresh read failed');
+  const h = await call(worker, env, '/api/health');
+  assert.ok(h.body.diem.includes('stale'), 'health says the DIEM read is stale');
+  const b = await call(worker, env, '/api/board');
+  assert.equal(b.body.diem.stale, true);
+});
+
+await test('DIEM: all 5 RPCs failing with no last good read is unavailable, never 0', async () => {
+  stubFetch({ diemFail: true });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { body } = await call(worker, env, '/api/diem');
+  assert.equal(body.diem.unavailable, true);
+  assert.equal(body.diem.supply, undefined, 'never a zero');
+  assert.ok(body.diem.reason.includes('mainnet.base.org'), 'the reason names the RPCs tried');
+});
+
+await test('a good DIEM read overwrites the stored last good read', async () => {
+  const db = fakeD1();
+  db.diemLast = { supply: 1, staked: 1, share_pct: 100, read_at: 'old' };
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: db };
+  await call(worker, env, '/api/diem');
+  assert.ok(Math.abs(db.diemLast.supply - 37694.51) < 0.01, 'last good read updated');
+  assert.notEqual(db.diemLast.read_at, 'old');
+});
+
+await test('Surplus Intelligence: a failed read leaves the Surplus column null and says so', async () => {
+  stubFetch({ surplusPricesFail: true, surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, body } = await call(worker, env, '/api/prices');
+  assert.equal(res.status, 200);
+  assert.ok(body.errors.surplus, 'reported in errors');
+  assert.equal(body.surplus.ok, false);
+  assert.equal(body.surplus.models_matched, 0);
+  assert.equal(body.rows.find((r) => r.slug === 'gemini-4-carbon').surplus, null, 'null, not 0');
+  assert.equal(body.rows.find((r) => r.slug === 'gemini-4-carbon').venice.input, 5, 'other sources still serve');
+  const h = await call(worker, env, '/api/health');
+  assert.equal(h.body.surplus, 'unavailable');
+});
+
+await test('Surplus Intelligence: markets failing but prices ok still gives the reference matrix', async () => {
+  stubFetch({ surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { body } = await call(worker, env, '/api/surplus');
+  assert.equal(body.surplus.ok, true);
+  assert.equal(body.surplus.prices_ok, true);
+  assert.equal(body.surplus.markets_ok, false);
+  assert.ok(body.surplus.markets_error);
+  const p = await call(worker, env, '/api/prices');
+  const carbon = p.body.rows.find((r) => r.slug === 'gemini-4-carbon');
+  assert.equal(carbon.surplus.reference.input, 5, 'reference price present');
+  assert.equal(carbon.surplus.spot, null, 'no live ask: spot is null, not 0');
+});
+
+await test('the surplus spot ask is a candidate for cheapest and gap, flagged as a spot market', async () => {
+  // a surplus-only market row the board can price: gpt-oss-120b has no venice row in the stub, so use astra
+  // by giving surplus a cheap ask for it
+  const spMk = {
+    markets: [
+      { model: 'openai-gpt-6-astra', best_trusted_input_per_1m: 5000, best_trusted_output_per_1m: 20000, best_live_discount_pct: 97.7, num_sellers: 98, healthy_seller_count: 337 },
+    ],
+  };
+  stubFetch({ surplusMarkets: spMk });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { body } = await call(worker, env, '/api/prices');
+  const astra = body.rows.find((r) => r.slug === 'openai-gpt-6-astra');
+  assert.equal(astra.surplus.spot.input, 0.005, '5000 micro-dollars = $0.005 per 1M');
+  assert.equal(astra.surplus.spot.output, 0.02);
+  assert.equal(astra.surplus.spot.live_discount_pct, 97.7);
+  assert.equal(astra.surplus.spot.sellers, 98);
+  assert.equal(astra.surplus.spot.spot_market, true);
+  assert.equal(astra.cheapest.source, 'surplus');
+  assert.equal(astra.cheapest.spot, true);
+  assert.ok(astra.gap_pct > 99, 'a large gap is computed with the spot ask as the cheap side');
+});
+
+await test('GET /m/<slug> renders a model page with every source, a chart, and a watchlist toggle', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  db.rows.set('2026-12-27', {
+    day: '2026-12-27',
+    json: JSON.stringify({ day: '2026-12-27', rows: [{ k: 'gemini4carbon', s: 'gemini-4-carbon', v: [5, 25], o: [4, 20], a: null, x: [4.2, 21] }] }),
+    created_at: 'x',
+  });
+  const env = { DB: db };
+  const { res, text } = await call(worker, env, '/m/gemini-4-carbon');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.ok(text.startsWith('<!doctype html>'));
+  assert.ok(text.includes('name="viewport"'), 'mobile-first');
+  assert.ok(text.includes('Gemini 4 Carbon'));
+  assert.ok(text.includes('Venice'), 'venice row');
+  assert.ok(text.includes('OpenRouter'), 'openrouter row');
+  assert.ok(text.includes('Surplus spot ask'), 'surplus spot row');
+  assert.ok(text.includes('Cheapest:'), 'cheapest place shown');
+  assert.ok(text.includes('gap'), 'gap shown');
+  assert.ok(text.includes('<svg'), 'inline SVG chart');
+  assert.ok(text.includes('<polyline'), 'chart has a line across the 2 stored days');
+  assert.ok(text.includes('localStorage'), 'watchlist toggle');
+  assert.ok(text.includes('/api/model?slug=gemini-4-carbon'));
+  // an openrouter id or a loose query resolves to the same page
+  const alt = await call(worker, env, '/m/google%2Fgemini-4-carbon');
+  assert.equal(alt.res.status, 200);
+  assert.ok(alt.text.includes('Gemini 4 Carbon'));
+  // a free row's page says it is free
+  const free = await call(worker, env, '/m/free-giveaway-model');
+  assert.equal(free.res.status, 200);
+  assert.ok(free.text.includes('free listing'));
+  // unknown slug: a 404 page, not a crash
+  const nf = await call(worker, env, '/m/no-such-model');
+  assert.equal(nf.res.status, 404);
+  assert.ok(nf.text.includes('No model matches'));
+  assert.ok(nf.text.includes('/m/gemini-4-carbon'), 'lists some real models');
+});
+
+await test('GET /feed.xml is an Atom feed of the day changes linking to /m/<slug>', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  db.rows.set('2026-12-27', {
+    day: '2026-12-27',
+    json: JSON.stringify({
+      day: '2026-12-27',
+      rows: [
+        { k: 'gemini4carbon', s: 'gemini-4-carbon', v: [4.5, 25], o: [4, 20], a: null },
+        { k: 'zaiglm53', s: 'z-ai-glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.25, 0.6] },
+      ],
+      diem: { supply: 37694.5, staked: 29594.1, share_pct: 78.51 },
+    }),
+    created_at: 'x',
+  });
+  const env = { DB: db };
+  const { res, text } = await call(worker, env, '/feed.xml');
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get('content-type').includes('atom+xml'));
+  assert.ok(text.startsWith('<?xml version="1.0" encoding="utf-8"?>'));
+  assert.ok(text.includes('<feed xmlns="http://www.w3.org/2005/Atom">'));
+  assert.ok(text.includes('<entry>'), 'has entries for the day changes');
+  assert.ok(text.includes('https://app-price-board.example/m/gemini-4-carbon'), 'entry links to the model page');
+  assert.ok(text.includes('gemini-4-carbon venice input'), 'the venice price move is an entry');
+  assert.ok(text.includes('DIEM staked'), 'diem entry present');
+  assert.ok(text.includes('<updated>'));
+  assert.ok(text.includes('<id>'));
+});
+
+await test('GET /api/alerts returns the same diff as /api/changes, as a flat alert list', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  db.rows.set('2026-12-27', {
+    day: '2026-12-27',
+    json: JSON.stringify({
+      day: '2026-12-27',
+      rows: [
+        { k: 'gemini4carbon', s: 'gemini-4-carbon', v: [4.5, 25], o: [4, 20], a: null },
+        { k: 'openaigpt6astra', s: 'openai-gpt-6-astra', v: [10, 50], o: [10, 50], a: null },
+        { k: 'oldmodel', s: 'old-model', v: [1, 2], o: [1, 2], a: null },
+      ],
+      diem: { supply: 37694.5, staked: 29594.1, share_pct: 78.51 },
+    }),
+    created_at: 'x',
+  });
+  const env = { DB: db };
+  const a = await call(worker, env, '/api/alerts');
+  const c = await call(worker, env, '/api/changes');
+  assert.equal(a.res.status, 200);
+  assert.equal(a.body.day, c.body.day);
+  assert.equal(a.body.against_day, '2026-12-27');
+  assert.deepEqual(a.body.changes.prices, c.body.changes.prices, 'same price moves as /api/changes');
+  assert.equal(a.body.count, a.body.alerts.length);
+  const priceAlert = a.body.alerts.find((x) => x.type === 'price' && x.slug === 'gemini-4-carbon' && x.field === 'input');
+  assert.ok(priceAlert, 'a price alert for the venice carbon input move');
+  assert.equal(priceAlert.from, 4.5);
+  assert.equal(priceAlert.to, 5);
+  assert.equal(priceAlert.url, '/m/gemini-4-carbon', 'each alert links to the model page');
+  assert.ok(a.body.alerts.some((x) => x.type === 'added' && x.item.includes('antseed')), 'antseed addition alerted');
+  assert.ok(a.body.alerts.some((x) => x.type === 'removed' && x.item === 'old-model'), 'removed model alerted');
+  assert.ok(a.body.alerts.some((x) => x.type === 'diem'), 'diem change alerted');
+});
+
+await test('GET /api/watchlist returns the board rows for a slug list, and says what it missed', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, body } = await call(worker, env, '/api/watchlist?slugs=gemini-4-carbon,google/gemini-4-carbon,nope');
+  assert.equal(res.status, 200);
+  assert.equal(body.requested, 3);
+  assert.equal(body.rows.length, 2, 'the slug and its openrouter id both resolve to the same row');
+  assert.equal(body.rows[0].slug, 'gemini-4-carbon');
+  assert.equal(body.rows[0].surplus.spot.input, 4, 'surplus columns carried for the watchlist panel');
+  assert.deepEqual(body.missing, ['nope']);
+  const none = await call(worker, env, '/api/watchlist');
+  assert.equal(none.res.status, 400);
+  assert.ok(none.body.example.includes('/api/watchlist?slugs='));
+});
+
+await test('GET /llms.txt describes the board, all endpoints, units, the blend and the sources', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/llms.txt');
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get('content-type').includes('text/plain'));
+  for (const s of ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/cheapest', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/board', '/api/prices.csv', '/api/health', '/m/<slug>', '/feed.xml', '/llms.txt']) {
+    assert.ok(text.includes(s), `llms.txt mentions ${s}`);
+  }
+  assert.ok(text.includes('0.75 x input + 0.25 x output'), 'the blend is stated');
+  assert.ok(text.includes('USD per 1M tokens'), 'the unit is stated');
+  assert.ok(text.includes('micro-dollars'), 'surplus micro-dollar handling stated');
+  assert.ok(text.includes('CC BY 4.0'), 'antseedstats attribution');
+  assert.ok(text.includes('Surplus Intelligence'));
+  assert.ok(text.includes('never 0'));
+  assert.ok(text.includes('https://app-price-board.example/m/<slug>'));
+});
+
+await test('v3: /api/stats, /api/gaps and /api/sellers serve the on-chain inference stats', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const s = await call(worker, env, '/api/stats');
+  assert.equal(s.res.status, 200);
+  assert.ok(s.body.fetched_at);
+  assert.ok(s.body.pricing.biggest_gaps.length >= 3, 'biggest gaps computed');
+  assert.equal(s.body.pricing.biggest_gaps[0].slug, 'openai-gpt-6-astra', 'astra has the widest gap (99.6%)');
+  assert.ok(s.body.pricing.biggest_gaps[0].gap_pct > 99);
+  assert.equal(s.body.pricing.biggest_gaps[0].cheapest.source, 'antseed');
+  assert.equal(s.body.pricing.biggest_gaps[0].priciest.blend, 20, 'the priciest side is the 10/50 listing');
+  assert.equal(s.body.cache_savings.pairs, 2, 'gemini cache price on Venice (0.25 of 5) and OpenRouter (0.2 of 4)');
+  assert.equal(s.body.cache_savings.median_saved_pct, 95);
+  assert.equal(s.body.cache_savings.by_source.venice.models, 1);
+  assert.equal(s.body.cache_savings.top[0].slug, 'gemini-4-carbon');
+  assert.ok(s.body.cards.includes('/card/cache.svg'), '/api/stats lists the cache card');
+  assert.equal(s.body.pricing.source_wins.total, 3, 'three matched priced rows');
+  assert.equal(s.body.pricing.source_wins.antseed, 2);
+  assert.equal(s.body.pricing.source_wins.openrouter, 1);
+  assert.equal(s.body.pricing.cheapest[0].slug, 'openai-gpt-6-astra');
+  assert.equal(s.body.matched_rows, 3);
+  assert.equal(s.body.free_rows, 2);
+  assert.equal(s.body.diem.unavailable, false);
+  assert.equal(s.body.diem.staked, 29594.09);
+  assert.equal(s.body.diem.trend.points, 1, 'trend starts with today');
+  assert.equal(s.body.antseed.ok, true);
+  assert.equal(s.body.antseed.sellers_total, 108);
+  assert.equal(s.body.antseed.top_sellers[0].name, 'GesundAI');
+  assert.equal(s.body.antseed.top_sellers[0].share_24h_pct, 54.4);
+  assert.equal(s.body.antseed.top_sellers[0].revenue_24h_usd, 6703.33);
+  assert.ok(s.body.surplus.stats.markets >= 1, 'surplus market aggregates');
+  assert.equal(s.body.surplus.stats.with_ask, 2);
+  assert.ok(Array.isArray(s.body.cards) && s.body.cards.includes('/card/diem.svg'));
+
+  const g = await call(worker, env, '/api/gaps?n=2');
+  assert.equal(g.body.rows.length, 2);
+  assert.equal(g.body.rows[0].slug, 'openai-gpt-6-astra');
+  assert.ok(g.body.median_gap_pct !== undefined);
+
+  const sel = await call(worker, env, '/api/sellers?n=5');
+  assert.equal(sel.body.ok, true);
+  assert.equal(sel.body.sellers_total, 108);
+  assert.equal(sel.body.sellers_read, 375);
+  assert.equal(sel.body.sellers[0].name, 'GesundAI');
+  assert.equal(sel.body.sellers[0].share_24h_pct, 54.4);
+  assert.ok(!JSON.stringify(sel.body).includes('0x983e'), 'no wallet address in the sellers response');
+
+  const b = await call(worker, env, '/api/board');
+  assert.ok(b.body.stats && b.body.stats.pricing, 'board carries stats');
+  assert.ok(Array.isArray(b.body.diem_series) && b.body.diem_series.length >= 1, 'board carries the DIEM series');
+  assert.ok(Array.isArray(b.body.antseed_series), 'board carries the AntSeed series');
+  assert.ok(b.body.sparks && b.body.sparks.by_slug, 'board carries per-model sparklines');
+});
+
+await test('v3: /card/<name>.svg renders every card as SVG; unknown names 404 with the list', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  for (const n of ['overview', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache']) {
+    const r = await call(worker, env, `/card/${n}.svg`);
+    assert.equal(r.res.status, 200, `${n} answers 200`);
+    assert.ok(r.res.headers.get('content-type').includes('image/svg+xml'), `${n} is an svg`);
+    assert.ok(r.text.startsWith('<svg') && r.text.endsWith('</svg>'), `${n} is a whole svg`);
+    assert.ok(!/NaN|undefined/.test(r.text), `${n} has no NaN`);
+  }
+  const gaps = await call(worker, env, '/card/gaps.svg');
+  assert.ok(gaps.text.includes('GPT-6 Astra') && gaps.text.includes('99.6%'), 'gaps card names the model and its gap');
+  const diem = await call(worker, env, '/card/diem.svg');
+  assert.ok(diem.text.includes('29,594.09') && diem.text.includes('78.51%'), 'diem card number + share');
+  const ov = await call(worker, env, '/card/overview.svg');
+  assert.ok(ov.text.includes('$12,323.80'), 'overview carries AntSeed 24h settled');
+  const ants = await call(worker, env, '/card/antseed.svg');
+  assert.ok(ants.text.includes('GesundAI') && ants.text.includes('54.4%'), 'antseed card: top seller + share');
+  const cheap = await call(worker, env, '/card/cheapest.svg');
+  assert.ok(cheap.text.includes('Cheapest to run') && cheap.text.includes('antseed'));
+  const cache = await call(worker, env, '/card/cache.svg');
+  assert.ok(cache.text.includes('Prompt-cache savings') && cache.text.includes('95%'), 'cache card shows the median saved %');
+  assert.ok(cache.text.includes('Gemini 4 Carbon') && cache.text.includes('cached $0.25 vs fresh $5 per 1M'), 'cache card names the model and both prices');
+  const cacheAlias = await call(worker, env, '/card/cache-savings.svg');
+  assert.equal(cacheAlias.text, cache.text, 'cache-savings is an alias');
+  const withoutExt = await call(worker, env, '/card/gaps');
+  assert.equal(withoutExt.res.status, 200);
+  const unknown = await call(worker, env, '/card/nope.svg');
+  assert.equal(unknown.res.status, 404);
+  assert.equal(unknown.body.error, 'no such card');
+  assert.equal(unknown.body.cards.length, 9);
+  assert.ok(unknown.body.cards.includes('/card/cache.svg'));
+  assert.ok(unknown.body.cards.includes('/card/spread.svg'), 'the spread card is listed');
+  assert.ok(unknown.body.cards_png.includes('/card/gaps.png'), 'the 404 lists the PNG cards too');
+  const gallery = await call(worker, env, '/cards');
+  assert.equal(gallery.res.status, 200);
+  assert.ok(gallery.res.headers.get('content-type').includes('text/html'));
+  for (const n of ['overview', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread']) {
+    assert.ok(gallery.text.includes(`/card/${n}.svg`), `gallery svg ${n}`);
+    assert.ok(gallery.text.includes(`/card/${n}.png`), `gallery png ${n}`);
+  }
+});
+
+await test('v4: /card/<name>.png serves the same card as PNG (1200x630, 10-min cache); spread takes ?slug=', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const raw = async (path) => worker.fetch(new Request('https://app-price-board.example' + path), env, {});
+  const zlib = await import('node:zlib');
+  const inflatePng = (bytes) => {
+    const buf = Buffer.from(bytes);
+    assert.equal(buf.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'PNG signature');
+    let off = 8;
+    const chunks = [];
+    let inflated = null;
+    while (off < buf.length) {
+      const len = buf.readUInt32BE(off);
+      const type = buf.toString('ascii', off + 4, off + 8);
+      chunks.push(type);
+      if (type === 'IDAT') inflated = zlib.inflateSync(buf.subarray(off + 8, off + 8 + len));
+      off += 12 + len;
+    }
+    return { buf, chunks, inflated };
+  };
+  for (const n of ['overview', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache']) {
+    const res = await raw(`/card/${n}.png`);
+    assert.equal(res.status, 200, `${n}.png answers 200`);
+    assert.equal(res.headers.get('content-type'), 'image/png', `${n}.png is image/png`);
+    assert.ok((res.headers.get('cache-control') ?? '').includes('max-age=600'), `${n}.png caches for 10 minutes`);
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    assert.equal(dv.getUint32(16), 1200, `${n}.png is 1200 wide`);
+    assert.equal(dv.getUint32(20), 630, `${n}.png is 630 tall`);
+    const { chunks, inflated } = inflatePng(bytes);
+    assert.deepEqual(chunks, ['IHDR', 'IDAT', 'IEND'], `${n}.png chunk order`);
+    assert.equal(inflated.length, 630 * (1 + 1200 * 3), `${n}.png inflates to 630 RGB scanlines`);
+  }
+  // the same card, both formats: SVG text and PNG bytes come from one draw list
+  const svg = await call(worker, env, '/card/gaps.svg');
+  assert.ok(svg.text.includes('GPT-6 Astra') && svg.text.includes('99.6%'), 'svg gaps card names the model and gap');
+  const pngRes = await raw('/card/gaps.png');
+  const { inflated } = inflatePng(new Uint8Array(await pngRes.arrayBuffer()));
+  const stride = 1 + 1200 * 3;
+  const px = (x, y) => [inflated[y * stride + 1 + x * 3], inflated[y * stride + 2 + x * 3], inflated[y * stride + 3 + x * 3]];
+  assert.deepEqual(px(10, 2), [0xf0, 0xb8, 0x6e], 'the gaps card top bar is amber');
+  assert.deepEqual(px(10, 20), [0x07, 0x0b, 0x11], 'the background gradient starts at #070b11');
+  // spread: ?slug= picks the model; no slug falls back to the biggest-gap model; unknown slug 404s
+  const spreadNoSlug = await raw('/card/spread.png');
+  assert.equal(spreadNoSlug.status, 200);
+  assert.equal(spreadNoSlug.headers.get('content-type'), 'image/png');
+  const spreadSvg = await call(worker, env, '/card/spread.svg?slug=gemini-4-carbon');
+  assert.equal(spreadSvg.res.status, 200);
+  for (const s of ['venice', 'openrouter', 'antseed', 'surplus', '0.75 x input + 0.25 x output']) assert.ok(spreadSvg.text.includes(s), `spread svg names ${s}`);
+  assert.ok(spreadSvg.text.includes('$5.00 in / $25.25 out') || spreadSvg.text.includes('$5.00 in / $25.00 out'), 'the spread card shows the in/out price of the source');
+  const spreadPng = await raw('/card/spread.png?slug=gemini-4-carbon');
+  assert.equal(spreadPng.status, 200);
+  const spreadBytes = new Uint8Array(await spreadPng.arrayBuffer());
+  assert.equal(Buffer.from(spreadBytes.subarray(0, 8)).toString('hex'), '89504e470d0a1a0a');
+  const badSlug = await call(worker, env, '/card/spread.png?slug=no-such-model');
+  assert.equal(badSlug.res.status, 404);
+  assert.equal(badSlug.body.error, 'no model matches that slug');
+  const noPng = await call(worker, env, '/card/nope.png');
+  assert.equal(noPng.res.status, 404);
+  assert.equal(noPng.body.error, 'no such card');
+  const stats = await call(worker, env, '/api/stats');
+  assert.ok(stats.body.cards_png.includes('/card/gaps.png') && stats.body.cards_png.length === 9, '/api/stats lists the PNG cards');
+  assert.equal(stats.body.spread_card_png, '/card/spread.png?slug=<slug>');
+});
+
+await test('v3: a failed DIEM / AntSeed / Surplus read on a card says unavailable, never 0', async () => {
+  stubFetch({ diemFail: true, antseedFail: true, surplusPricesFail: true, surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const diem = await call(worker, env, '/card/diem.svg');
+  assert.equal(diem.res.status, 200);
+  assert.ok(diem.text.includes('unavailable'), 'DIEM card says unavailable');
+  assert.ok(!/>0(\.00+)?</.test(diem.text), 'no zero drawn for a failed DIEM read');
+  const ants = await call(worker, env, '/card/antseed.svg');
+  assert.ok(ants.text.includes('unavailable') && ants.text.includes('empty, not zero'));
+  assert.ok(!/>0(\.00+)?</.test(ants.text));
+  const sur = await call(worker, env, '/card/surplus.svg');
+  assert.ok(sur.text.includes('unavailable') && sur.text.includes('empty, not zero'));
+  const s = await call(worker, env, '/api/stats');
+  assert.equal(s.body.diem.unavailable, true);
+  assert.equal(s.body.diem.staked, null, 'never 0');
+  assert.equal(s.body.antseed.ok, false);
+  assert.equal(s.body.antseed.sellers_total, null);
+  assert.deepEqual(s.body.antseed.top_sellers, []);
+  assert.equal(s.body.surplus.ok, false);
+  assert.equal(s.body.surplus.stats, null);
+  const sel = await call(worker, env, '/api/sellers');
+  assert.equal(sel.body.ok, false);
+  assert.equal(sel.body.settled_24h_usd, null, 'a failed read is null, never 0');
+  assert.ok(sel.body.error);
+  // the rest of the board still serves
+  const prices = await call(worker, env, '/api/prices');
+  assert.equal(prices.res.status, 200);
+  assert.ok(prices.body.rows.length >= 1);
+});
+
+await test('v3: llms.txt and the 404 endpoint list name the new routes', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { text } = await call(worker, env, '/llms.txt');
+  for (const s of ['/api/stats', '/api/sellers', '/api/gaps', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', 'overview, gaps, diem, cheapest, antseed, surplus, sources, cache, spread', 'cache_savings']) {
+    assert.ok(text.includes(s), `llms.txt names ${s}`);
+  }
+  const nf = await call(worker, env, '/api/nope');
+  assert.ok(nf.body.endpoints.includes('/api/stats') && nf.body.endpoints.includes('/card/<name>.svg') && nf.body.endpoints.includes('/card/<name>.png') && nf.body.endpoints.includes('/card/spread.png?slug=') && nf.body.endpoints.includes('/cards'));
 });
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

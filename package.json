@@ -1,10 +1,13 @@
 {
   "name": "price-board",
-  "version": "1.0.0",
+  "version": "4.0.0",
   "private": true,
   "type": "module",
-  "description": "Live inference price board: Venice vs OpenRouter vs AntSeed, with DIEM staked counts, daily snapshots and a JSON API for agents.",
+  "description": "Live inference price board: Venice vs OpenRouter vs AntSeed vs Surplus Intelligence in USD per 1M tokens, with on-chain inference stats (AntSeed sellers and volumes, DIEM staked share and trend, biggest price gaps, cheapest to run), daily snapshots, sparklines, stat cards at /card/<name>.svg and /card/<name>.png (pure-JS PNG rasterizer + encoder, no image model), a spread card per model, per-model pages with history charts, an Atom feed, a watchlist API and a JSON API for agents.",
   "scripts": {
-    "test": "node test/lib.test.mjs && node test/worker.test.mjs && node test/page.test.mjs"
+    "test": "node test/lib.test.mjs && node test/stats.test.mjs && node test/draw.test.mjs && node test/worker.test.mjs && node test/page.test.mjs",
+    "smoke": "node test/smoke.mjs",
+    "card": "node tools/card.mjs",
+    "render-card": "node scripts/render-card.mjs"
   }
 }

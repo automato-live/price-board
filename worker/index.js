@@ -1,38 +1,60 @@
-// worker/index.js — the live inference price board.
-// Fetches Venice's and OpenRouter's public model lists and AntSeed's trusted listings at request time
-// (cached ~10 min in memory, per isolate), reads DIEM supply/staked from Base, stores one snapshot per
-// UTC day in D1 (table `snapshots`), and serves the page + a JSON API for agents.
+// worker/index.js — the live inference price board (v2).
+// Fetches Venice's, OpenRouter's and Surplus Intelligence's public price lists and AntSeed's trusted
+// listings at request time (cached ~10 min in memory, per isolate), reads DIEM supply/staked from
+// Base over 5 public RPCs (last good read kept in D1), stores one snapshot per UTC day in D1
+// (table `snapshots`), and serves the board, per-model pages, an Atom feed and a JSON API for agents.
 //
 // Routes:
-//   GET /                         the board (public/index.html)
-//   GET /api/prices               every row: Venice, OpenRouter, AntSeed, cheapest place, % gap
-//   GET /api/model?slug=<id>      one model, with its history
-//   GET /api/changes              what changed vs the last stored UTC day snapshot
-//   GET /api/cheapest?n=20        matched models ranked by cheapest blended price
-//   GET /api/history?slug=<id>    price per source by day, from snapshots
-//   GET /api/diem                 DIEM supply and staked (counts only), from Base
-//   GET /api/antseed              AntSeed network summary (antseedstats.com, CC BY 4.0)
-//   GET /api/health               what is fresh and what failed
+//   GET /                          the board (public/index.html)
+//   GET /m/<slug>                  one model, server-rendered, with an inline SVG history chart
+//   GET /feed.xml                  Atom 1.0 feed of the day's changes
+//   GET /llms.txt                  what this board is, its endpoints, units and sources
+//   GET /api/prices                every row: Venice, OpenRouter, AntSeed, Surplus, cheapest, % gap
+//   GET /api/model?slug=<id>       one model, with its history
+//   GET /api/changes               what changed vs the last stored UTC day snapshot
+//   GET /api/alerts                the same diff as JSON, shaped for alerts
+//   GET /api/cheapest?n=20         matched, priced models ranked by cheapest blended price
+//   GET /api/history?slug=<id>     price per source by day, from snapshots
+//   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
+//   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
+//   GET /api/antseed               AntSeed network summary (antseedstats.com, CC BY 4.0)
+//   GET /api/health                what is fresh and what failed
 // Everything JSON carries fetched_at and source. A failed read is null, never 0.
 
 import {
   URLS, DIEM, BLEND, BLEND_BASIS,
-  parseVenice, parseOpenRouter, parseAntSeed, buildRows, cheapestList,
+  parseVenice, parseOpenRouter, parseAntSeed, parseSurplusPrices, parseSurplusMarkets,
+  buildRows, cheapestList, freeRows, paidRows,
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId,
+  diemWithFallback, modelPageHtml, atomFeed, llmsTxt,
 } from './lib.js';
+import {
+  parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers,
+  biggestGaps, sourceWins, diemTrend, antseedTrend, historySparks, surplusStats, inferenceStats,
+} from './stats.js';
+import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
   openrouter: { url: URLS.openrouter, note: 'pricing.{prompt,completion} per token x 1e6, read from the public list' },
-  antseed: { url: URLS.antseedPrices, note: 'antseedstats.com/api/v1/prices?trusted=true (CC BY 4.0, antseedstats.com); trusted sellers only, cheapest listing per model' },
-  diem: { url: 'https://mainnet.base.org eth_call', note: 'DIEM ERC-20 totalSupply() and totalStaked() on Base; counts only' },
+  antseed: { url: URLS.antseedPrices, note: 'antseedstats.com/api/v1/prices?trusted=true (CC BY 4.0, antseedstats.com); trusted sellers only, cheapest paid listing per model; free ($0) listings kept apart' },
+  surplus: {
+    prices: URLS.surplusPrices,
+    markets: URLS.surplusMarkets,
+    note: 'Surplus Intelligence: /v1/prices reference matrix in USD per 1M (provider "venice" = reference price, lowest = cheapest provider listed); /api/markets live spot best ask in micro-dollars per 1M (divided by 1e6). The spot ask is a spot market that varies per offer.',
+  },
+  diem: { url: 'https://mainnet.base.org eth_call', note: 'DIEM ERC-20 totalSupply() and totalStaked() on Base over 5 public RPCs, last good read kept in D1; counts only' },
 };
 
 const CACHE_MS = 10 * 60 * 1000;
 const mem = { board: null, boardAt: 0, inflight: null };
+// rendered PNG cards, keyed by card + slug + the board read they were drawn from (10-min, like the board)
+const pngMem = new Map();
+const PNG_MEM_MAX = 24;
 
 const nowIso = () => new Date().toISOString();
 const utcDay = (d = new Date()) => d.toISOString().slice(0, 10);
+const hostOf = (u) => { try { return new URL(u).host; } catch { return u; } };
 
 async function getJson(url, ms = 12000) {
   const r = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'automato-price-board' }, signal: AbortSignal.timeout(ms) });
@@ -40,39 +62,118 @@ async function getJson(url, ms = 12000) {
   return r.json();
 }
 
-async function rpcCall(to, data, ms = 8000) {
-  let lastErr = null;
-  for (const rpc of DIEM.rpcs) {
-    try {
-      const r = await fetch(rpc, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
-        signal: AbortSignal.timeout(ms),
-      });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const j = await r.json();
-      if (j?.result && typeof j.result === 'string') return j.result;
-      throw new Error(j?.error?.message ?? 'no result');
-    } catch (e) {
-      lastErr = e;
-    }
-  }
-  throw lastErr ?? new Error('rpc unavailable');
+/** One eth_call on one RPC. */
+async function rpcCall(rpc, to, data, ms = 8000) {
+  const r = await fetch(rpc, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }),
+    signal: AbortSignal.timeout(ms),
+  });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const j = await r.json();
+  if (j?.result && typeof j.result === 'string') return j.result;
+  throw new Error(j?.error?.message ?? 'no result');
 }
 
+/** DIEM supply + staked: try each of the 5 public Base RPCs for both selectors; first RPC that
+ *  answers both with a readable value wins. Returns { unavailable: true, reason } when all fail. */
 async function readDiem() {
-  try {
-    const [supplyHex, stakedHex] = await Promise.all([
-      rpcCall(DIEM.contract, DIEM.supplySelector),
-      rpcCall(DIEM.contract, DIEM.stakedSelector),
-    ]);
-    const d = parseDiem(supplyHex, stakedHex);
-    if (!d) return { unavailable: true, reason: 'unreadable response', fetched_at: nowIso(), source: 'base eth_call' };
-    return { ...d, fetched_at: nowIso(), source: 'Base eth_call: totalSupply() and totalStaked() on DIEM, counts only' };
-  } catch (e) {
-    return { unavailable: true, reason: String(e?.message ?? e).slice(0, 120), fetched_at: nowIso(), source: 'base eth_call' };
+  const reasons = [];
+  for (let i = 0; i < DIEM.rpcs.length; i++) {
+    const rpc = DIEM.rpcs[i];
+    try {
+      const [supplyHex, stakedHex] = await Promise.all([
+        rpcCall(rpc, DIEM.contract, DIEM.supplySelector),
+        rpcCall(rpc, DIEM.contract, DIEM.stakedSelector),
+      ]);
+      const d = parseDiem(supplyHex, stakedHex);
+      if (d) {
+        return {
+          ...d,
+          fetched_at: nowIso(),
+          rpc: hostOf(rpc),
+          rpcs_tried: i + 1,
+          source: 'Base eth_call: totalSupply() and totalStaked() on DIEM, counts only',
+        };
+      }
+      reasons.push(`${hostOf(rpc)}: unreadable response`);
+    } catch (e) {
+      reasons.push(`${hostOf(rpc)}: ${String(e?.message ?? e).slice(0, 60)}`);
+    }
   }
+  return {
+    unavailable: true,
+    reason: reasons.join('; ').slice(0, 240),
+    rpcs_tried: DIEM.rpcs.length,
+    fetched_at: nowIso(),
+    source: 'base eth_call',
+  };
+}
+
+// ── D1: last good DIEM read (table diem_last, one row) ──
+async function ensureDiemLast(env) {
+  if (!env?.DB) return false;
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS diem_last (id INTEGER PRIMARY KEY, supply REAL NOT NULL, staked REAL NOT NULL, share_pct REAL, read_at TEXT NOT NULL)').run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadDiemLast(env) {
+  if (!env?.DB) return null;
+  try {
+    await ensureDiemLast(env);
+    const r = await env.DB.prepare('SELECT supply, staked, share_pct, read_at FROM diem_last WHERE id = 1').first();
+    if (!r || r.supply === null || r.supply === undefined) return null;
+    return { supply: r.supply, staked: r.staked, share_pct: r.share_pct, read_at: r.read_at };
+  } catch {
+    return null;
+  }
+}
+
+async function storeDiemLast(env, d) {
+  if (!env?.DB || !d || d.unavailable || d.stale) return false;
+  if (d.supply === null || d.supply === undefined) return false;
+  try {
+    await ensureDiemLast(env);
+    await env.DB.prepare('INSERT OR REPLACE INTO diem_last (id, supply, staked, share_pct, read_at) VALUES (1, ?, ?, ?, ?)')
+      .bind(d.supply, d.staked, d.share_pct ?? null, d.read_at ?? d.fetched_at ?? nowIso()).run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readSurplus() {
+  const out = { ok: false, fetched_at: nowIso(), source: 'Surplus Intelligence: api.surplusintelligence.ai/v1/prices and /api/markets' };
+  const [pRes, mRes] = await Promise.allSettled([getJson(URLS.surplusPrices), getJson(URLS.surplusMarkets)]);
+  let prices = [];
+  let markets = [];
+  if (pRes.status === 'fulfilled') {
+    prices = parseSurplusPrices(pRes.value);
+    out.prices = prices;
+    out.prices_ok = true;
+  } else {
+    out.prices_error = String(pRes.reason?.message ?? pRes.reason).slice(0, 120);
+    out.prices_ok = false;
+  }
+  if (mRes.status === 'fulfilled') {
+    markets = parseSurplusMarkets(mRes.value);
+    out.markets = markets;
+    out.markets_ok = true;
+  } else {
+    out.markets_error = String(mRes.reason?.message ?? mRes.reason).slice(0, 120);
+    out.markets_ok = false;
+  }
+  out.ok = out.prices_ok || out.markets_ok;
+  out.error = out.ok ? null : `${out.prices_error ?? ''} ${out.markets_error ?? ''}`.trim().slice(0, 160) || 'no answer';
+  out.reference_models = prices.length;
+  out.market_models = markets.length;
+  out.stats = surplusStats(markets);
+  return out;
 }
 
 async function readAntSeed() {
@@ -100,16 +201,29 @@ async function readAntSeed() {
     out.error = String(e?.message ?? e).slice(0, 120);
     return out;
   }
-  try {
-    const s = await getJson(URLS.antseedSummary);
+  // summary + top sellers: each is a bonus on its own; a failure empties that part, never the board
+  const [sumRes, selRes] = await Promise.allSettled([getJson(URLS.antseedSummary), getJson(URLS.antseedSellers)]);
+  if (sumRes.status === 'fulfilled') {
+    const s = sumRes.value;
     const d = s?.data ?? {};
-    out.sellers = Number.isFinite(Number(d?.active_users?.sellers)) ? Number(d.active_users.sellers) : null;
+    const parsed = parseAntSeedSummary(s);
+    out.summary = parsed;
+    out.sellers = parsed.sellers ?? (Number.isFinite(Number(d?.active_users?.sellers)) ? Number(d.active_users.sellers) : null);
     out.buyers_24h = d?.windows?.['24h']?.buyers ?? null;
     out.settled_24h_usd = d?.windows?.['24h']?.settled_usd ?? null;
     out.settled_7d_usd = d?.windows?.['7d']?.settled_usd ?? null;
     out.settles_lifetime = d?.lifetime?.settles ?? null;
     out.as_of_ts = s?.meta?.as_of_ts ?? null;
-  } catch { /* summary is a bonus; listings alone still build the board */ }
+  } else {
+    out.summary = null;
+    out.summary_error = String(sumRes.reason?.message ?? sumRes.reason).slice(0, 120);
+  }
+  if (selRes.status === 'fulfilled') {
+    out.top_sellers = parseAntSeedSellers(selRes.value, 12);
+  } else {
+    out.top_sellers = null;
+    out.top_sellers_error = String(selRes.reason?.message ?? selRes.reason).slice(0, 120);
+  }
   return out;
 }
 
@@ -121,18 +235,35 @@ async function getBoard(env, { fresh = false } = {}) {
   mem.inflight = (async () => {
     const fetched_at = nowIso();
     const errors = {};
-    const [vRes, oRes, asRes, diem] = await Promise.all([
+    const [vRes, oRes, asRes, spRes, diemFresh] = await Promise.all([
       getJson(URLS.venice).catch((e) => ((errors.venice = String(e?.message ?? e).slice(0, 120)), null)),
       getJson(URLS.openrouter).catch((e) => ((errors.openrouter = String(e?.message ?? e).slice(0, 120)), null)),
       readAntSeed(),
+      readSurplus(),
       readDiem(),
     ]);
+    if (!spRes.ok) errors.surplus = spRes.error ?? 'no answer';
+    if (asRes.error) errors.antseed = asRes.error;
+
+    // DIEM: fresh read -> store as last good; all-RPC failure -> last good from D1, marked stale; else unavailable
+    let diem;
+    if (!diemFresh.unavailable) {
+      diem = { ...diemFresh, stale: false };
+      await storeDiemLast(env, diem);
+    } else {
+      const last = await loadDiemLast(env);
+      diem = diemWithFallback(diemFresh, last, fetched_at);
+    }
+
     const venice = vRes ? parseVenice(vRes) : [];
     const openrouter = oRes ? parseOpenRouter(oRes) : [];
     const antseedMap = parseAntSeed(asRes.listings ?? []);
-    const rows = buildRows(venice, openrouter, antseedMap);
-    const matchedOr = rows.filter((r) => r.openrouter).length;
-    const matchedAs = rows.filter((r) => r.antseed).length;
+    const rows = buildRows(venice, openrouter, antseedMap, { prices: spRes.prices ?? [], markets: spRes.markets ?? [] });
+    const free = freeRows(rows);
+    const paid = paidRows(rows);
+    const matchedOr = paid.filter((r) => r.openrouter).length;
+    const matchedAs = paid.filter((r) => r.antseed).length;
+    const matchedSp = paid.filter((r) => r.surplus).length;
     const antseed = {
       ok: asRes.ok === true,
       source: asRes.source,
@@ -143,12 +274,35 @@ async function getBoard(env, { fresh = false } = {}) {
       partial: asRes.partial === true,
       models: antseedMap.size,
       models_matched: matchedAs,
+      free_models: [...antseedMap.values()].filter((m) => m.paid === false).length,
       sellers: asRes.sellers ?? null,
       buyers_24h: asRes.buyers_24h ?? null,
       settled_24h_usd: asRes.settled_24h_usd ?? null,
       settled_7d_usd: asRes.settled_7d_usd ?? null,
       as_of_block: asRes.as_of_block ?? null,
+      summary: asRes.summary ?? null,
+      top_sellers: asRes.top_sellers ?? null,
+      summary_error: asRes.summary_error ?? null,
+      top_sellers_error: asRes.top_sellers_error ?? null,
       note: asRes.ok ? null : 'antseedstats.com did not answer; the AntSeed column is empty, not zero',
+    };
+    const surplus = {
+      ok: spRes.ok === true,
+      source: spRes.source,
+      fetched_at: spRes.fetched_at,
+      error: spRes.error ?? null,
+      prices_ok: spRes.prices_ok === true,
+      markets_ok: spRes.markets_ok === true,
+      prices_error: spRes.prices_error ?? null,
+      markets_error: spRes.markets_error ?? null,
+      reference_models: spRes.reference_models ?? 0,
+      markets: spRes.market_models ?? 0,
+      models_matched: matchedSp,
+      spot_matched: rows.filter((r) => r.surplus && r.surplus.spot).length,
+      stats: spRes.stats ?? null,
+      note: spRes.ok
+        ? 'the spot ask is a live spot market that varies per offer; the reference price is the listed one'
+        : 'api.surplusintelligence.ai did not answer; the Surplus column is empty, not zero',
     };
     const board = {
       fetched_at,
@@ -161,13 +315,20 @@ async function getBoard(env, { fresh = false } = {}) {
         matched_openrouter: matchedOr,
         antseed_models: antseedMap.size,
         matched_antseed: matchedAs,
-        matched_any: rows.filter((r) => r.matched).length,
+        surplus_reference_models: spRes.reference_models ?? 0,
+        surplus_markets: spRes.market_models ?? 0,
+        matched_surplus: matchedSp,
+        matched_any: paid.filter((r) => r.matched).length,
+        free_rows: free.length,
+        paid_rows: paid.length,
       },
-      diem: diem.unavailable ? diem : { ...diem },
+      diem,
       antseed,
+      surplus,
       sources: SOURCES,
       errors,
       rows,
+      free_rows: free,
     };
     board.cheapest = cheapestList(rows, 20);
     mem.board = board;
@@ -224,28 +385,87 @@ const json = (body, status = 200, extra = {}) =>
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=60', 'access-control-allow-origin': '*', ...extra },
   });
 
+const html = (body, status = 200) =>
+  new Response(body, {
+    status,
+    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=120' },
+  });
+
 function csvCell(v) {
   if (v === null || v === undefined) return '';
   const s = String(v);
   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-/** CSV of the board, for anyone who wants it in a sheet. */
+/** CSV of the board, for anyone who wants it in a sheet. Free rows are flagged, not dropped. */
 function boardCsv(board) {
-  const head = ['slug', 'name', 'venice_in', 'venice_out', 'openrouter_in', 'openrouter_out', 'antseed_in', 'antseed_out', 'antseed_seller', 'cheapest', 'cheapest_blend', 'gap_pct', 'vs_openrouter_cheaper', 'vs_openrouter_gap_pct', 'fetched_at'];
+  const head = ['slug', 'name', 'free', 'venice_in', 'venice_out', 'openrouter_in', 'openrouter_out', 'antseed_in', 'antseed_out', 'antseed_seller', 'surplus_ref_in', 'surplus_ref_out', 'surplus_lowest_in', 'surplus_lowest_out', 'surplus_spot_in', 'surplus_spot_out', 'surplus_spot_sellers', 'surplus_live_discount_pct', 'cheapest', 'cheapest_blend', 'gap_pct', 'vs_openrouter_cheaper', 'vs_openrouter_gap_pct', 'fetched_at'];
   const lines = [head.join(',')];
   for (const r of board.rows) {
+    const s = r.surplus;
     lines.push([
-      r.slug, r.name,
+      r.slug, r.name, r.free === true ? 1 : 0,
       r.venice?.input, r.venice?.output,
       r.openrouter?.input, r.openrouter?.output,
-      r.antseed?.input, r.antseed?.output, r.antseed?.seller,
+      r.antseed && r.antseed.paid !== false ? r.antseed.input : null,
+      r.antseed && r.antseed.paid !== false ? r.antseed.output : null,
+      r.antseed?.seller,
+      s?.reference?.input, s?.reference?.output,
+      s?.lowest?.input, s?.lowest?.output,
+      s?.spot?.input, s?.spot?.output, s?.spot?.sellers, s?.spot?.live_discount_pct,
       r.cheapest?.source, r.cheapest?.blend, r.gap_pct,
       r.vs_openrouter?.cheaper, r.vs_openrouter?.gap_pct,
       board.fetched_at,
     ].map(csvCell).join(','));
   }
   return lines.join('\n') + '\n';
+}
+
+/** The day's diff (today's snapshot or the live board vs the last earlier stored snapshot). */
+async function dayDiff(env, board) {
+  const day = utcDay();
+  const snaps = await loadSnapshots(env, 60);
+  const today = snaps.find((s) => s.day === day) ?? null;
+  const earlier = snaps.filter((s) => s.day < day);
+  const prev = earlier.length ? earlier[earlier.length - 1] : null;
+  const curSnap = today ?? makeSnapshot(board, day);
+  return { day, snaps, today, prev, diff: diffSnapshots(prev, curSnap) };
+}
+
+/** One D1 read of the snapshots feeding the day's diff AND the on-chain stats (trends, sparks). */
+async function statsFor(env, board) {
+  const day = utcDay();
+  const snaps = await loadSnapshots(env, 60);
+  const today = snaps.find((s) => s.day === day) ?? null;
+  const earlier = snaps.filter((s) => s.day < day);
+  const prev = earlier.length ? earlier[earlier.length - 1] : null;
+  const curSnap = today ?? makeSnapshot(board, day);
+  const diff = diffSnapshots(prev, curSnap);
+  const stats = inferenceStats(board, { snaps });
+  return {
+    day, snaps, today, prev, diff, stats,
+    diem_series: stats.diem.trend.days,
+    antseed_series: stats.antseed.trend.days,
+    sparks: historySparks(snaps, board.rows, { days: 14 }),
+  };
+}
+
+/** Flat alert list from a diff: one item per change, each with its /m/<slug> link. */
+function alertsFrom(diff, day, againstDay) {
+  const out = [];
+  for (const p of diff?.prices ?? []) {
+    out.push({
+      type: 'price', slug: p.slug, source: p.source, field: p.field,
+      from: p.from, to: p.to, pct: p.pct, dir: p.dir, spot: p.spot === true,
+      title: `${p.slug} ${p.source} ${p.field}: ${p.from} -> ${p.to}${p.pct != null ? ` (${p.pct > 0 ? '+' : ''}${p.pct}%)` : ''}`,
+      url: `/m/${encodeURIComponent(p.slug)}`,
+    });
+  }
+  for (const a of diff?.added ?? []) out.push({ type: 'added', item: a, title: `added: ${a}`, url: `/m/${encodeURIComponent(String(a).replace(/\s*\(.*\)$/, ''))}` });
+  for (const r of diff?.removed ?? []) out.push({ type: 'removed', item: r, title: `removed: ${r}`, url: `/m/${encodeURIComponent(String(r).replace(/\s*\(.*\)$/, ''))}` });
+  if (diff?.diem) out.push({ type: 'diem', title: `DIEM staked ${diff.diem.staked_from} -> ${diff.diem.staked_to}`, delta: diff.diem.staked_delta, url: '/api/diem' });
+  if (diff?.antseed) out.push({ type: 'antseed', title: `AntSeed sellers ${diff.antseed.sellers_from} -> ${diff.antseed.sellers_to}`, delta: diff.antseed.sellers_delta, url: '/api/antseed' });
+  return { day, against_day: againstDay ?? null, count: out.length, alerts: out };
 }
 
 async function handleApi(req, env, url, boardIn) {
@@ -263,12 +483,51 @@ async function handleApi(req, env, url, boardIn) {
       errors: board.errors,
       diem: board.diem,
       antseed: board.antseed,
-      rows: board.rows,
+      surplus: board.surplus,
+      rows: paidRows(board.rows),
+      free_rows: freeRows(board.rows),
     });
   }
   if (p === '/api/cheapest') {
     const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 20));
     return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, cheapest: cheapestList(board.rows, n) });
+  }
+  if (p === '/api/stats') {
+    const s = await statsFor(env, board);
+    return json({
+      ...s.stats,
+      source: SOURCES,
+      cards: CARD_NAMES.map((n) => `/card/${n}.svg`),
+      cards_png: CARD_NAMES.map((n) => `/card/${n}.png`),
+      spread_card_png: '/card/spread.png?slug=<slug>',
+      cards_page: '/cards',
+    });
+  }
+  if (p === '/api/gaps') {
+    const n = Math.max(1, Math.min(25, Number(url.searchParams.get('n')) || 8));
+    const g = biggestGaps(board.rows, n);
+    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, ...g });
+  }
+  if (p === '/api/sellers') {
+    const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 10));
+    const a = board.antseed;
+    const sm = a.summary ?? null;
+    const settled24 = sm?.settled_24h_usd ?? (a.settled_24h_usd === null || a.settled_24h_usd === undefined ? null : Number(a.settled_24h_usd));
+    const list = antseedTopSellers(a.top_sellers?.sellers ?? [], settled24, n);
+    return json({
+      fetched_at,
+      source: {
+        sellers: 'antseedstats.com/api/v1/sellers?limit=12&sort=revenue_24h (CC BY 4.0, antseedstats.com)',
+        summary: 'antseedstats.com/api/v1/network/summary',
+      },
+      ok: a.ok === true && Array.isArray(a.top_sellers?.sellers),
+      sellers_total: sm?.sellers ?? a.sellers ?? null,
+      sellers_read: a.top_sellers?.total ?? null,
+      settled_24h_usd: settled24,
+      error: a.top_sellers ? null : (a.top_sellers_error ?? (a.ok ? 'the sellers list did not answer' : a.error ?? 'antseedstats did not answer')),
+      sellers: list,
+      note: 'a seller revenue is what buyers settled to it on-chain, not a count of outside buyers',
+    });
   }
   if (p === '/api/model') {
     const slug = url.searchParams.get('slug') ?? url.searchParams.get('id') ?? '';
@@ -293,13 +552,7 @@ async function handleApi(req, env, url, boardIn) {
     });
   }
   if (p === '/api/changes') {
-    const day = utcDay();
-    const snaps = await loadSnapshots(env, 60);
-    const today = snaps.find((s) => s.day === day) ?? null;
-    const earlier = snaps.filter((s) => s.day < day);
-    const prev = earlier.length ? earlier[earlier.length - 1] : null;
-    const curSnap = today ?? makeSnapshot(board, day);
-    const diff = diffSnapshots(prev, curSnap);
+    const { day, snaps, today, prev, diff } = await dayDiff(env, board);
     return json({
       fetched_at,
       source: { now: SOURCES, snapshots: 'D1 table snapshots' },
@@ -310,11 +563,44 @@ async function handleApi(req, env, url, boardIn) {
       changes: diff,
     });
   }
+  if (p === '/api/alerts') {
+    const { day, prev, diff } = await dayDiff(env, board);
+    return json({
+      fetched_at,
+      source: { now: SOURCES, snapshots: 'D1 table snapshots' },
+      ...alertsFrom(diff, day, prev?.day ?? null),
+      changes: diff,
+    });
+  }
+  if (p === '/api/watchlist') {
+    const raw = url.searchParams.get('slugs') ?? url.searchParams.get('slugs[]') ?? '';
+    const wanted = String(raw).split(',').map((s) => s.trim()).filter(Boolean).slice(0, 60);
+    if (!wanted.length) return json({ error: 'slugs is required', fetched_at, example: '/api/watchlist?slugs=gemini-4-carbon,z-ai-glm-5-3' }, 400);
+    const rows = [];
+    const missing = [];
+    for (const s of wanted) {
+      const r = findRow(board.rows, s);
+      if (r) rows.push(r); else missing.push(s);
+    }
+    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, requested: wanted.length, rows, missing });
+  }
   if (p === '/api/diem') {
-    return json({ fetched_at: board.diem.fetched_at ?? fetched_at, source: board.diem.source, diem: board.diem, note: 'counts only: supply and staked DIEM on Base, never a price' });
+    const trend = diemTrend(await loadSnapshots(env, 60), board.diem);
+    return json({
+      fetched_at: board.diem.fetched_at ?? fetched_at,
+      source: board.diem.source,
+      diem: board.diem,
+      stale: board.diem.stale === true,
+      read_at: board.diem.read_at ?? board.diem.fetched_at ?? null,
+      trend,
+      note: 'counts only: supply and staked DIEM on Base, never a price',
+    });
   }
   if (p === '/api/antseed') {
     return json({ fetched_at: board.antseed.fetched_at ?? fetched_at, source: board.antseed.source, antseed: board.antseed });
+  }
+  if (p === '/api/surplus') {
+    return json({ fetched_at: board.surplus.fetched_at ?? fetched_at, source: SOURCES.surplus, surplus: board.surplus });
   }
   if (p === '/api/health') {
     return json({
@@ -322,19 +608,16 @@ async function handleApi(req, env, url, boardIn) {
       sources: SOURCES,
       errors: board.errors,
       counts: board.counts,
-      diem: board.diem.unavailable ? 'unavailable' : 'ok',
+      venice: board.errors.venice ? 'unavailable' : 'ok',
+      openrouter: board.errors.openrouter ? 'unavailable' : 'ok',
+      diem: board.diem.unavailable ? 'unavailable' : board.diem.stale ? 'stale (last good read)' : 'ok',
       antseed: board.antseed.ok ? 'ok' : 'unavailable',
+      surplus: board.surplus.ok ? 'ok' : 'unavailable',
       cache_seconds: board.cache_seconds,
     });
   }
   if (p === '/api/board') {
-    // everything the page needs in one call
-    const day = utcDay();
-    const snaps = await loadSnapshots(env, 60);
-    const today = snaps.find((s) => s.day === day) ?? null;
-    const earlier = snaps.filter((s) => s.day < day);
-    const prev = earlier.length ? earlier[earlier.length - 1] : null;
-    const curSnap = today ?? makeSnapshot(board, day);
+    const { day, snaps, today, prev, diff, stats, diem_series, antseed_series, sparks } = await statsFor(env, board);
     return json({
       fetched_at,
       source: SOURCES,
@@ -343,14 +626,24 @@ async function handleApi(req, env, url, boardIn) {
       errors: board.errors,
       diem: board.diem,
       antseed: board.antseed,
+      surplus: board.surplus,
       rows: board.rows,
+      free_rows: freeRows(board.rows),
       cheapest: board.cheapest,
-      changes: diffSnapshots(prev, curSnap),
+      changes: diff,
       changes_against: prev?.day ?? null,
       snapshot_days: snaps.map((s) => s.day),
+      stats,
+      diem_series,
+      antseed_series,
+      sparks,
     });
   }
-  return json({ error: 'no such endpoint', fetched_at, endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/cheapest', '/api/history?slug=', '/api/diem', '/api/antseed', '/api/board', '/api/health', '/api/prices.csv'] }, 404);
+  return json({
+    error: 'no such endpoint',
+    fetched_at,
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/m/<slug>', '/feed.xml', '/llms.txt'],
+  }, 404);
 }
 
 // A tool the guard can sell on this app (POST /tool, guard-only). Not priced here: tool.json does that.
@@ -378,15 +671,111 @@ export default {
     const p = url.pathname;
     try {
       if (p === '/api/prices.csv') {
-        const board = await getBoard(env);
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
         return new Response(boardCsv(board), { headers: { 'content-type': 'text/csv; charset=utf-8', 'cache-control': 'public, max-age=300', 'content-disposition': 'inline; filename="price-board.csv"' } });
+      }
+      // /card/<name>.svg and /card/<name>.png — the same card from one draw list, SVG or PNG
+      const cardMatch = /^\/card\/([a-z0-9_-]+?)(?:\.(svg|png))?\/?$/i.exec(p);
+      if (cardMatch) {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const { stats } = await statsFor(env, board);
+        const name = cardMatch[1];
+        const format = (cardMatch[2] ?? 'svg').toLowerCase();
+        const key = resolveCardName(name);
+        if (!key) {
+          return json({
+            error: 'no such card',
+            card: name,
+            fetched_at: board.fetched_at,
+            cards: CARD_NAMES.map((n) => `/card/${n}.svg`),
+            cards_png: CARD_NAMES.map((n) => `/card/${n}.png`),
+            spread_example: '/card/spread.png?slug=gemini-4-carbon',
+          }, 404);
+        }
+        // the spread card is for one model: ?slug=<slug>, else the biggest-gap model
+        let slug = url.searchParams.get('slug') ?? null;
+        let row = null;
+        if (key === 'spread') {
+          if (!slug) slug = (stats?.pricing?.biggest_gaps ?? [])[0]?.slug ?? null;
+          if (slug) row = findRow(board.rows, slug);
+          if (slug && !row) {
+            return json({ error: 'no model matches that slug', slug, fetched_at: board.fetched_at, hint: 'GET /api/prices lists every slug', example: '/card/spread.png?slug=gemini-4-carbon' }, 404);
+          }
+        }
+        const opts = { at: board.fetched_at, slug, row };
+        if (format === 'png') {
+          const memKey = `${key}:${slug ?? ''}:${board.fetched_at}`;
+          const hit = pngMem.get(memKey);
+          let pngBytes = hit && Date.now() - hit.at < CACHE_MS ? hit.bytes : null;
+          if (!pngBytes) {
+            const out = await statCardPng(name, stats, opts);
+            if (!out) return json({ error: 'no such card', card: name, fetched_at: board.fetched_at, cards_png: CARD_NAMES.map((n) => `/card/${n}.png`) }, 404);
+            pngBytes = out.png;
+            pngMem.set(memKey, { at: Date.now(), bytes: pngBytes });
+            if (pngMem.size > PNG_MEM_MAX) pngMem.delete(pngMem.keys().next().value);
+          }
+          return new Response(pngBytes, {
+            headers: {
+              'content-type': 'image/png',
+              'cache-control': 'public, max-age=600',
+              'access-control-allow-origin': '*',
+            },
+          });
+        }
+        const svg = statCardSvg(name, stats, opts);
+        if (!svg) return json({ error: 'no such card', card: name, fetched_at: board.fetched_at, cards: CARD_NAMES.map((n) => `/card/${n}.svg`) }, 404);
+        return new Response(svg, {
+          headers: {
+            'content-type': 'image/svg+xml; charset=utf-8',
+            'cache-control': 'public, max-age=600',
+            'access-control-allow-origin': '*',
+          },
+        });
+      }
+      if (p === '/cards' || p === '/cards/' || p === '/card' || p === '/card/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        return html(cardsIndexHtml({ fetchedAt: board.fetched_at }));
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
         return await handleApi(request, env, url, board);
+      }
+
+      if (p === '/feed.xml') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const { day, prev, diff } = await dayDiff(env, board);
+        const xml = atomFeed({ origin: url.origin, day, changes: diff, fetchedAt: board.fetched_at, againstDay: prev?.day ?? null });
+        return new Response(xml, { headers: { 'content-type': 'application/atom+xml; charset=utf-8', 'cache-control': 'public, max-age=300' } });
+      }
+
+      if (p === '/llms.txt') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        return new Response(llmsTxt({ origin: url.origin, fetchedAt: board.fetched_at, counts: board.counts }), {
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300' },
+        });
+      }
+
+      const mPage = /^\/m\/([^/]+)\/?$/.exec(p);
+      if (mPage) {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const slug = decodeURIComponent(mPage[1]);
+        const row = findRow(board.rows, slug);
+        if (!row) {
+          const list = board.rows.filter((r) => r.matched && !r.free).slice(0, 30).map((r) => `<li><a href="/m/${encodeURIComponent(r.slug)}">${r.name}</a></li>`).join('');
+          return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>No such model — price board</title></head><body style="font:15px/1.45 system-ui;background:#0e1116;color:#e6edf3;padding:16px"><h1>No model matches "${slug.replace(/[<>&]/g, '')}"</h1><p><a href="/" style="color:#79c0ff">← the price board</a></p><p>Some models:</p><ul>${list}</ul></body></html>`, 404);
+        }
+        const snaps = await loadSnapshots(env, 60);
+        const history = historyFor(snaps, row.slug);
+        const { day, prev } = await dayDiff(env, board);
+        return html(modelPageHtml(row, history.days, { fetchedAt: board.fetched_at, blendBasis: BLEND_BASIS, against: prev?.day ?? null, day }));
       }
 
       // page and anything else static is served by the assets binding; the first hit of the day also stores the snapshot

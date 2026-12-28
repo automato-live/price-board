@@ -17,6 +17,9 @@ export const URLS = {
   openrouter: 'https://openrouter.ai/api/v1/models',
   antseedPrices: 'https://antseedstats.com/api/v1/prices?trusted=true&limit=1000',
   antseedSummary: 'https://antseedstats.com/api/v1/network/summary',
+  antseedSellers: 'https://antseedstats.com/api/v1/sellers?limit=12&sort=revenue_24h',
+  surplusPrices: 'https://api.surplusintelligence.ai/v1/prices',
+  surplusMarkets: 'https://api.surplusintelligence.ai/api/markets',
 };
 
 export const DIEM = {
@@ -24,14 +27,28 @@ export const DIEM = {
   chain: 'Base',
   supplySelector: '0x18160ddd', // totalSupply()
   stakedSelector: '0x817b1cd2', // totalStaked()
-  rpcs: ['https://mainnet.base.org', 'https://base-rpc.publicnode.com', 'https://base.llamarpc.com'],
+  // five public Base RPCs, tried in order; one that fails is skipped
+  rpcs: [
+    'https://mainnet.base.org',
+    'https://base-rpc.publicnode.com',
+    'https://base.llamarpc.com',
+    'https://base.merkle.io',
+    'https://base.drpc.org',
+  ],
 };
+
+/** Surplus Intelligence units: /api/markets reports MICRO-dollars per 1M tokens (divide by 1e6 for USD/1M).
+ *  /v1/prices is already USD per 1M. */
+export const MICRO = 1e6;
+
+/** The stat-card names served at /card/<name>.svg and /card/<name>.png. */
+export const CARD_LIST = 'overview, gaps, diem, cheapest, antseed, surplus, sources, cache, spread';
 
 // The one stated assumption behind "cheaper place": one blended price per source.
 export const BLEND = { input: 0.75, output: 0.25 };
 export const BLEND_BASIS = 'blended = 0.75 x input + 0.25 x output, USD per 1M tokens';
 
-const num = (v) => {
+export const num = (v) => {
   if (typeof v === 'number') return Number.isFinite(v) ? v : null;
   if (typeof v === 'string' && v.trim() !== '') {
     const n = Number(v);
@@ -39,7 +56,7 @@ const num = (v) => {
   }
   return null;
 };
-const round = (n, d = 4) => (n === null || n === undefined || !Number.isFinite(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
+export const round = (n, d = 4) => (n === null || n === undefined || !Number.isFinite(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
 const positive = (n) => (n !== null && n > 0 ? n : null);
 
 /** Strip a vendor prefix (before the last '/'), lowercase, split off a ':variant' suffix,
@@ -76,13 +93,19 @@ export function prefixMatch(aKey, bKey) {
   return VENDOR_PREFIX.test(prefix);
 }
 
-/** Index a parsed source list by compact key, and keep the list for prefix matching. */
+/** Index a parsed source list by compact key, and keep the list for prefix matching.
+ *  An item may carry an extra `altKey` (e.g. a display name) that is indexed too. */
 export function makeIndex(list) {
   const exact = new Map();
+  const push = (k, m) => {
+    if (!k) return;
+    const arr = exact.get(k) ?? [];
+    if (!arr.includes(m)) arr.push(m);
+    exact.set(k, arr);
+  };
   for (const m of list ?? []) {
-    const arr = exact.get(m.key) ?? [];
-    arr.push(m);
-    exact.set(m.key, arr);
+    push(m.key, m);
+    if (m.altKey) push(m.altKey, m);
   }
   return { exact, list: list ?? [] };
 }
@@ -100,7 +123,7 @@ export function findMatch(index, key, slug, variantless) {
   const hits = [];
   for (const m of index.list) {
     if (privacy !== isPrivacyVariant(m.slug)) continue;
-    if (prefixMatch(key, m.key)) hits.push(m);
+    if (prefixMatch(key, m.key) || (m.altKey && prefixMatch(key, m.altKey))) hits.push(m);
   }
   if (!hits.length) return null;
   // most specific first: the candidate sharing the most characters with the key, then the base id
@@ -191,7 +214,12 @@ export function parseOpenRouter(json) {
   return out;
 }
 
-/** AntSeed listings (from antseedstats, already filtered to trusted sellers) -> cheapest offer per model. */
+/** Is an offer free? Both sides listed at 0. */
+export const isFreeOffer = (input, output) => input === 0 && output === 0;
+
+/** AntSeed listings (from antseedstats, already filtered to trusted sellers) -> cheapest PAID offer per model,
+ *  plus a flag when a free ($0) seller also lists it. Free listings are kept apart: they never win
+ *  "cheapest" and never make a % gap, because a $0 listing is a free offer, not a price. */
 export function parseAntSeed(listings) {
   const byKey = new Map();
   for (const l of Array.isArray(listings) ? listings : []) {
@@ -204,39 +232,71 @@ export function parseAntSeed(listings) {
     if (!slug) continue;
     const key = compactKey(slug);
     const b = blend(input, output);
+    const free = l.free === true || isFreeOffer(input, output);
     const offer = {
       seller: l.seller_name ?? l.seller ?? 'unknown',
       input,
       output,
       blend: b,
-      free: l.free === true || (input === 0 && output === 0),
+      free,
       reputation: num(l.reputation),
       health: l.health ?? null,
     };
-    const cur = byKey.get(key) ?? { key, slug, listings: 0, sellers: new Set(), input: null, output: null, blend: null, seller: null, free: false, cheapest: null, minInput: null, minOutput: null };
+    const cur = byKey.get(key) ?? {
+      key, slug, listings: 0, sellers: new Set(),
+      paid: null, freeListings: 0, freeSellers: new Set(),
+      minInput: null, minOutput: null,
+    };
     cur.listings += 1;
     cur.sellers.add(l.seller ?? offer.seller);
-    if (cur.minInput === null || input < cur.minInput) cur.minInput = input;
-    if (cur.minOutput === null || output < cur.minOutput) cur.minOutput = output;
-    if (cur.cheapest === null || b < cur.cheapest.blend) cur.cheapest = offer;
+    if (free) {
+      cur.freeListings += 1;
+      cur.freeSellers.add(offer.seller);
+    } else {
+      if (cur.minInput === null || input < cur.minInput) cur.minInput = input;
+      if (cur.minOutput === null || output < cur.minOutput) cur.minOutput = output;
+      if (cur.paid === null || b < cur.paid.blend) cur.paid = offer;
+    }
     byKey.set(key, cur);
   }
   const out = new Map();
   for (const [key, v] of byKey) {
-    out.set(key, {
+    const freeSeller = v.freeSellers.size ? [...v.freeSellers][0] : null;
+    const hasFree = v.freeListings > 0;
+    const base = {
       key: v.key,
       slug: v.slug,
       listings: v.listings,
       sellers: v.sellers.size,
-      input: v.cheapest.input,
-      output: v.cheapest.output,
-      blend: v.cheapest.blend,
-      seller: v.cheapest.seller,
-      free: v.cheapest.free,
-      health: v.cheapest.health,
-      minInput: v.minInput,
-      minOutput: v.minOutput,
-    });
+      free: hasFree,
+      free_listings: v.freeListings,
+      free_seller: freeSeller,
+      health: v.paid?.health ?? null,
+    };
+    if (v.paid) {
+      out.set(key, {
+        ...base,
+        paid: true,
+        input: v.paid.input,
+        output: v.paid.output,
+        blend: v.paid.blend,
+        seller: v.paid.seller,
+        minInput: v.minInput,
+        minOutput: v.minOutput,
+      });
+    } else {
+      // free sellers only: the row belongs in the free section, never in cheapest/gap
+      out.set(key, {
+        ...base,
+        paid: false,
+        input: 0,
+        output: 0,
+        blend: 0,
+        seller: freeSeller ?? 'unknown',
+        minInput: 0,
+        minOutput: 0,
+      });
+    }
   }
   return out;
 }
@@ -254,31 +314,216 @@ function pickOpenRouter(cands, veniceSlug) {
 const srcEntry = (m) =>
   m ? { id: m.id, input: round(m.input), output: round(m.output), cache: round(m.cache), blend: round(m.blend) } : null;
 
-/** Join Venice, OpenRouter and AntSeed on the compact key (exact first, then a vendor-prefix match).
- *  Rows cover every priced Venice text model; `matched` is true when OpenRouter or AntSeed lists it. */
-export function buildRows(venice, openrouter, antseed) {
+/** Surplus Intelligence /v1/prices -> reference matrix.
+ *  {models:[{model, displayName, modelProvider, providers:[{provider, providerName, providerModelId,
+ *   pricing:{input, output, cacheRead, cacheWrite}}]}]} in USD per 1M tokens.
+ *  provider "venice" is the reference price; `lowest` is the cheapest of all providers it lists.
+ *  A model's price may be missing (null) on either side: never 0. */
+export function parseSurplusPrices(json) {
+  const list = Array.isArray(json?.models) ? json.models : Array.isArray(json) ? json : [];
+  const out = [];
+  for (const m of list) {
+    const id = m?.model;
+    if (!id) continue;
+    const { slug, variant } = normalizeId(id);
+    if (!slug) continue;
+    let ref = null;
+    let lowest = null;
+    const providers = [];
+    for (const p of Array.isArray(m.providers) ? m.providers : []) {
+      const rawIn = num(p?.pricing?.input);
+      const rawOut = num(p?.pricing?.output);
+      const input = rawIn === null ? null : rawIn >= 0 ? rawIn : null;
+      const output = rawOut === null ? null : rawOut >= 0 ? rawOut : null;
+      const cacheRead = num(p?.pricing?.cacheRead);
+      if (input === null && output === null) continue;
+      const blendUsd = blend(input, output);
+      const prov = {
+        provider: String(p?.provider ?? ''),
+        providerName: String(p?.providerName ?? p?.provider ?? ''),
+        providerModelId: p?.providerModelId ?? null,
+        input,
+        output,
+        cacheRead,
+        blend: blendUsd === null ? null : round(blendUsd),
+      };
+      providers.push(prov);
+      if (prov.provider === 'venice' && !ref) ref = prov;
+      if (blendUsd !== null && (!lowest || blendUsd < lowest.blend)) lowest = { provider: prov.provider, providerName: prov.providerName, input, output, blend: round(blendUsd) };
+    }
+    if (!ref && !lowest) continue;
+    const displayName = m.displayName ? String(m.displayName) : null;
+    out.push({
+      id: String(id),
+      slug,
+      key: compactKey(slug),
+      // a display name like "Anthropic: Claude Fable 5.2" is an extra match key for ids the other lists spell differently
+      altKey: displayName ? compactKey(displayName.replace(/^[^:]*:\s*/, '')) : null,
+      name: displayName ?? String(id),
+      modelProvider: m.modelProvider ? String(m.modelProvider) : null,
+      variant: variant || '',
+      reference: ref ? { provider: 'venice', input: round(ref.input), output: round(ref.output), cacheRead: round(ref.cacheRead), blend: ref.blend } : null,
+      lowest: lowest ? { provider: lowest.provider, providerName: lowest.providerName, input: round(lowest.input), output: round(lowest.output), blend: lowest.blend } : null,
+      providers: providers.map((p) => ({ ...p, input: round(p.input), output: round(p.output), cacheRead: round(p.cacheRead) })),
+    });
+  }
+  return out;
+}
+
+/** Surplus Intelligence /api/markets -> live spot best ask per model.
+ *  Values are MICRO-dollars per 1M tokens: divide by 1e6 for USD/1M. It is a spot market that varies
+ *  per offer, so the ask is shown with its timestamp and seller count, never as a fixed list price.
+ *  Nulls stay null (a missing ask is null, never 0). */
+export function parseSurplusMarkets(json) {
+  const list = Array.isArray(json?.markets) ? json.markets : Array.isArray(json) ? json : [];
+  const out = [];
+  const usd = (micro) => {
+    const n = num(micro);
+    return n === null ? null : round(n / MICRO, 6);
+  };
+  for (const mk of list) {
+    const id = mk?.model;
+    if (!id) continue;
+    const { slug, variant } = normalizeId(id);
+    if (!slug) continue;
+    const trustedIn = usd(mk.best_trusted_input_per_1m);
+    const trustedOut = usd(mk.best_trusted_output_per_1m);
+    const bestIn = usd(mk.best_input_per_1m);
+    const bestOut = usd(mk.best_output_per_1m);
+    const directIn = usd(mk.direct_input_per_1m);
+    const directOut = usd(mk.direct_output_per_1m);
+    // the ask we compare on: trusted sellers when present, else the open best ask
+    const askIn = trustedIn ?? bestIn;
+    const askOut = trustedOut ?? bestOut;
+    const askBlend = blend(askIn, askOut);
+    out.push({
+      id: String(id),
+      slug,
+      key: compactKey(slug),
+      variant: variant || '',
+      ask: {
+        input: askIn,
+        output: askOut,
+        blend: askBlend === null ? null : round(askBlend),
+        source_side: trustedIn !== null || trustedOut !== null ? 'trusted' : 'best',
+      },
+      best: { input: bestIn, output: bestOut },
+      direct: { input: directIn, output: directOut },
+      live_discount_pct: num(mk.best_live_discount_pct),
+      median_live_discount_pct: num(mk.median_live_discount_pct),
+      sellers: num(mk.num_sellers),
+      healthy_sellers: num(mk.healthy_seller_count),
+      volume_24h: num(mk.volume_24h),
+      requests_24h: num(mk.requests_24h),
+      num_providers: Array.isArray(mk.providers) ? mk.providers.length : null,
+    });
+  }
+  return out;
+}
+
+/** A row's prices are all 0: a free listing, shown in its own section and kept out of cheapest/gap. */
+export function isFreeRow(r) {
+  const pairs = [r?.venice, r?.openrouter, r?.antseed].filter(Boolean);
+  if (!pairs.length) return false;
+  const sides = [];
+  for (const p of pairs) {
+    if (p.input !== null && p.input !== undefined) sides.push(p.input);
+    if (p.output !== null && p.output !== undefined) sides.push(p.output);
+  }
+  if (!sides.length) return false;
+  return sides.every((x) => x === 0);
+}
+
+/** Join Venice, OpenRouter, AntSeed and Surplus on the compact key (exact first, then a vendor-prefix match).
+ *  Rows cover every priced Venice text model; `matched` is true when another source lists it.
+ *  `surplus` carries the reference matrix price (venice provider = reference, lowest = cheapest provider it
+ *  lists) and the live spot ask; the spot ask is a candidate for cheapest-place, marked as a spot market. */
+export function buildRows(venice, openrouter, antseed, surplus = null) {
   const orIndex = makeIndex(openrouter);
   const asMap = antseed instanceof Map ? antseed : new Map();
   const asIndex = makeIndex([...asMap.values()]);
+  const spPrices = surplus?.prices ?? [];
+  const spMarkets = surplus?.markets ?? [];
+  const spIndex = makeIndex(spPrices);
+  const mkIndex = makeIndex(spMarkets);
   const rows = [];
   for (const v of venice ?? []) {
     const orHit = findMatch(orIndex, v.key, v.slug, (cands) => pickOpenRouter(cands, v.slug));
     const asHit = findMatch(asIndex, v.key, v.slug);
+    const spHit = findMatch(spIndex, v.key, v.slug);
+    const mkHit = findMatch(mkIndex, v.key, v.slug);
     const or = orHit ? orHit.item : null;
     const as = asHit ? asHit.item : null;
+    const sp = spHit ? spHit.item : null;
+    const mk = mkHit ? mkHit.item : null;
     const vEntry = srcEntry({ ...v, blend: blend(v.input, v.output) });
     const oEntry = or ? srcEntry({ ...or, blend: blend(or.input, or.output) }) : null;
     const aEntry = as
-      ? { input: round(as.input), output: round(as.output), blend: round(as.blend), seller: as.seller, sellers: as.sellers, listings: as.listings, free: as.free, health: as.health }
+      ? {
+        input: round(as.input), output: round(as.output), blend: round(as.blend),
+        seller: as.seller, sellers: as.sellers, listings: as.listings,
+        paid: as.paid !== false,
+        free_listings: as.free_listings ?? 0, free_seller: as.free_seller ?? null,
+        health: as.health,
+      }
       : null;
+    const sEntry = sp
+      ? {
+        id: sp.id,
+        name: sp.name,
+        reference: sp.reference,
+        lowest: sp.lowest,
+        providers: (sp.providers ?? []).length,
+        spot: mk && mk.ask && mk.ask.blend !== null
+          ? {
+            input: mk.ask.input, output: mk.ask.output, blend: mk.ask.blend,
+            sellers: mk.sellers, healthy_sellers: mk.healthy_sellers,
+            live_discount_pct: mk.live_discount_pct, median_live_discount_pct: mk.median_live_discount_pct,
+            side: mk.ask.source_side,
+            direct: mk.direct,
+            best: mk.best,
+            spot_market: true,
+            note: 'live spot best ask, varies per offer',
+          }
+          : null,
+      }
+      : (mk
+        ? {
+          id: mk.id, name: mk.id, reference: null, lowest: null, providers: null,
+          spot: mk.ask && mk.ask.blend !== null
+            ? {
+              input: mk.ask.input, output: mk.ask.output, blend: mk.ask.blend,
+              sellers: mk.sellers, healthy_sellers: mk.healthy_sellers,
+              live_discount_pct: mk.live_discount_pct, median_live_discount_pct: mk.median_live_discount_pct,
+              side: mk.ask.source_side, direct: mk.direct, best: mk.best,
+              spot_market: true, note: 'live spot best ask, varies per offer',
+            }
+            : null,
+        }
+        : null);
+
+    const freeRow = isFreeRow({ venice: vEntry, openrouter: oEntry, antseed: aEntry });
+
+    // candidate offers for cheapest / gap: every priced source, plus the Surplus spot ask (marked as spot)
     const offers = [];
-    if (vEntry && vEntry.blend !== null) offers.push({ source: 'venice', blend: vEntry.blend });
-    if (oEntry && oEntry.blend !== null) offers.push({ source: 'openrouter', blend: oEntry.blend });
-    if (aEntry && aEntry.blend !== null) offers.push({ source: 'antseed', blend: aEntry.blend });
-    offers.sort((x, y) => x.blend - y.blend);
-    const cheapest = offers[0] ?? null;
-    const priciest = offers.length > 1 ? offers[offers.length - 1] : null;
-    const gap_pct = cheapest && priciest && priciest.blend > 0 ? round(((priciest.blend - cheapest.blend) / priciest.blend) * 100, 1) : null;
+    const add = (source, entry, spot) => {
+      if (entry && entry.blend !== null) offers.push({ source, blend: entry.blend, input: entry.input, output: entry.output, spot: spot === true });
+    };
+    add('venice', vEntry);
+    add('openrouter', oEntry);
+    add('antseed', aEntry && aEntry.paid !== false ? aEntry : null);
+    if (sEntry && sEntry.spot && sEntry.spot.blend !== null) {
+      add('surplus', sEntry.spot, true);
+    } else if (sEntry && sEntry.lowest && sEntry.lowest.blend !== null) {
+      // no live market for it: the cheapest provider Surplus's reference matrix lists is a listed price, not a spot ask
+      add('surplus', { blend: sEntry.lowest.blend, input: sEntry.lowest.input, output: sEntry.lowest.output }, false);
+    }
+    offers.sort((x, y) => x.blend - y.blend || (x.spot ? 1 : 0) - (y.spot ? 1 : 0));
+    const cheapest = freeRow ? null : (offers[0] ?? null);
+    const priciest = !freeRow && offers.length > 1 ? offers[offers.length - 1] : null;
+    const gap_pct = cheapest && priciest && priciest.blend > 0
+      ? round(((priciest.blend - cheapest.blend) / priciest.blend) * 100, 1)
+      : null;
     let vs_openrouter = null;
     if (vEntry && oEntry && vEntry.blend !== null && oEntry.blend !== null) {
       const cheaper = vEntry.blend <= oEntry.blend ? 'venice' : 'openrouter';
@@ -290,10 +535,12 @@ export function buildRows(venice, openrouter, antseed) {
       slug: v.slug,
       key: v.key,
       name: v.name,
-      matched: Boolean(or || as),
+      matched: Boolean(or || as || sEntry),
+      free: freeRow,
       venice: vEntry,
       openrouter: oEntry,
       antseed: aEntry,
+      surplus: sEntry,
       cheapest,
       priciest,
       gap_pct,
@@ -302,14 +549,51 @@ export function buildRows(venice, openrouter, antseed) {
       offline: v.offline === true,
     });
   }
+  // Free-only listings that no Venice model matched: a $0 AntSeed seller or an OpenRouter ':free'
+  // variant gets its own free row (and its own section), never a priced row.
+  const seen = new Set(rows.map((r) => r.key));
+  for (const [key, as] of asMap) {
+    if (seen.has(key) || as.paid !== false) continue;
+    seen.add(key);
+    rows.push({
+      slug: as.slug, key, name: as.slug, matched: true, free: true, free_only: true,
+      venice: null, openrouter: null,
+      antseed: {
+        input: 0, output: 0, blend: 0, seller: as.seller, sellers: as.sellers, listings: as.listings,
+        paid: false, free_listings: as.free_listings ?? as.listings, free_seller: as.free_seller ?? as.seller, health: as.health,
+      },
+      surplus: null, cheapest: null, priciest: null, gap_pct: null, vs_openrouter: null,
+      context: null, offline: false,
+    });
+  }
+  for (const o of openrouter ?? []) {
+    if (o.variant !== 'free') continue;
+    if (o.key && seen.has(o.key)) continue;
+    if (!isFreeOffer(o.input, o.output)) continue;
+    if (!o.key) continue;
+    seen.add(o.key);
+    rows.push({
+      slug: o.slug, key: o.key, name: o.name, matched: true, free: true, free_only: true,
+      venice: null,
+      openrouter: { id: o.id, input: 0, output: 0, cache: round(o.cache), blend: 0 },
+      antseed: null, surplus: null, cheapest: null, priciest: null, gap_pct: null, vs_openrouter: null,
+      context: o.context ?? null, offline: false,
+    });
+  }
   rows.sort((a, b) => a.slug.localeCompare(b.slug));
   return rows;
 }
 
-/** "Cheapest to run": matched models ranked by the cheapest blended price any listed source offers. */
+/** Rows whose every price is 0 (free sellers): their own section, never in cheapest or gap. */
+export const freeRows = (rows) => (rows ?? []).filter((r) => r.free === true);
+
+/** The priced rows only: what the table, cheapest list and gaps are computed on. */
+export const paidRows = (rows) => (rows ?? []).filter((r) => r.free !== true);
+
+/** "Cheapest to run": matched, priced (non-free) models ranked by the cheapest blended price any source offers. */
 export function cheapestList(rows, n = 20) {
   return (rows ?? [])
-    .filter((r) => r.matched && r.cheapest && r.cheapest.blend !== null)
+    .filter((r) => r.matched && !r.free && r.cheapest && r.cheapest.blend !== null)
     .sort((a, b) => a.cheapest.blend - b.cheapest.blend || a.slug.localeCompare(b.slug))
     .slice(0, n)
     .map((r, i) => ({
@@ -317,16 +601,23 @@ export function cheapestList(rows, n = 20) {
       slug: r.slug,
       name: r.name,
       source: r.cheapest.source,
-      input: r.cheapest.source === 'venice' ? r.venice.input : r.cheapest.source === 'openrouter' ? r.openrouter.input : r.antseed.input,
-      output: r.cheapest.source === 'venice' ? r.venice.output : r.cheapest.source === 'openrouter' ? r.openrouter.output : r.antseed.output,
+      input: r.cheapest.input,
+      output: r.cheapest.output,
       blend: r.cheapest.blend,
+      spot: r.cheapest.spot === true,
       venice: r.venice ? { input: r.venice.input, output: r.venice.output } : null,
       openrouter: r.openrouter ? { input: r.openrouter.input, output: r.openrouter.output } : null,
       antseed: r.antseed ? { input: r.antseed.input, output: r.antseed.output, seller: r.antseed.seller } : null,
+      surplus: r.surplus ? {
+        reference: r.surplus.reference ? { input: r.surplus.reference.input, output: r.surplus.reference.output } : null,
+        lowest: r.surplus.lowest ? { input: r.surplus.lowest.input, output: r.surplus.lowest.output, provider: r.surplus.lowest.provider } : null,
+        spot: r.surplus.spot ? { input: r.surplus.spot.input, output: r.surplus.spot.output, sellers: r.surplus.spot.sellers, live_discount_pct: r.surplus.spot.live_discount_pct } : null,
+      } : null,
     }));
 }
 
-/** Compact snapshot stored once per UTC day in D1: small keys, only what a diff or a history chart needs. */
+/** Compact snapshot stored once per UTC day in D1: small keys, only what a diff or a history chart needs.
+ *  `x` = Surplus Intelligence live spot ask [input, output] (USD per 1M); null when there is no ask. */
 export function makeSnapshot(board, day) {
   return {
     day,
@@ -336,10 +627,13 @@ export function makeSnapshot(board, day) {
       s: r.slug,
       v: r.venice ? [r.venice.input, r.venice.output] : null,
       o: r.openrouter ? [r.openrouter.input, r.openrouter.output] : null,
-      a: r.antseed ? [r.antseed.input, r.antseed.output] : null,
+      a: r.antseed && r.antseed.paid !== false ? [r.antseed.input, r.antseed.output] : null,
+      x: r.surplus && r.surplus.spot ? [r.surplus.spot.input, r.surplus.spot.output] : null,
+      f: r.free === true ? 1 : 0,
     })),
     diem: board.diem && !board.diem.unavailable ? { supply: board.diem.supply, staked: board.diem.staked, share_pct: board.diem.share_pct } : null,
     antseed: board.antseed?.ok ? { sellers: board.antseed.sellers ?? null, settled_24h_usd: board.antseed.settled_24h_usd ?? null, models: board.antseed.models_matched ?? null } : null,
+    surplus: board.surplus?.ok ? { markets: board.surplus.markets ?? null, reference_models: board.surplus.reference_models ?? null } : null,
     counts: board.counts ?? null,
   };
 }
@@ -365,7 +659,7 @@ export function diffSnapshots(prev, cur) {
       if (r.o || r.a) added.push(r.s);
       continue;
     }
-    for (const [src, pk, ck] of [['venice', 'v', 'v'], ['openrouter', 'o', 'o'], ['antseed', 'a', 'a']]) {
+    for (const [src, pk, ck] of [['venice', 'v', 'v'], ['openrouter', 'o', 'o'], ['antseed', 'a', 'a'], ['surplus', 'x', 'x']]) {
       const a = pairOf(p[pk]);
       const b = pairOf(r[ck]);
       if (!a && b) {
@@ -383,7 +677,7 @@ export function diffSnapshots(prev, cur) {
         if (from === to) continue;
         if (from === null || to === null) continue;
         const pct = from > 0 ? round(((to - from) / from) * 100, 1) : null;
-        prices.push({ slug: r.s, source: src, field, from, to, pct, dir: to > from ? 'up' : 'down' });
+        prices.push({ slug: r.s, source: src, field, from, to, pct, dir: to > from ? 'up' : 'down', spot: src === 'surplus' ? true : undefined });
       }
     }
   }
@@ -423,11 +717,13 @@ export function historyFor(snapshots, slugOrKey) {
     const v = pairOf(row.v);
     const o = pairOf(row.o);
     const a = pairOf(row.a);
+    const x = pairOf(row.x);
     days.push({
       day: snap.day,
       venice: v ? { input: v.input, output: v.output, blend: round(blend(v.input, v.output)) } : null,
       openrouter: o ? { input: o.input, output: o.output, blend: round(blend(o.input, o.output)) } : null,
       antseed: a ? { input: a.input, output: a.output, blend: round(blend(a.input, a.output)) } : null,
+      surplus: x ? { input: x.input, output: x.output, blend: round(blend(x.input, x.output)), spot: true } : null,
     });
   }
   days.sort((x, y) => (x.day < y.day ? -1 : x.day > y.day ? 1 : 0));
@@ -457,6 +753,314 @@ export function parseDiem(supplyHex, stakedHex) {
   const staked = Number(k) / 1e18;
   if (!(supply > 0) || !(staked >= 0)) return null;
   return { supply: round(supply, 2), staked: round(staked, 2), share_pct: round((staked / supply) * 100, 2) };
+}
+
+/** DIEM read from several RPCs: ok read, or the last good read from D1 marked stale, or unavailable.
+ *  Never a zero. `lastGood` is { supply, staked, share_pct, read_at } or null. */
+export function diemWithFallback(fresh, lastGood, fetchedAt) {
+  const good = fresh && !fresh.unavailable && fresh.supply !== undefined && fresh.supply !== null;
+  if (good) return { ...fresh, stale: false };
+  if (lastGood && lastGood.supply !== undefined && lastGood.supply !== null) {
+    return {
+      supply: lastGood.supply,
+      staked: lastGood.staked,
+      share_pct: lastGood.share_pct,
+      fetched_at: fetchedAt,
+      read_at: lastGood.read_at ?? null,
+      stale: true,
+      reason: fresh?.reason ?? 'all RPCs failed',
+      source: 'last good read from D1 (Base eth_call: totalSupply() and totalStaked() on DIEM, counts only)',
+    };
+  }
+  return {
+    unavailable: true,
+    reason: fresh?.reason ?? 'all RPCs failed',
+    fetched_at: fetchedAt,
+    source: 'Base eth_call: totalSupply() and totalStaked() on DIEM, counts only',
+  };
+}
+
+const xesc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pfmt = (n) => (n === null || n === undefined || !Number.isFinite(n) ? '—' : `$${round(n, 4)}`);
+
+/** Inline SVG line chart of a model's blended price per source by UTC day (no external assets). */
+export function chartSvg(days, { width = 340, height = 170 } = {}) {
+  const series = [
+    { key: 'venice', label: 'Venice', color: '#c9a3ff' },
+    { key: 'openrouter', label: 'OpenRouter', color: '#79c0ff' },
+    { key: 'antseed', label: 'AntSeed', color: '#7ee787' },
+    { key: 'surplus', label: 'Surplus spot', color: '#f0b86e' },
+  ];
+  const list = Array.isArray(days) ? days : [];
+  const vals = [];
+  for (const d of list) for (const s of series) if (d?.[s.key]?.blend != null) vals.push(d[s.key].blend);
+  if (!vals.length) return '';
+  const W = width, H = height, padL = 44, padR = 10, padT = 10, padB = 24;
+  let min = Math.min(...vals), max = Math.max(...vals);
+  if (min === max) { min = Math.max(0, min * 0.9); max = max * 1.1 || 1; }
+  const x = (i) => (list.length === 1 ? padL + (W - padL - padR) / 2 : padL + (i / (list.length - 1)) * (W - padL - padR));
+  const y = (v) => padT + (1 - (v - min) / (max - min)) * (H - padT - padB);
+  let out = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Blended price per million tokens by UTC day">`;
+  for (let g = 0; g <= 2; g++) {
+    const gv = min + (max - min) * (g / 2);
+    const gy = y(gv);
+    out += `<line x1="${padL}" x2="${W - padR}" y1="${gy.toFixed(1)}" y2="${gy.toFixed(1)}" stroke="#2a3340" stroke-width="1"/>`;
+    out += `<text x="${padL - 5}" y="${(gy + 3.5).toFixed(1)}" text-anchor="end" font-size="9" fill="#93a1b1">${xesc(pfmt(gv))}</text>`;
+  }
+  out += `<text x="${padL}" y="${H - 6}" font-size="9" fill="#93a1b1">${xesc(String(list[0].day).slice(5))}</text>`;
+  if (list.length > 1) out += `<text x="${W - padR}" y="${H - 6}" text-anchor="end" font-size="9" fill="#93a1b1">${xesc(String(list[list.length - 1].day).slice(5))}</text>`;
+  for (const s of series) {
+    const pts = [];
+    list.forEach((d, i) => { if (d?.[s.key]?.blend != null) pts.push([x(i), y(d[s.key].blend)]); });
+    if (!pts.length) continue;
+    if (pts.length > 1) {
+      out += `<polyline fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ')}"/>`;
+    }
+    for (const p of pts) out += `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3" fill="${s.color}"/>`;
+  }
+  out += '</svg>';
+  const legend = `<div class="legend">${series.map((s) => `<span><i style="background:${s.color}"></i>${xesc(s.label)}</span>`).join('')}</div>`;
+  return out + legend;
+}
+
+const PAGE_CSS = `:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2a3340;--txt:#e6edf3;--dim:#93a1b1;--accent:#7ee787;--accent2:#79c0ff;--warn:#f0b86e;--bad:#ff7b72}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+body{padding:14px 12px 40px;max-width:760px;margin:0 auto;-webkit-text-size-adjust:100%}
+h1{font-size:21px;line-height:1.2;margin:2px 0 4px}h2{font-size:15px;margin:22px 0 8px}
+a{color:var(--accent2);text-decoration:none}a:hover{text-decoration:underline}
+.sub,.muted{color:var(--dim)}.tiny{font-size:12px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px}
+.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11.5px;border:1px solid var(--line);background:var(--panel2);color:var(--dim);white-space:nowrap}
+.pill.v{color:#c9a3ff;border-color:#4b3d6b}.pill.o{color:#79c0ff;border-color:#2b4a63}.pill.a{color:#7ee787;border-color:#2c5237}
+.pill.s{color:#f0b86e;border-color:#5a4526}.pill.warn{color:var(--warn);border-color:#5a4526}.pill.bad{color:var(--bad);border-color:#5c2f2c}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:8px 6px;text-align:right;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+th{color:var(--dim);font-weight:600;font-size:12px}th.left,td.left{text-align:left}
+svg.chart{display:block;width:100%;height:auto}
+.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:12px;color:var(--dim);margin-top:4px}
+.legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+button{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:8px 12px;font-size:13px;cursor:pointer}
+button.on{color:var(--accent);border-color:#2c5237}
+footer{margin-top:26px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}`;
+
+/** GET /m/<slug>: a server-rendered, mobile-first page for one model: every source, cheapest, gap,
+ *  an inline SVG history chart, and a watchlist toggle (localStorage). No external assets. */
+export function modelPageHtml(row, history, { fetchedAt, blendBasis = BLEND_BASIS, against = null, day = null } = {}) {
+  const days = Array.isArray(history) ? history : [];
+  const title = `${row.name} — inference price board`;
+  const srcRow = (label, cls, e, extra = '') => (e
+    ? `<tr><td class="left"><span class="pill ${cls}">${xesc(label)}</span>${extra}</td><td>${xesc(pfmt(e.input))}</td><td>${xesc(pfmt(e.output))}</td><td>${e.blend === null || e.blend === undefined ? '—' : xesc(pfmt(e.blend))}</td></tr>`
+    : '');
+  const s = row.surplus;
+  const rowsHtml = [
+    srcRow('Venice', 'v', row.venice),
+    srcRow('OpenRouter', 'o', row.openrouter),
+    row.antseed && row.antseed.paid !== false ? srcRow('AntSeed', 'a', row.antseed, ` <span class="tiny muted">${xesc(row.antseed.seller)} · ${xesc(row.antseed.sellers)} seller${row.antseed.sellers === 1 ? '' : 's'}</span>`) : '',
+    s && s.reference ? srcRow('Surplus reference (Venice)', 's', s.reference, ' <span class="tiny muted">from /v1/prices</span>') : '',
+    s && s.lowest ? srcRow(`Surplus lowest (${s.lowest.provider})`, 's', s.lowest) : '',
+    s && s.spot ? srcRow('Surplus spot ask', 's', s.spot, ` <span class="tiny muted">${xesc(s.spot.sellers ?? '—')} sellers${s.spot.live_discount_pct != null ? ` · live discount ${xesc(round(s.spot.live_discount_pct, 1))}%` : ''}</span>`) : '',
+  ].join('');
+  const freeNote = row.free
+    ? `<p class="pill warn">free listing</p><p class="tiny muted">Every listed price for this model is $0 (a free seller). Free listings stay out of cheapest and gap.</p>`
+    : '';
+  const cheapHtml = row.cheapest
+    ? `<p><b>Cheapest:</b> <span class="pill ${row.cheapest.source === 'venice' ? 'v' : row.cheapest.source === 'openrouter' ? 'o' : row.cheapest.source === 'antseed' ? 'a' : 's'}">${xesc(row.cheapest.source)}</span> ${xesc(pfmt(row.cheapest.blend))} blended${row.cheapest.spot ? ' <span class="tiny muted">(live spot ask, varies per offer)</span>' : ''}</p>`
+      + (row.gap_pct != null && row.priciest
+        ? `<p class="tiny">Priciest source: ${xesc(row.priciest.source)} ${xesc(pfmt(row.priciest.blend))} blended — a ${xesc(round(row.gap_pct, 1))}% gap.</p>`
+        : '<p class="tiny muted">Only one priced source lists this model, so there is no gap to show.</p>')
+    : `<p class="muted">${row.free ? 'Free listing: no priced offer to compare.' : 'No priced source lists this model.'}</p>`;
+  const chart = chartSvg(days);
+  const histHtml = chart
+    ? `${chart}${days.length === 1 ? `<p class="tiny muted">History starts ${xesc(days[0].day)}: one snapshot a day, stored on the first request of each UTC day.</p>` : ''}<p class="tiny muted">Days stored: ${xesc(days.map((d) => d.day).join(', '))}</p>`
+    : '<p class="muted">No stored snapshot holds this model yet: history starts the first UTC day the board is requested.</p>';
+  const changeRows = days.length >= 2
+    ? ''
+    : (against ? `<p class="tiny muted">Compared with the last stored day (${xesc(against)}): see <a href="/api/changes">/api/changes</a>.</p>` : '');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${xesc(title)}</title>
+<meta name="description" content="${xesc(`${row.name}: what it costs per 1M tokens on Venice, OpenRouter, AntSeed and Surplus Intelligence, the cheapest place and the % gap.`)}">
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<p class="tiny"><a href="/">← price board</a> · <a href="/feed.xml">changes feed</a> · <a href="/llms.txt">llms.txt</a></p>
+<h1>${xesc(row.name)}</h1>
+<p class="sub mono">${xesc(row.slug)}${row.venice?.id ? ` · Venice id ${xesc(row.venice.id)}` : ''}${row.openrouter?.id ? ` · OpenRouter id ${xesc(row.openrouter.id)}` : ''}</p>
+<p><button id="watch" type="button" aria-pressed="false">☆ Add to watchlist</button></p>
+<div class="panel">
+  <h2 style="margin-top:0">Every source (USD per 1M tokens)</h2>
+  <table>
+    <thead><tr><th class="left">Source</th><th>Input</th><th>Output</th><th>Blended</th></tr></thead>
+    <tbody>${rowsHtml || '<tr><td class="left muted" colspan="4">No source lists this model.</td></tr>'}</tbody>
+  </table>
+  <p class="tiny muted">Blended = ${xesc(blendBasis)}. A missing price is "—", never 0. Surplus's live spot ask is a spot market that varies per offer; its reference price is the listed one.</p>
+</div>
+<div class="panel">
+  <h2 style="margin-top:0">Cheapest place</h2>
+  ${freeNote}${cheapHtml}
+</div>
+<h2>Price history</h2>
+<div class="panel">${histHtml}${changeRows}</div>
+<footer>
+  <p>Data as of ${xesc(String(fetchedAt ?? '').replace('T', ' ').slice(0, 16))} UTC${day ? ` · snapshot day ${xesc(day)}` : ''}. Sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0, antseedstats.com), Surplus Intelligence.</p>
+  <p>An AntSeed listing is what a seller advertises, not a sale. Nothing here is investment advice. JSON for this model: <a href="/api/model?slug=${encodeURIComponent(row.slug)}" class="mono">/api/model?slug=${xesc(row.slug)}</a></p>
+</footer>
+<script>
+(function(){
+  var SLUG = ${JSON.stringify(row.slug)};
+  var KEY = 'pb-watchlist';
+  function read(){ try { var v = JSON.parse(localStorage.getItem(KEY) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } }
+  function write(list){ try { localStorage.setItem(KEY, JSON.stringify(list)); } catch (e) {} }
+  var b = document.getElementById('watch');
+  function paint(){
+    var on = read().indexOf(SLUG) >= 0;
+    b.className = on ? 'on' : '';
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.textContent = on ? '★ On your watchlist' : '☆ Add to watchlist';
+  }
+  b.addEventListener('click', function(){
+    var list = read();
+    var i = list.indexOf(SLUG);
+    if (i >= 0) list.splice(i, 1); else list.push(SLUG);
+    write(list); paint();
+  });
+  paint();
+})();
+</script>
+</body>
+</html>`;
+}
+
+/** Atom 1.0 feed of the day's changes; each price move links to its /m/<slug> page. */
+export function atomFeed({ origin, day, changes, fetchedAt, againstDay }) {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  const ch = changes ?? {};
+  const entries = [];
+  for (const p of ch.prices ?? []) {
+    entries.push({
+      title: `${p.slug} ${p.source} ${p.field}: ${pfmt(p.from)} → ${pfmt(p.to)}${p.pct != null ? ` (${p.pct > 0 ? '+' : ''}${round(p.pct, 1)}%)` : ''}`,
+      id: `${base}/m/${encodeURIComponent(p.slug)}#${day}-${p.source}-${p.field}`,
+      link: `${base}/m/${encodeURIComponent(p.slug)}`,
+      updated: fetchedAt,
+      summary: `${p.slug}: ${p.source} ${p.field} price ${p.dir === 'up' ? 'rose' : 'fell'} from ${pfmt(p.from)} to ${pfmt(p.to)} per 1M tokens, against ${againstDay ?? 'the previous day'}.${p.spot ? ' Surplus is a live spot ask that varies per offer.' : ''}`,
+    });
+  }
+  for (const a of ch.added ?? []) {
+    const slug = String(a).replace(/\s*\(.*\)$/, '');
+    entries.push({
+      title: `added: ${a}`,
+      id: `${base}/m/${encodeURIComponent(slug)}#${day}-added-${compactKey(a)}`,
+      link: `${base}/m/${encodeURIComponent(slug)}`,
+      updated: fetchedAt,
+      summary: `${a} appeared in the day's read.`,
+    });
+  }
+  for (const r of ch.removed ?? []) {
+    const slug = String(r).replace(/\s*\(.*\)$/, '');
+    entries.push({
+      title: `removed: ${r}`,
+      id: `${base}/m/${encodeURIComponent(slug)}#${day}-removed-${compactKey(r)}`,
+      link: `${base}/m/${encodeURIComponent(slug)}`,
+      updated: fetchedAt,
+      summary: `${r} was no longer listed in the day's read.`,
+    });
+  }
+  if (ch.diem) {
+    entries.push({
+      title: `DIEM staked ${round(ch.diem.staked_from, 2)} → ${round(ch.diem.staked_to, 2)} (${ch.diem.staked_delta > 0 ? '+' : ''}${round(ch.diem.staked_delta, 2)})`,
+      id: `${base}/api/diem#${day}`,
+      link: `${base}/api/diem`,
+      updated: fetchedAt,
+      summary: `DIEM supply ${round(ch.diem.supply_from, 2)} → ${round(ch.diem.supply_to, 2)}; ${round(ch.diem.share_pct_to, 2)}% staked. Counts only, never a price.`,
+    });
+  }
+  const feedUpdated = fetchedAt ?? new Date().toISOString();
+  const body = entries.map((e) => `  <entry>
+    <title>${xesc(e.title)}</title>
+    <id>${xesc(e.id)}</id>
+    <link href="${xesc(e.link)}"/>
+    <updated>${xesc(e.updated)}</updated>
+    <summary>${xesc(e.summary)}</summary>
+  </entry>`).join('\n');
+  return `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Inference price board — changes (${xesc(day ?? '')})</title>
+  <id>${xesc(base)}/feed.xml</id>
+  <link rel="self" href="${xesc(base)}/feed.xml"/>
+  <link rel="alternate" href="${xesc(base)}/"/>
+  <updated>${xesc(feedUpdated)}</updated>
+  <author><name>Automato price board</name></author>
+  <subtitle>What changed since ${xesc(againstDay ?? 'no earlier snapshot')}. USD per 1M tokens. Sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0), Surplus Intelligence.</subtitle>
+${body}
+</feed>
+`;
+}
+
+/** /llms.txt: what this board is, its endpoints, units, the blend and source attribution. */
+export function llmsTxt({ origin, fetchedAt, counts }) {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  const c = counts ?? {};
+  return `# Inference price board (Automato)
+
+> What the same AI model costs per 1 million tokens on Venice, OpenRouter, AntSeed and Surplus Intelligence, read live from each public list, with daily snapshots, price history and a JSON API. No key, CORS *.
+
+Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} priced Venice text models, ${c.matched_any ?? '?'} matched to another source.
+
+## Units
+
+- Every price is USD per 1M tokens (input and output), unless stated.
+- blended = 0.75 x input + 0.25 x output. That one blend is the stated assumption behind "cheapest place" and "% gap".
+- Surplus Intelligence /api/markets values are micro-dollars per 1M tokens: divided by 1e6 here. Its spot ask is a live spot market that varies per offer.
+- DIEM is shown as supply and staked counts only (Base ERC-20 totalSupply/totalStaked), never a price.
+- A failed read is null and shown as "unavailable", never 0. A missing price is "—".
+- Free listings (every price 0, e.g. an AntSeed free seller) are kept in their own section and never win cheapest or gap. /api/prices puts them in \`free_rows\` and keeps \`rows\` priced only; /api/board returns every row in \`rows\` with \`free: true\` flagged, plus \`free_rows\`.
+- ?fresh=1 on any GET bypasses the 10-minute cache. Snapshots are one row per UTC day, written on the first request of the day.
+
+## Endpoints
+
+- ${base}/ — the board (HTML, mobile-first)
+- ${base}/api/prices — every row: venice, openrouter, antseed, surplus (reference, lowest, spot ask), cheapest, priciest, gap_pct, vs_openrouter
+- ${base}/api/model?slug=<slug> — one model (Venice id, OpenRouter id or slug) + its history
+- ${base}/api/changes — what changed vs the last stored UTC day snapshot (prices, added, removed, diem, antseed)
+- ${base}/api/alerts — the same diff as JSON, for alerts
+- ${base}/api/cheapest?n=20 — matched, priced models ranked by cheapest blended price
+- ${base}/api/history?slug=<slug> — price per source per UTC day from snapshots
+- ${base}/api/watchlist?slugs=a,b,c — the board rows for a comma-separated slug list (for a watchlist)
+- ${base}/api/diem — DIEM supply, staked, share_pct (stale:true + read_at when served from the last good read)
+- ${base}/api/antseed — AntSeed network summary
+- ${base}/api/surplus — Surplus Intelligence read status (reference models, markets, matched)
+- ${base}/api/board — everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks)
+- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend, AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list) and top sellers by revenue with their share, Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers)
+- ${base}/api/sellers?n=10 — AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume
+- ${base}/api/gaps?n=8 — biggest % gaps between the cheapest and priciest priced source, with avg/median gap
+- ${base}/api/prices.csv — the table as CSV
+- ${base}/api/health — which sources answered
+- ${base}/card/<name>.svg — a 1200x630 stat-card SVG rendered from the live read, for posting: ${CARD_LIST}
+- ${base}/card/<name>.png — the same 1200x630 stat card as a PNG (image/png, 10-min cache), for posting without an image model: ${CARD_LIST}
+- ${base}/card/spread.png?slug=<slug> — one model as bars: blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price
+- ${base}/cards — every stat card on one gallery page
+- ${base}/m/<slug> — server-rendered page for one model: every source, cheapest, gap, inline SVG history chart, watchlist toggle
+- ${base}/feed.xml — Atom 1.0 feed of the day's changes, entries link to /m/<slug>
+- ${base}/llms.txt — this file
+
+## Matching
+
+Ids are normalized: strip the vendor prefix (before the last '/'), lowercase, split a ':variant' suffix, dots/underscores/spaces to dashes, then compare letters and digits only. Exact match first, then a vendor-prefix match (openai-gpt-6-astra = gpt-6-astra); e2ee- models never match their plain twin.
+
+## Sources and attribution
+
+- Venice: https://api.venice.ai/api/v1/models (model_spec.pricing.{input,output,cache_input}.usd, already per 1M)
+- OpenRouter: https://openrouter.ai/api/v1/models (pricing.{prompt,completion,input_cache_read} per token x 1e6; input_cache_read is the cached-input price)
+- AntSeed: https://antseedstats.com/api/v1/prices?trusted=true (CC BY 4.0, antseedstats.com), /api/v1/network/summary (sellers, buyers, settled volume, settles, tokens; counts and volume only, no token price) and /api/v1/sellers (top sellers by settled revenue); trusted, live listings only, cheapest paid listing per model. A seller's revenue is what buyers paid it, not a count of outside buyers.
+- Surplus Intelligence: https://api.surplusintelligence.ai/v1/prices (reference matrix, USD/1M; provider "venice" is the reference price) and https://api.surplusintelligence.ai/api/markets (live spot best ask, micro-USD/1M)
+- DIEM: Base eth_call on 0xF4d97F2da56e8c3098f3a8D538DB630A2606a024, 0x18160ddd (totalSupply) and 0x817b1cd2 (totalStaked)
+
+An AntSeed listing is what a seller advertises, not a sale. Nothing here is investment advice.
+`;
 }
 
 export const _internals = { num, round, blend, pickOpenRouter };

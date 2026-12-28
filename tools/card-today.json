@@ -1,0 +1,54 @@
+{
+  "card": "gaps",
+  "at": "2026-12-28T08:42:00Z",
+  "over": {
+    "title": "Biggest price gaps today",
+    "subtitle": "median gap 74.5% across 141 matched models on 4 sources - avg 71%",
+    "foot": "in/out USD per 1M - blended = 0.75 x input + 0.25 x output - Surplus spot ask varies per offer"
+  },
+  "stats": {
+    "fetched_at": "2026-12-28T08:42:00Z",
+    "pricing": {
+      "median_gap_pct": 74.5,
+      "avg_gap_pct": 71,
+      "gaps_compared": 141,
+      "biggest_gaps": [
+        {
+          "rank": 0,
+          "name": "OpenAI GPT OSS 120B",
+          "gap_pct": 99.9,
+          "cheapest": { "source": "surplus", "input": 0.0001, "output": 0.0002, "blend": 0.000125, "spot": true },
+          "priciest": { "source": "openrouter", "input": 0.09, "output": 0.36, "blend": 0.1575, "spot": false }
+        },
+        {
+          "rank": 1,
+          "name": "Google Gemma 4 26B A4B Instruct",
+          "gap_pct": 99.7,
+          "cheapest": { "source": "surplus", "input": 0.0003, "output": 0.0012, "blend": 0.000525, "spot": true },
+          "priciest": { "source": "venice", "input": 0.13, "output": 0.4, "blend": 0.1975, "spot": false }
+        },
+        {
+          "rank": 2,
+          "name": "Gemini 3 Flash Preview",
+          "gap_pct": 99.6,
+          "cheapest": { "source": "surplus", "input": 0.0024, "output": 0.015, "blend": 0.00555, "spot": true },
+          "priciest": { "source": "venice", "input": 0.7, "output": 3.75, "blend": 1.4625, "spot": false }
+        },
+        {
+          "rank": 3,
+          "name": "Gemini 3.5 Flash-Lite",
+          "gap_pct": 99.2,
+          "cheapest": { "source": "surplus", "input": 0.003, "output": 0.025, "blend": 0.0085, "spot": true },
+          "priciest": { "source": "venice", "input": 0.375, "output": 3.13, "blend": 1.06375, "spot": false }
+        },
+        {
+          "rank": 4,
+          "name": "Gemini 3.6 Flash",
+          "gap_pct": 99.2,
+          "cheapest": { "source": "surplus", "input": 0.0074, "output": 0.037, "blend": 0.0148, "spot": true },
+          "priciest": { "source": "venice", "input": 0.938, "output": 4.69, "blend": 1.876, "spot": false }
+        }
+      ]
+    }
+  }
+}

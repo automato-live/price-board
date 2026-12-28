@@ -1,0 +1,524 @@
+// worker/cards.js — the stat cards behind /card/<name>.svg and /card/<name>.png.
+//
+// Every card is laid out once, as a backend-neutral draw list (rects, text, lines, polylines; see
+// worker/draw.js). That one list is serialized to SVG (drawListToSvg) and rasterized to PNG
+// (pngFromDrawList) — so the PNG is the same card, not a second drawing of it, and needs no image model.
+// Every number comes from the live board read in stats (worker/stats.js); a failed read is drawn as
+// "unavailable", never as 0. Pure functions: no network, no env, no external assets.
+
+import { round } from './lib.js';
+import { fmtNum, fmtUsd } from './stats.js';
+import {
+  drawListToSvg, pngFromDrawList, fitText, wrapText, measureWidth, asciiText,
+} from './draw.js';
+
+export const CARD_NAMES = ['overview', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread'];
+export const CARD_TITLES = {
+  overview: 'The board at a glance',
+  gaps: 'Biggest price gaps today',
+  diem: 'DIEM staked',
+  cheapest: 'Cheapest to run',
+  antseed: 'AntSeed network, last 24h',
+  surplus: 'Surplus Intelligence live market',
+  sources: 'Where the same model is cheapest',
+  cache: 'Prompt-cache savings',
+  spread: 'One model, four sources',
+};
+const CARD_ALIASES = {
+  'summary': 'overview', 'board': 'overview', 'top-gaps': 'gaps', 'price-gaps': 'gaps', 'gaps-spread': 'spread',
+  'diem-staked': 'diem', 'cheapest-to-run': 'cheapest', 'sellers': 'antseed', 'where-cheapest': 'sources',
+  'cache-savings': 'cache', 'caching': 'cache', 'prompt-cache': 'cache', 'model-spread': 'spread',
+};
+
+const W = 1200;
+const H = 630;
+const SOURCES_N = 4;
+const C = { txt: '#e9eff7', dim: '#8b9db3', dim2: '#5b6b80', panel: '#111a27', line: '#1e2c3f', accent: '#7ee787', blue: '#79c0ff', amber: '#f0b86e', purple: '#c9a3ff', red: '#ff7b72' };
+const BG = { id: 'bg', from: '#070b11', to: '#0f1a28', dir: 'diag' };
+const SRC = { venice: C.purple, openrouter: C.blue, antseed: C.accent, surplus: C.amber };
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+const money = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : `$${fmtNum(n, Math.abs(Number(n)) < 1 ? 4 : 2)}`);
+const pct1 = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : `${round(Number(n), 1)}%`);
+const sign = (n, d = 2) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : `${n > 0 ? '+' : ''}${fmtNum(n, d)}`);
+const price4 = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : `$${Number(Number(n).toFixed(4))}`);
+/** Per-1M price for an in/out pair: 0.0025 -> $0.0025, 0.015 -> $0.015, 0.7 -> $0.70, 3.75 -> $3.75. */
+const price = (n) => {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+  const v = Number(n);
+  const abs = Math.abs(v);
+  const d = abs < 0.01 ? 4 : abs < 1 ? 3 : 2;
+  let s = v.toFixed(d);
+  if (s.includes('.')) {
+    s = s.replace(/0+$/, '');
+    const [i, f = ''] = s.split('.');
+    s = `${i}.${f.padEnd(2, '0')}`;
+  }
+  return `$${s}`;
+};
+const pair = (side) => (side && side.input !== null && side.input !== undefined && side.output !== null && side.output !== undefined
+  ? `${price(side.input)}/${price(side.output)}`
+  : money(side?.blend));
+const sideLabel = (side) => `${side?.source ?? '—'}${side?.spot ? ' spot' : ''}`;
+
+// ── draw-list item helpers ──
+
+// Text never crosses these x positions: 1144 when a date sits at the bottom right, 1150 otherwise.
+const RIGHT_EDGE = 1150;
+const DATE_RIGHT = 1144;
+
+const T = (x, y, text, size, { color = C.txt, weight = 400, anchor = 'start', maxW = null, spacing = 0, right = RIGHT_EDGE } = {}) => {
+  let avail = anchor === 'end' ? x - 48 : anchor === 'middle' ? Math.min(x, W - x) * 2 - 80 : right - x;
+  if (maxW != null) avail = Math.min(avail, maxW);
+  return { t: 'text', x, y, text: fitText(text, size, avail, spacing, weight), size, weight, anchor, color, spacing };
+};
+const R = (x, y, w, h, fill, { r = 0, opacity = 1, stroke = null, strokeWidth = 1 } = {}) => ({ t: 'rect', x, y, w, h, r, fill, opacity, stroke, strokeWidth });
+const PANEL = (x, y, w, h) => R(x, y, w, h, C.panel, { r: 22, stroke: C.line });
+
+function frame({ title, subtitle = '', accent = C.accent, body = [], foot = '', at = null, over = null }) {
+  const date = at ? `${String(at).replace('T', ' ').slice(0, 16)} UTC` : '';
+  const txt = { title: over?.title ?? title, subtitle: over?.subtitle ?? subtitle, foot: over?.foot ?? foot };
+  // the hard right limit for this card, and where the bottom-right date starts (footer text stops before it)
+  const right = date ? DATE_RIGHT : RIGHT_EDGE;
+  const dateLeft = date ? W - 56 - measureWidth(date, 17) - 24 : null;
+  const items = [
+    R(0, 0, W, H, BG),
+    R(0, 0, W, 6, accent),
+    R(57, 51, 14, 14, accent, { r: 7 }),
+    T(84, 66, 'INFERENCE PRICE BOARD', 19, { color: C.dim, spacing: 1.6, maxW: 600, right }),
+    T(W - 56, 66, 'automato', 18, { color: C.dim2, anchor: 'end' }),
+    T(56, 122, txt.title, 42, { color: C.txt, weight: 700, right }),
+  ];
+  if (txt.subtitle) items.push(T(56, 158, txt.subtitle, 21, { color: C.dim, right }));
+  items.push(...body);
+  if (txt.foot) {
+    const avail = (dateLeft ? Math.min(dateLeft, right) : right) - 56;
+    const lines = wrapText(txt.foot, 17, avail, 2);
+    lines.forEach((ln, i) => {
+      items.push(T(56, H - 24 - (lines.length - 1 - i) * 20, ln, 17, { color: C.dim2, right: 56 + avail }));
+    });
+  }
+  if (date) items.push(T(W - 56, H - 24, date, 17, { color: C.dim2, anchor: 'end' }));
+  // hard guarantee: re-fit any start-anchored line that would still cross its right edge, measured with
+  // the wider of the SVG proportional font (what the .svg draws) and the PNG bitmap font (what the .png draws)
+  for (const it of items) {
+    if (it.t !== 'text' || it.anchor !== 'start') continue;
+    const cap = it.y > H - 70 && dateLeft ? Math.min(right, dateLeft) : right;
+    const w = measureWidth(it.text, it.size, { weight: it.weight, spacing: it.spacing ?? 0 });
+    if (it.x + w <= cap + 0.01) continue;
+    it.text = fitText(it.text, it.size, cap - it.x, it.spacing ?? 0, it.weight ?? 400);
+  }
+  return { width: W, height: H, title: asciiText(txt.title), items };
+}
+
+function tile(x, y, w, h, { label, value, sub, accent }) {
+  const val = String(value);
+  const items = [
+    PANEL(x, y, w, h),
+    R(x, y, 6, h, accent, { r: 3 }),
+    T(x + 30, y + 40, String(label).toUpperCase(), 17, { color: C.dim, spacing: 1.4, maxW: w - 50 }),
+    T(x + 30, y + 98, val, val.length > 12 ? 40 : 48, { color: C.txt, weight: 700, maxW: w - 56 }),
+  ];
+  wrapText(sub, 16, w - 56, 2).forEach((line, i) => {
+    items.push(T(x + 30, y + 130 + i * 22, line, 16, { color: C.dim, maxW: w - 56 }));
+  });
+  return items;
+}
+
+/** Sparkline items: a polyline with a translucent area under it and a dot on the last point. */
+function sparkItems(values, x, y, w, h, color) {
+  const list = Array.isArray(values) ? values : [];
+  const pts = [];
+  list.forEach((v, i) => { if (typeof v === 'number' && Number.isFinite(v)) pts.push([i, v]); });
+  if (pts.length < 2) return [];
+  const vmin = Math.min(...pts.map((p) => p[1]));
+  const vmax = Math.max(...pts.map((p) => p[1]));
+  const span = (vmax - vmin) || Math.abs(vmax) * 0.01 || 1;
+  const PX = (i) => x + (list.length <= 1 ? w / 2 : (i / (list.length - 1)) * w);
+  const PY = (v) => y + h - ((v - vmin) / span) * h;
+  const p = pts.map(([i, v]) => [round(PX(i), 1), round(PY(v), 1)]);
+  const last = p[p.length - 1];
+  return [
+    { t: 'polyline', pts: p, color, width: 5, fill: color, areaBottom: y + h, areaOpacity: 0.1 },
+    R(last[0] - 7, last[1] - 7, 14, 14, color, { r: 7 }),
+  ];
+}
+
+// ── the cards ──
+
+function cardOverview(s, at, over = null) {
+  const c = s.counts ?? {};
+  const gap = (s.pricing?.biggest_gaps ?? [])[0] ?? null;
+  const d = s.diem ?? {};
+  const a = s.antseed ?? {};
+  const sm = a.sales_summary ?? null;
+  const body = [
+    ...tile(56, 196, 532, 168, {
+      label: 'Models compared', accent: C.blue,
+      value: c.matched_any === null || c.matched_any === undefined ? '—' : fmtNum(c.matched_any, 0),
+      sub: `${fmtNum(c.paid_rows ?? c.priced_rows, 0)} priced rows · ${fmtNum(c.matched_openrouter, 0)} on OpenRouter · ${fmtNum(c.matched_antseed, 0)} on AntSeed · ${fmtNum(c.matched_surplus, 0)} on Surplus`,
+    }),
+    ...tile(612, 196, 532, 168, {
+      label: 'Biggest price gap', accent: C.amber,
+      value: gap ? pct1(gap.gap_pct) : '—',
+      sub: gap ? `${gap.name}: ${gap.cheapest.source} ${money(gap.cheapest.blend)} vs ${gap.priciest.source} ${money(gap.priciest.blend)}` : 'no matched model with two priced sources yet',
+    }),
+    ...tile(56, 376, 532, 168, {
+      label: 'DIEM staked (counts only)', accent: C.purple,
+      value: d.unavailable ? 'unavailable' : fmtNum(d.staked, 2),
+      sub: d.unavailable ? 'Base read failed — never shown as 0' : `${fmtNum(d.share_pct, 2)}% of ${fmtNum(d.supply, 2)} supply${d.stale ? ' · last good read' : ''}`,
+    }),
+    ...tile(612, 376, 532, 168, {
+      label: 'AntSeed settled, 24h', accent: C.accent,
+      value: a.ok ? fmtUsd(sm?.settled_24h_usd ?? null) : 'unavailable',
+      sub: a.ok ? `${fmtNum(sm?.sellers ?? a.sellers_total, 0)} sellers · ${fmtNum(sm?.buyers_24h, 0)} buyers · ${fmtNum(sm?.settles_24h, 0)} settles` : 'antseedstats did not answer — empty, not zero',
+    }),
+  ];
+  return frame({ title: 'The board at a glance', subtitle: 'Venice · OpenRouter · AntSeed · Surplus Intelligence — USD per 1M tokens', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0), Surplus Intelligence', over });
+}
+
+function cardGaps(s, at, over = null) {
+  const pr = s.pricing ?? {};
+  const gaps = (pr.biggest_gaps ?? []).slice(0, 5);
+  const subtitle = gaps.length
+    ? `median gap ${pct1(pr.median_gap_pct)} across ${fmtNum(pr.gaps_compared, 0)} matched models on ${SOURCES_N} sources - avg ${pct1(pr.avg_gap_pct)}`
+    : 'same model, cheapest vs priciest source, blended USD per 1M tokens';
+  const body = [];
+  if (!gaps.length) {
+    body.push(T(56, 300, 'No matched model has two priced sources yet.', 30, { color: C.dim, maxW: W - 112 }));
+  } else {
+    gaps.forEach((g, i) => {
+      const y = 224 + i * 72;
+      const w = Math.max(24, (Number(g.gap_pct) / 100) * 1088);
+      body.push(
+        T(56, y, g.name, 27, { weight: 600, color: C.txt, maxW: 900 }),
+        T(1144, y, pct1(g.gap_pct), 30, { weight: 700, color: C.amber, anchor: 'end' }),
+        R(56, y + 12, 1088, 10, C.panel, { r: 5 }),
+        R(56, y + 12, round(w, 1), 10, { id: 'fade', from: C.amber, to: C.amber, dir: 'x', fromOpacity: 0.85, toOpacity: 0.3 }, { r: 5 }),
+        T(56, y + 44, `${sideLabel(g.cheapest)} ${pair(g.cheapest)}  ->  ${sideLabel(g.priciest)} ${pair(g.priciest)}`, 18, { color: C.dim, maxW: 1088 }),
+      );
+    });
+  }
+  return frame({ title: 'Biggest price gaps today', subtitle, accent: C.amber, body, at, foot: 'in/out USD per 1M · blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer', over });
+}
+
+function cardDiem(s, at, over = null) {
+  const d = s.diem ?? {};
+  const body = [];
+  if (d.unavailable) {
+    body.push(
+      T(56, 300, 'unavailable', 54, { weight: 700, color: C.dim, maxW: W - 112 }),
+      T(56, 350, 'the Base read failed — never shown as 0', 22, { color: C.dim, maxW: W - 112 }),
+      T(56, 386, d.reason ?? 'all 5 RPCs failed', 18, { color: C.dim2, maxW: W - 112 }),
+    );
+  } else {
+    const tr = d.trend ?? {};
+    const shares = (tr.days ?? []).map((x) => x.share_pct);
+    body.push(
+      T(56, 296, fmtNum(d.staked, 2), 72, { weight: 700, color: C.txt, maxW: 526 }),
+      T(56, 340, `DIEM staked, of ${fmtNum(d.supply, 2)} supply`, 21, { color: C.dim, maxW: 526 }),
+      T(56, 430, `${fmtNum(d.share_pct, 2)}%`, 60, { weight: 700, color: C.purple, maxW: 526 }),
+      T(56, 470, `of DIEM staked${d.stale ? ' · last good read' : ''}`, 21, { color: C.dim, maxW: 526 }),
+    );
+    const sp = sparkItems(shares, 640, 236, 500, 190, C.purple);
+    if (sp.length) {
+      body.push(
+        PANEL(612, 196, 532, 260),
+        T(640, 234, `STAKED SHARE, ${tr.points} STORED DAYS`, 18, { color: C.dim, spacing: 1.2, maxW: 476 }),
+        ...sp,
+        T(640, 446, `${String(tr.from_day ?? '').slice(5)}  ${fmtNum(tr.days?.[0]?.share_pct, 2)}%`, 18, { color: C.dim, maxW: 220 }),
+        T(1112, 446, `${String(tr.to_day ?? '').slice(5)}  ${fmtNum(tr.days?.[tr.days.length - 1]?.share_pct, 2)}%`, 18, { color: C.dim, anchor: 'end', maxW: 220 }),
+      );
+    } else {
+      body.push(T(640, 300, 'Trend starts after two stored UTC days.', 21, { color: C.dim, maxW: 484 }));
+    }
+    if (tr.staked_delta !== null && tr.staked_delta !== undefined) {
+      const share = tr.share_delta_pct !== null && tr.share_delta_pct !== undefined ? ` · share ${sign(tr.share_delta_pct, 2)} pts` : '';
+      body.push(T(56, 540, `staked ${sign(tr.staked_delta, 2)} DIEM since ${tr.from_day ?? ''}${share}`, 21, { color: C.dim, maxW: W - 112 }));
+    }
+  }
+  return frame({ title: 'DIEM staked', subtitle: 'Base eth_call totalSupply() and totalStaked() — counts only, never a price', accent: C.purple, body, at, foot: 'DIEM is shown as supply and staked counts only', over });
+}
+
+function cardCheapest(s, at, over = null) {
+  const list = (s.pricing?.cheapest ?? []).slice(0, 6);
+  const body = [];
+  if (!list.length) {
+    body.push(T(56, 300, 'No matched model has a priced offer yet.', 30, { color: C.dim, maxW: W - 112 }));
+  } else {
+    const max = Math.max(...list.map((r) => Number(r.blend) || 0), 0.0001);
+    list.forEach((r, i) => {
+      const y = 224 + i * 56;
+      const col = SRC[r.source] ?? C.blue;
+      const w = Math.max(14, (Number(r.blend) / max) * 300);
+      body.push(
+        T(56, y, String(i + 1), 22, { color: C.dim }),
+        T(96, y, r.name, 24, { weight: 600, color: C.txt, maxW: 528 }),
+        R(640, y - 17, round(w, 1), 13, col, { r: 6, opacity: 0.85 }),
+        T(990, y, r.source + (r.spot ? ' spot' : ''), 21, { color: col, anchor: 'end' }),
+        T(1144, y, money(r.blend), 25, { weight: 700, color: C.txt, anchor: 'end' }),
+      );
+    });
+  }
+  return frame({ title: 'Cheapest to run', subtitle: 'matched models ranked by cheapest blended price, USD per 1M tokens', accent: C.accent, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer · free ($0) listings excluded', over });
+}
+
+function cardAntseed(s, at, over = null) {
+  const a = s.antseed ?? {};
+  const body = [];
+  if (!a.ok) {
+    body.push(
+      T(56, 300, 'unavailable', 54, { weight: 700, color: C.dim, maxW: W - 112 }),
+      T(56, 350, 'antseedstats.com did not answer — empty, not zero', 22, { color: C.dim, maxW: W - 112 }),
+    );
+  } else {
+    const sm = a.sales_summary ?? {};
+    const top = (a.top_sellers ?? []).slice(0, 4);
+    body.push(
+      T(56, 290, fmtUsd(sm.settled_24h_usd ?? null), 64, { weight: 700, color: C.txt, maxW: 560 }),
+      T(56, 334, 'settled on Base in the last 24h', 21, { color: C.dim, maxW: 560 }),
+      T(56, 404, `sellers ${fmtNum(sm.sellers ?? a.sellers_total, 0)}  ·  active 24h ${fmtNum(sm.sellers_24h, 0)}`, 21, { color: C.dim, maxW: 560 }),
+      T(56, 440, `buyers 24h ${fmtNum(sm.buyers_24h, 0)}  ·  settles 24h ${fmtNum(sm.settles_24h, 0)}`, 21, { color: C.dim, maxW: 560 }),
+      T(56, 476, `settled 7d ${fmtUsd(sm.settled_7d_usd ?? null)} · lifetime ${fmtUsd(sm.settled_lifetime_usd ?? null)}`, 21, { color: C.dim, maxW: 560 }),
+    );
+    top.forEach((ts, i) => {
+      const y = 232 + i * 70;
+      const w = Math.max(16, ((Number(ts.revenue_24h_usd) || 0) / Math.max(Number(top[0]?.revenue_24h_usd) || 0, 0.0001)) * 300);
+      body.push(
+        T(660, y, ts.name, 22, { weight: 600, color: C.txt, maxW: 320 }),
+        T(1144, y, fmtUsd(ts.revenue_24h_usd ?? null), 22, { color: C.accent, anchor: 'end' }),
+        R(660, y + 10, round(w, 1), 9, C.accent, { r: 4, opacity: 0.8 }),
+      );
+    });
+    if (top.length) {
+      body.push(T(660, 232 + top.length * 70 + 4, `top sellers by 24h revenue: #1 is ${pct1(top[0].share_24h_pct)}`, 17, { color: C.dim2, maxW: 484 }));
+    }
+  }
+  return frame({ title: 'AntSeed network, last 24h', subtitle: 'on-chain settlement from antseedstats.com (CC BY 4.0, antseedstats.com)', accent: C.accent, body, at, foot: 'a seller revenue is what buyers paid it, not a count of outside buyers', over });
+}
+
+function cardSurplus(s, at, over = null) {
+  const sp = s.surplus ?? {};
+  const body = [];
+  if (!sp.ok) {
+    body.push(
+      T(56, 300, 'unavailable', 54, { weight: 700, color: C.dim, maxW: W - 112 }),
+      T(56, 350, 'api.surplusintelligence.ai did not answer — empty, not zero', 22, { color: C.dim, maxW: W - 112 }),
+    );
+  } else {
+    const st = sp.stats ?? {};
+    const top = st.top_discount ?? [];
+    body.push(
+      T(56, 290, fmtNum(sp.markets, 0), 72, { weight: 700, color: C.txt, maxW: 560 }),
+      T(56, 334, 'models with a live spot market', 21, { color: C.dim, maxW: 560 }),
+      T(56, 404, `reference models ${fmtNum(sp.reference_models, 0)}  ·  with an ask ${fmtNum(st.with_ask, 0)}`, 21, { color: C.dim, maxW: 560 }),
+      T(56, 440, `matched to board rows ${fmtNum(sp.models_matched, 0)}  ·  spot matched ${fmtNum(sp.spot_matched, 0)}`, 21, { color: C.dim, maxW: 560 }),
+      T(56, 476, `median live discount ${pct1(st.median_live_discount_pct)}  ·  ${fmtNum(st.median_sellers, 0)} sellers`, 21, { color: C.dim, maxW: 560 }),
+      T(640, 218, 'BEST LIVE DISCOUNT', 17, { color: C.dim, spacing: 1.2, maxW: 500 }),
+    );
+    top.forEach((m, i) => {
+      const y = 254 + i * 62;
+      body.push(
+        T(640, y, m.slug, 22, { weight: 600, color: C.txt, maxW: 310 }),
+        T(1144, y, `${pct1(m.live_discount_pct)}${m.ask ? ` · ${money(m.ask.blend)}` : ''}`, 22, { color: C.amber, anchor: 'end' }),
+        T(640, y + 20, `${fmtNum(m.sellers, 0)} sellers`, 16, { color: C.dim2, maxW: 300 }),
+      );
+    });
+  }
+  return frame({ title: 'Surplus Intelligence live market', subtitle: 'spot best ask per model — a spot market that varies per offer', accent: C.amber, body, at, foot: 'api.surplusintelligence.ai/v1/prices and /api/markets · micro-dollars per 1M divided by 1e6', over });
+}
+
+function cardSources(s, at, over = null) {
+  const wins = s.pricing?.source_wins ?? {};
+  const total = wins.total ?? 0;
+  const rows = ['venice', 'openrouter', 'antseed', 'surplus'].map((k) => ({ k, n: wins[k] ?? 0, col: SRC[k] }));
+  const max = Math.max(...rows.map((r) => r.n), 1);
+  const body = [];
+  if (!total) {
+    body.push(T(56, 300, 'No matched model has a priced source yet.', 30, { color: C.dim, maxW: W - 112 }));
+  } else {
+    rows.forEach((r, i) => {
+      const y = 250 + i * 66;
+      body.push(
+        T(56, y, r.k, 27, { weight: 600, color: r.col, maxW: 190 }),
+        R(260, y - 21, round(Math.max(12, (r.n / max) * 400), 1), 16, r.col, { r: 8, opacity: 0.85 }),
+        T(700, y, fmtNum(r.n, 0), 30, { weight: 700, color: C.txt }),
+        T(748, y, `of ${fmtNum(total, 0)} matched models (${fmtNum(wins.share_pct?.[r.k], 1)}%)`, 20, { color: C.dim, maxW: W - 748 - 48 }),
+      );
+    });
+    body.push(T(56, 540, `median gap, cheapest vs priciest: ${pct1(wins.median_gap_pct)} over ${fmtNum(wins.gap_rows, 0)} models`, 21, { color: C.dim, maxW: W - 112 }));
+  }
+  return frame({ title: 'Where the same model is cheapest', subtitle: 'how often each source is the cheapest place, on the blended price', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · Surplus counts its live spot ask only', over });
+}
+
+function cardCache(s, at, over = null) {
+  const cs = s.cache_savings ?? {};
+  const pairs = Number(cs.pairs) || 0;
+  const top = (cs.top ?? []).slice(0, 4);
+  const body = [];
+  if (!pairs) {
+    body.push(
+      T(56, 300, 'No source lists a prompt-cache price today.', 30, { color: C.dim, maxW: W - 112 }),
+      T(56, 342, 'Venice cache_input and OpenRouter input_cache_read were empty or 0.', 21, { color: C.dim2, maxW: W - 112 }),
+    );
+  } else {
+    const vs = cs.by_source?.venice ?? {};
+    const os = cs.by_source?.openrouter ?? {};
+    body.push(
+      T(56, 290, pct1(cs.median_saved_pct), 72, { weight: 700, color: C.accent, maxW: 504 }),
+      T(56, 334, 'median saved on a cached input token', 21, { color: C.dim, maxW: 504 }),
+      T(56, 404, `${fmtNum(pairs, 0)} price pairs · ${fmtNum(cs.models, 0)} models · deepest ${pct1(cs.max_saved_pct)}`, 21, { color: C.dim, maxW: 504 }),
+      T(56, 440, `venice  ${fmtNum(vs.pairs, 0)}  ·  median ${pct1(vs.median_saved_pct)}  ·  deepest ${pct1(vs.max_saved_pct)}`, 21, { color: C.dim, maxW: 504 }),
+      T(56, 476, `openrouter  ${fmtNum(os.pairs, 0)}  ·  median ${pct1(os.median_saved_pct)}  ·  deepest ${pct1(os.max_saved_pct)}`, 21, { color: C.dim, maxW: 504 }),
+      T(580, 218, 'DEEPEST CACHE DISCOUNTS', 17, { color: C.dim, spacing: 1.2, maxW: 564 }),
+    );
+    top.forEach((p, i) => {
+      const y = 246 + i * 70;
+      const col = SRC[p.source] ?? C.blue;
+      body.push(
+        T(580, y, p.name, 22, { weight: 600, color: C.txt, maxW: 370 }),
+        T(1144, y, pct1(p.saved_pct), 24, { weight: 700, color: col, anchor: 'end' }),
+        T(580, y + 22, `${p.source} cached ${price4(p.cache)} vs fresh ${price4(p.input)} per 1M`, 16, { color: C.dim2, maxW: 564 }),
+      );
+    });
+  }
+  return frame({ title: 'Prompt-cache savings', subtitle: 'cached input (cache read) vs fresh input, USD per 1M tokens', accent: C.accent, body, at, foot: 'Venice cache_input · OpenRouter input_cache_read · null or 0 = not listed · AntSeed none', over });
+}
+
+/** The four sources' blended prices for one model row: venice, openrouter, antseed, surplus (spot if live). */
+export function spreadSources(row) {
+  const out = [];
+  const add = (source, e, label) => {
+    if (e && e.blend !== null && e.blend !== undefined && Number.isFinite(Number(e.blend))) {
+      out.push({ source, label, input: e.input ?? null, output: e.output ?? null, blend: Number(e.blend) });
+    } else {
+      out.push({ source, label, empty: true });
+    }
+  };
+  add('venice', row?.venice, 'venice');
+  add('openrouter', row?.openrouter, 'openrouter');
+  add('antseed', row?.antseed, 'antseed');
+  const su = row?.surplus;
+  const spot = su?.spot && su.spot.blend !== null && su.spot.blend !== undefined ? su.spot : null;
+  if (spot) add('surplus', spot, 'surplus spot');
+  else add('surplus', su?.lowest ?? su?.reference ?? null, 'surplus');
+  return out;
+}
+
+function cardSpread(s, at, row, over = null) {
+  const base = { accent: C.blue, at, over, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask is a live spot market and varies per offer' };
+  if (!row) {
+    return frame({
+      ...base,
+      title: 'Spread across sources',
+      subtitle: 'bars: blended price per source, USD per 1M tokens',
+      body: [T(56, 300, 'No matched model has a priced source yet.', 30, { color: C.dim, maxW: W - 112 })],
+    });
+  }
+  const srcs = spreadSources(row);
+  const priced = srcs.filter((x) => !x.empty);
+  const max = Math.max(...priced.map((x) => x.blend), 0.000001);
+  const cheap = priced.slice().sort((a, b) => a.blend - b.blend)[0] ?? null;
+  const gap = row.gap_pct !== null && row.gap_pct !== undefined ? `, ${pct1(row.gap_pct)} gap` : '';
+  const subtitle = cheap
+    ? `blended per source - cheapest ${cheap.label} ${money(cheap.blend)}${gap}`
+    : 'blended per source - no source lists a price for this model yet';
+  const body = [];
+  srcs.forEach((x, i) => {
+    const y = 248 + i * 86;
+    const col = SRC[x.source] ?? C.blue;
+    body.push(T(56, y, x.label, 28, { weight: 600, color: col, maxW: 216 }));
+    if (x.empty) {
+      body.push(T(280, y, 'not listed', 22, { color: C.dim2, maxW: 480 }));
+      return;
+    }
+    const w = Math.max(8, (x.blend / max) * 480);
+    body.push(
+      R(280, y - 24, 480, 22, C.panel, { r: 11 }),
+      R(280, y - 24, round(w, 1), 22, col, { r: 11, opacity: 0.9 }),
+      T(1144, y, money(x.blend), 30, { weight: 700, color: C.txt, anchor: 'end' }),
+      T(280, y + 20, x.input !== null && x.output !== null ? `${price(x.input)} in / ${price(x.output)} out` : 'in/out not listed', 16, { color: C.dim, maxW: 480 }),
+    );
+    if (cheap && x.source === cheap.source && x.blend === cheap.blend) {
+      body.push(T(1144, y + 20, 'cheapest', 16, { color: col, anchor: 'end' }));
+    }
+  });
+  return frame({
+    ...base,
+    title: row.name ?? row.slug ?? 'spread',
+    subtitle,
+    accent: SRC[cheap?.source] ?? C.blue,
+    body,
+  });
+}
+
+const RENDER = { overview: cardOverview, gaps: cardGaps, diem: cardDiem, cheapest: cardCheapest, antseed: cardAntseed, surplus: cardSurplus, sources: cardSources, cache: cardCache, spread: cardSpread };
+
+/** Card name (or alias, with or without .svg/.png) -> canonical name, or null when unknown. */
+export function resolveCardName(name) {
+  const raw = String(name ?? '').toLowerCase().replace(/\.(svg|png)$/, '').trim();
+  return RENDER[raw] ? raw : (CARD_ALIASES[raw] ?? null);
+}
+
+/**
+ * Build one card's backend-neutral draw list. Returns null for an unknown card name.
+ * `over` ({ title?, subtitle?, foot? }) replaces the card's own title, subtitle or footer text — used
+ * for a card drawn from a hand-made fixture (scripts/render-card.mjs).
+ */
+export function cardDrawList(name, stats, { at = null, row = null, slug = null, over = null } = {}) {
+  const key = resolveCardName(name);
+  if (!key) return null;
+  const s = stats ?? {};
+  const stamp = at ?? s.fetched_at ?? null;
+  if (key === 'spread') return cardSpread(s, stamp, row ?? null, over);
+  return RENDER[key](s, stamp, over);
+}
+
+/** Build one stat card as a standalone SVG string. Returns null for an unknown card name. */
+export function statCardSvg(name, stats, opts = {}) {
+  const list = cardDrawList(name, stats, opts);
+  return list ? drawListToSvg(list) : null;
+}
+
+/** Build one stat card as PNG bytes ({ png, width, height }). Returns null for an unknown card name. */
+export async function statCardPng(name, stats, opts = {}) {
+  const list = cardDrawList(name, stats, opts);
+  if (!list) return null;
+  const png = await pngFromDrawList(list, { compress: opts.compress });
+  return { png, width: list.width, height: list.height, title: list.title, slug: opts.slug ?? null };
+}
+
+/** The gallery page listing every card with its preview (HTML, self-contained). */
+export function cardsIndexHtml({ fetchedAt = null, origin = '' } = {}) {
+  const when = fetchedAt ? `${String(fetchedAt).replace('T', ' ').slice(0, 16)} UTC` : '';
+  const items = CARD_NAMES.map((n) => `<figure class="card"><a href="/card/${n}.svg"><img src="/card/${n}.svg" alt="${esc(CARD_TITLES[n])}" loading="lazy" width="1200" height="630"></a><figcaption><b>${esc(n)}</b> — ${esc(CARD_TITLES[n])}<br><a href="/card/${n}.svg">/card/${n}.svg</a> · <a href="/card/${n}.png">/card/${n}.png</a>${n === 'spread' ? '<br><span class="mono">/card/spread.png?slug=&lt;slug&gt;</span> — one model, bars for venice / openrouter / antseed / surplus' : ''}</figcaption></figure>`).join('\n');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stat cards — inference price board</title>
+<style>
+:root{--bg:#070b11;--panel:#0f1725;--line:#1e2c3f;--txt:#e9eff7;--dim:#8b9db3;--accent:#7ee787;--accent2:#79c0ff}
+*{box-sizing:border-box}body{margin:0 auto;max-width:1040px;padding:18px 14px 48px;background:var(--bg);color:var(--txt);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+h1{font-size:26px;letter-spacing:-.02em;margin:6px 0 6px}a{color:var(--accent2);text-decoration:none}a:hover{text-decoration:underline}
+.sub{color:var(--dim);font-size:14px;max-width:70ch}.cards{display:grid;grid-template-columns:1fr;gap:18px;margin-top:18px}
+@media(min-width:860px){.cards{grid-template-columns:1fr 1fr}}
+figure{margin:0;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:10px}
+figure img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid var(--line)}
+figcaption{font-size:13px;color:var(--dim);padding:9px 4px 2px}figcaption b{color:var(--txt)}
+.mono{font-family:ui-monospace,Menlo,monospace}
+.note{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;font-size:13px;color:var(--dim);margin-top:14px}
+</style>
+</head>
+<body>
+<p><a href="/">← the price board</a></p>
+<h1>Stat cards for X</h1>
+<p class="sub">Every stat is a 1200 × 630 card rendered from the same live read as the board${when ? ` (data as of ${esc(when)})` : ''}, as an SVG at <span class="mono">/card/&lt;name&gt;.svg</span> and a PNG at <span class="mono">/card/&lt;name&gt;.png</span> (image/png, 10-min cache) so it can be posted without an image model. The spread card takes a model: <span class="mono">/card/spread.png?slug=&lt;slug&gt;</span>. Every card shows the read time, its sources and never draws a failed read as 0.</p>
+<div class="cards">
+${items}
+</div>
+<div class="note">Also in JSON: <a href="/api/stats">/api/stats</a> (the same numbers), <a href="/api/board">/api/board</a>, and <a href="/llms.txt">/llms.txt</a> for agents. Names: ${CARD_NAMES.map((n) => `<span class="mono">${n}</span>`).join(', ')}.</div>
+</body>
+</html>`;
+}
