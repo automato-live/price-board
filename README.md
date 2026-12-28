@@ -1,16 +1,42 @@
-# price-board v4 — a live inference price board, on-chain stats and PNG stat cards
+# price-board v5 — live inference prices, an inference-statistics page and embeddable badges
 
 What the same model costs on **Venice**, **OpenRouter**, **AntSeed** and **Surplus Intelligence**,
 in USD per 1M tokens, read live from public lists, with on-chain inference statistics (AntSeed
 sellers and settled volume, DIEM staked share and its daily trend, Surplus live spot market,
 prompt-cache savings), daily snapshots, sparklines, per-model pages with history charts, an Atom
 changes feed, a watchlist, stat cards for posting as **SVG or PNG** (`/card/<name>.svg`,
-`/card/<name>.png`, plus a bar `spread` card per model) and a JSON API for agents.
+`/card/<name>.png`, plus a bar `spread` card per model), a server-rendered **inference-statistics
+page** at `/stats` with inline SVG charts, **embeddable badges** at `/badge/site.svg` and
+`/badge/<slug>.svg`, and a JSON API for agents.
 
-v4 turns every stat card into one backend-neutral **draw list** that feeds both the SVG serializer
-and a new **pure-JS PNG rasterizer + PNG encoder** (bundled 5x7 bitmap font, `CompressionStream`
+v4 turned every stat card into one backend-neutral **draw list** that feeds both the SVG serializer
+and a **pure-JS PNG rasterizer + PNG encoder** (bundled 5x7 bitmap font, `CompressionStream`
 in the Worker, Node `zlib` in `tools/card.mjs`): no npm, no canvas, no image model. So every stat
 is a 1200×630 `image/png` that can be posted straight to X.
+
+v5 is the statistics layer, built to be the go-to place for inference statistics:
+
+- **`GET /stats`** — one server-rendered, mobile-first page, **no client script and no fetch**: every
+  chart is inline SVG generated on the worker from today's live read: today's snapshot (matched
+  models, median/avg gap, source wins), a **gap histogram** (matched priced models by gap bucket
+  `>=99%`, `90-99%`, `75-90%`, `50-75%`, `<50%`), **AntSeed on-chain stats** (24h settled USD,
+  seller count, top-1/top-3/top-10 concentration share, organic/TEE seller counts, top-10 seller
+  bar chart), **DIEM supply/staked/share** with a staked-over-time line chart from the D1 daily
+  snapshot history, **Surplus live spot discounts** (median `live_discount_pct` across matched
+  models, median sellers per spot market, markets count), a plain **"What this is and isn't"**
+  note, and copy-paste Markdown/HTML badge snippets.
+- **A daily DIEM snapshot** is recorded with the day's snapshot (and a snapshot first written while
+  the DIEM read was failing gets the day's DIEM filled in once when a later read succeeds), so the
+  staked-over-time line accumulates across UTC days and failed reads never become points.
+- **Embeddable badges** — `GET /badge/site.svg` ("inference prices" + matched count / median gap)
+  and `GET /badge/<slug>.svg` ("`<source> cheapest $in/$out`" for one model), flat shields-style
+  SVGs with `Cache-Control: public, max-age=600` and CORS `*`. `/stats` and every `/m/<slug>` page
+  show the badge preview plus copy-paste Markdown and HTML snippets that link back to the board.
+  A free model's badge says `free listing`, never `$0 cheapest`.
+- **`/api/stats` extended without breaking existing keys**: `gap_histogram`, `antseed.concentration`
+  (top-1/top-3/top-10 share of 24h settled volume, organic and TEE counts), `surplus.spot_stats`
+  (median live discount across matched models, median sellers per spot market, markets count, top
+  discounts) and `diem.trend` (staked by day); plus `stats_page` and `badges` pointers.
 
 Deployed as Cloudflare Worker `app-runway` (worker/index.js + public/index.html + D1 `DB`).
 
@@ -60,6 +86,11 @@ Deployed as Cloudflare Worker `app-runway` (worker/index.js + public/index.html 
   `top-gaps`, `diem-staked`, `cheapest-to-run`, `sellers`, `where-cheapest`, `cache-savings`). Every
   card carries its read time and sources, and draws a failed read as "unavailable", never 0. All of
   them on one gallery page at `/cards`.
+- **Inference-statistics page `/stats`** (v5): server-rendered, no client script; inline SVG gap
+  histogram, source-wins bars, AntSeed top-seller bars, DIEM staked line from daily snapshots; the
+  "what this is and isn't" note and copy-paste badge snippets.
+- **Embeddable badges** (v5): `/badge/site.svg` and `/badge/<slug>.svg`, shields-style SVG with the
+  model's cheapest source and in/out price (or the board's matched count and median gap).
 - **Data as of** stamp: every number carries its source and fetched time; a failed read says
   unavailable and is `null` in JSON, never 0.
 
@@ -110,7 +141,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/cheapest?n=20` | matched, priced models ranked by cheapest blended price |
 | `GET /api/history?slug=gemini-4-carbon` | price per source per UTC day from snapshots (incl. the surplus spot ask) |
 | `GET /api/watchlist?slugs=a,b,c` | the board rows for a comma-separated slug list, plus `missing` |
-| `GET /api/stats` | on-chain inference stats: `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png` and `cards_page` |
+| `GET /api/stats` | on-chain inference stats: `gap_histogram` (5 buckets: `>=99%`, `90-99%`, `75-90%`, `50-75%`, `<50%`, counts add up to `total`), `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, `concentration` = top-1/top-3/top-10 share of 24h settled, organic and TEE counts, sellers read, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats, `spot_stats` = median `live_discount_pct` across matched models, median sellers per spot market, markets count, top discounts), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png`, `cards_page`, `stats_page` and `badges` |
 | `GET /api/gaps?n=8` | biggest % gaps between the cheapest and priciest priced source, with avg/median gap |
 | `GET /api/sellers?n=10` | AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume |
 | `GET /api/diem` | DIEM supply, staked, share_pct (counts only); `stale: true` + `read_at` when served from the last good read |
@@ -123,6 +154,9 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /card/<name>.png` | the same card as a PNG (`image/png`, 1200×630, `Cache-Control: public, max-age=600`), rendered from the same draw list — for posting without an image model |
 | `GET /card/spread.png?slug=<slug>` | one model as four bars: the blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price, cheapest marked. No `slug` uses the biggest-gap model; an unknown slug → 404 |
 | `GET /cards` | gallery page with every stat card (SVG + PNG links, spread by slug) |
+| `GET /stats` | server-rendered inference-statistics page (no client script): today's snapshot, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked + staked-over-time line from daily snapshots, Surplus spot discounts, the "what this is and isn't" note, copy-paste badge snippets |
+| `GET /badge/site.svg` | shields-style SVG badge: "inference prices" + matched models and median gap (`image/svg+xml`, 10-min cache, CORS `*`) |
+| `GET /badge/<slug>.svg` | shields-style SVG badge for one model: "`<source> cheapest $in/$out`" per 1M tokens; unknown slug → 404 JSON with the site badge hint |
 | `GET /llms.txt` | plain-text description of the board, all endpoints, units, the blend and attribution |
 
 `?fresh=1` bypasses the 10-minute in-memory cache. Cache: 10 minutes per isolate; D1 snapshots: one
@@ -220,9 +254,15 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   gaps, free-row separation, cheapest list, snapshots, diffs, DIEM parsing + last-good fallback, the
   model page renderer, the Atom feed, the CSV and `llms.txt`.
 - `worker/stats.js` — the on-chain inference statistics layer (pure): AntSeed summary + seller
-  parsing and shares, biggest gaps, source wins, DIEM and AntSeed trend by stored day, per-model
-  sparkline series, Surplus market aggregates, `cacheSavings`, and `inferenceStats` (what
-  `/api/stats` and the cards read).
+  parsing and shares, `antseedConcentration`, biggest gaps, `gapHistogram`, source wins, DIEM and
+  AntSeed trend by stored day, per-model sparkline series, Surplus market aggregates,
+  `surplusSpotStats`, `cacheSavings`, and `inferenceStats` (what `/api/stats`, `/stats` and the
+  cards read).
+- `worker/charts.js` — pure server-rendered SVG: gap histogram, source-wins bars, AntSeed seller
+  bars, DIEM staked line, shields-style badge SVG (`badgeSvg`), `modelBadge`, `siteBadge`,
+  `badgeSnippets`.
+- `worker/stats-page.js` — the `/stats` HTML page (mobile-first, no client script, no external
+  assets, honest empty/error states).
 - `worker/cards.js` — the stat cards as draw lists (`cardDrawList`, `spreadSources`), the SVG
   (`statCardSvg`) and PNG (`statCardPng`) entry points, and the `/cards` gallery page.
 - `worker/draw.js` — the draw list backends: text metrics (`textWidth` the bitmap font, `svgTextWidth` the proportional SVG font, `measureWidth` the wider of the two, `fitText`/`wrapText`),
@@ -238,19 +278,22 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   `diem_last`), routes, the `model_price` tool.
 - `public/index.html` — the page (one inline script, nothing loaded from outside).
 - `test/lib.test.mjs` — matching, Surplus parsing, free filter, DIEM fallback, page/feed/llms (27).
-- `test/stats.test.mjs` — stats layer and stat cards: AntSeed, gaps, wins, trends, sparks, cache
-  savings, every card, failed reads stay null/unavailable (15).
+- `test/stats.test.mjs` — stats layer, charts, badges and stat cards: AntSeed, gaps, histogram,
+  concentration, spot stats, wins, trends, sparks, cache savings, every chart/badge, the `/stats`
+  page renderer, failed reads stay null/unavailable (22).
 - `test/draw.test.mjs` — the draw list, SVG serializer, bitmap font, PNG signature + IHDR
   (1200×630, 8-bit RGB) + chunk CRCs + Node zlib decode of IDAT + painted pixels, the zlib override
   and stored-block fallback, the spread card, `tools/card.mjs` (incl. `public/card.png`), the SVG/bitmap
   text fit right-edge rule (1144 with the date, 1150 without) and `scripts/render-card.mjs` (12).
 - `test/worker.test.mjs` — every route against stubbed upstreams and an in-memory D1, incl. all nine
   `/card/<name>.svg` and `/card/<name>.png` routes, `?slug=` on the spread card, unknown slug 404,
-  every PNG inflated with Node's zlib (30).
+  every PNG inflated with Node's zlib, plus `/stats`, both badge routes, the extended `/api/stats`
+  fields, the model-page badge snippets, the daily DIEM snapshot fill-in and honest failed reads (37).
 - `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states (11).
 - `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
-  route answers 200 and the v2/v3 markers are in the bodies (SVG chart, Atom entries, alerts, DIEM
-  last-good on RPC failure, free rows split, stats, every stat card, a failed card never 0).
+  route answers 200 and the v2/v3/v4/v5 markers are in the bodies (SVG chart, Atom entries, alerts,
+  DIEM last-good on RPC failure, free rows split, stats, every stat card, a failed card never 0,
+  `/stats` with inline SVG charts and badge snippets, both badges, extended `/api/stats`).
   `npm run smoke`.
 
 ```

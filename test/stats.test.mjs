@@ -5,7 +5,13 @@ import assert from 'node:assert/strict';
 import {
   parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers, biggestGaps, sourceWins,
   diemTrend, antseedTrend, historySparks, surplusStats, inferenceStats, cacheSavings, fmtNum, fmtUsd,
+  gapHistogram, antseedConcentration, surplusSpotStats, GAP_BUCKETS,
 } from '../worker/stats.js';
+import {
+  gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg,
+  badgeSvg, modelBadge, siteBadge, badgeSnippets, badgePrice, truncate,
+} from '../worker/charts.js';
+import { statsPageHtml } from '../worker/stats-page.js';
 import { CARD_NAMES, statCardSvg, cardsIndexHtml } from '../worker/cards.js';
 
 let passed = 0;
@@ -407,6 +413,179 @@ test('cardsIndexHtml lists every card with its preview and the API pointers', ()
   for (const n of CARD_NAMES) assert.ok(html.includes(`/card/${n}.svg`) && html.includes(`src="/card/${n}.svg"`), `lists ${n}`);
   assert.ok(html.includes('2026-12-28 06:00 UTC'));
   assert.ok(html.includes('/api/stats') && html.includes('/llms.txt'));
+});
+
+test('gapHistogram: five buckets, counts add up, free/unmatched/no-gap rows stay out', () => {
+  assert.deepEqual(GAP_BUCKETS.map((b) => b.label), ['>=99%', '90-99%', '75-90%', '50-75%', '<50%']);
+  const rows = [
+    { slug: 'a', matched: true, free: false, gap_pct: 99 },
+    { slug: 'b', matched: true, free: false, gap_pct: 100 },
+    { slug: 'c', matched: true, free: false, gap_pct: 90 },
+    { slug: 'd', matched: true, free: false, gap_pct: 89.9 },
+    { slug: 'e', matched: true, free: false, gap_pct: 75 },
+    { slug: 'f', matched: true, free: false, gap_pct: 50 },
+    { slug: 'g', matched: true, free: false, gap_pct: 49.9 },
+    { slug: 'h', matched: true, free: false, gap_pct: 0 },
+    { slug: 'one-source', matched: true, free: false, gap_pct: null },
+    { slug: 'free', matched: true, free: true, gap_pct: null },
+    { slug: 'free-with-gap', matched: true, free: true, gap_pct: 99 },
+    { slug: 'unmatched', matched: false, free: false, gap_pct: 80 },
+  ];
+  const h = gapHistogram(rows);
+  assert.equal(h.total, 8, 'only matched priced rows with a numeric gap');
+  assert.deepEqual(h.buckets.map((b) => b.count), [2, 1, 2, 1, 2]);
+  assert.equal(h.buckets.reduce((a, b) => a + b.count, 0), h.total);
+  assert.equal(h.buckets[0].share_pct, 25);
+  const empty = gapHistogram([]);
+  assert.equal(empty.total, 0);
+  assert.equal(empty.buckets[0].share_pct, null, 'no total: share is null, never 0');
+});
+
+test('antseedConcentration: top1/top3/top10 share of 24h settled, organic/TEE counts, null when unknown', () => {
+  const sellers = parseAntSeedSellers(SELLERS).sellers;
+  const c = antseedConcentration(sellers, 11739.19, { read: 375 });
+  assert.equal(c.sellers_listed, 3);
+  assert.equal(c.sellers_read, 375);
+  assert.equal(c.settled_24h_usd, 11739.19);
+  assert.equal(c.top1_usd, 6703.33);
+  assert.equal(c.top1_share_pct, 57.1);
+  assert.equal(c.top3_usd, 9032.83, 'all three read');
+  assert.equal(c.top10_usd, 9032.83, 'fewer than 10 read: equals the list sum');
+  assert.equal(c.top3_share_pct, 76.9);
+  assert.equal(c.organic_count, 1);
+  assert.equal(c.tee_count, 0);
+  const noVol = antseedConcentration(sellers, null, { read: 375 });
+  assert.equal(noVol.top1_share_pct, null, 'unknown settled total: share null, never 0');
+  assert.equal(noVol.top1_usd, 6703.33, 'the seller revenue itself is still known');
+  const none = antseedConcentration([], null);
+  assert.equal(none.top1_share_pct, null);
+  assert.equal(none.sellers_listed, 0);
+});
+
+test('surplusSpotStats: median live discount across matched models, median sellers per spot market, markets count', () => {
+  const rows = [
+    { slug: 'a', matched: true, free: false, surplus: { spot: { live_discount_pct: 20, sellers: 12, input: 4, output: 20 } } },
+    { slug: 'b', matched: true, free: false, surplus: { spot: { live_discount_pct: 40, sellers: 4, input: 1, output: 2 } } },
+    { slug: 'c', matched: true, free: false, surplus: { spot: { live_discount_pct: null, sellers: 8, input: 1, output: 2 } } },
+    { slug: 'free', matched: true, free: true, surplus: { spot: { live_discount_pct: 90, sellers: 1 } } },
+    { slug: 'd', matched: true, free: false, surplus: { reference: { input: 1, output: 2 } } },
+  ];
+  const s = surplusSpotStats(rows, { markets: 60, with_ask: 14, median_sellers: 5, volume_24h_sum: 100 });
+  assert.equal(s.matched_models, 4, 'free row excluded');
+  assert.equal(s.spot_models, 3);
+  assert.equal(s.models_with_discount, 2);
+  assert.equal(s.median_live_discount_pct, 30, 'median of 20 and 40; null discount not counted');
+  assert.equal(s.max_live_discount_pct, 40);
+  assert.equal(s.median_sellers, 8, 'median sellers across the three spot rows (12, 4, 8)');
+  assert.equal(s.markets, 60);
+  assert.equal(s.markets_with_ask, 14);
+  assert.equal(s.top[0].slug, 'b');
+  // no row-level surplus info: falls back to the market aggregate, never 0
+  const fallback = surplusSpotStats([], { markets: 60, median_live_discount_pct: 64.4, max_live_discount_pct: 97.7, median_sellers: 54 });
+  assert.equal(fallback.median_live_discount_pct, 64.4);
+  assert.equal(fallback.median_sellers, 54);
+  assert.equal(fallback.matched_models, 0);
+  const none = surplusSpotStats([], null);
+  assert.equal(none.median_live_discount_pct, null);
+  assert.equal(none.markets, null, 'unknown markets null, never 0');
+});
+
+test('inferenceStats keeps old keys and adds gap_histogram, antseed.concentration, surplus.spot_stats, diem.trend', () => {
+  assert.ok(GOOD_STATS.gap_histogram && GOOD_STATS.gap_histogram.total === 2);
+  assert.deepEqual(GOOD_STATS.gap_histogram.buckets.map((b) => b.count), [0, 0, 1, 0, 1]);
+  assert.equal(GOOD_STATS.antseed.concentration.top1_share_pct, 57.1);
+  assert.equal(GOOD_STATS.antseed.concentration.organic_count, 1);
+  assert.ok(GOOD_STATS.surplus.spot_stats);
+  assert.equal(GOOD_STATS.surplus.spot_stats.markets, 60);
+  assert.equal(GOOD_STATS.surplus.spot_stats.median_live_discount_pct, 64.4, 'falls back to the market aggregate when rows carry no spot');
+  assert.ok(GOOD_STATS.diem.trend.days.length === 2);
+  // existing keys still there
+  for (const k of ['fetched_at', 'counts', 'pricing', 'matched_rows', 'free_rows', 'cache_savings', 'diem', 'antseed', 'surplus']) {
+    assert.ok(k in GOOD_STATS, `keeps ${k}`);
+  }
+  assert.ok(GOOD_STATS.antseed.top_sellers[0].share_24h_pct > 50);
+});
+
+test('charts: histogram, source wins, seller bars and DIEM line are clean SVGs; missing data draws nothing', () => {
+  const h = gapHistogramSvg(GOOD_STATS.gap_histogram);
+  assert.ok(h.startsWith('<svg') && h.endsWith('</svg>'));
+  assert.ok(h.includes('&gt;=99%') && h.includes('90-99%') && h.includes('50-75%'));
+  assert.ok(!/NaN|undefined/.test(h));
+  assert.equal(gapHistogramSvg({ buckets: [], total: 0 }), '', 'no buckets: no chart');
+  const w = sourceWinsSvg(GOOD_STATS.pricing.source_wins);
+  assert.ok(w.includes('Venice') && w.includes('AntSeed') && w.includes('OpenRouter'));
+  assert.ok(!/NaN|undefined/.test(w));
+  assert.equal(sourceWinsSvg({ total: 0 }), '');
+  const s = sellersBarSvg(GOOD_STATS.antseed.top_sellers);
+  assert.ok(s.includes('GesundAI') && s.includes('$6,703.33'));
+  assert.ok(!/NaN|undefined/.test(s));
+  assert.equal(sellersBarSvg([]), '', 'no sellers: no chart, not a zero bar');
+  const d = diemLineSvg(GOOD_STATS.diem.trend.days);
+  assert.ok(d.includes('<polyline') && d.includes('2026-12-27') && d.includes('2026-12-28'));
+  assert.ok(d.includes('29,594.09'));
+  assert.equal(diemLineSvg([]), '', 'no days: no chart');
+  const one = diemLineSvg([{ day: '2026-12-28', staked: 29594.09 }]);
+  assert.ok(one.includes('<circle') && !one.includes('<polyline'), 'one day is a point');
+  assert.ok(!/NaN|undefined/.test(one));
+  // hostile label is escaped in every chart
+  const bad = sellersBarSvg([{ name: '<script>&"', revenue_24h_usd: 1 }]);
+  assert.ok(!bad.includes('<script>') && bad.includes('&lt;script&gt;'));
+});
+
+test('badges: shields-style SVG, model value "<source> cheapest $in/$out", site value matched + median gap', () => {
+  const row = { slug: 'gemini-4-carbon', matched: true, free: false, cheapest: { source: 'openrouter', input: 4, output: 20 } };
+  const mb = modelBadge(row);
+  assert.equal(mb.label, 'gemini-4-carbon');
+  assert.equal(mb.value, 'openrouter cheapest $4/$20');
+  const svg = badgeSvg(mb);
+  assert.ok(svg.startsWith('<svg') && svg.endsWith('</svg>'));
+  assert.ok(svg.includes('inference prices') === false && svg.includes('openrouter cheapest $4/$20'));
+  assert.ok(svg.includes('width="') && svg.includes('height="20"'));
+  assert.ok(!/NaN|undefined/.test(svg));
+  assert.equal(badgePrice(0.001), '0.001');
+  assert.equal(badgePrice(0.75), '0.75');
+  assert.equal(badgePrice(5), '5');
+  assert.equal(badgePrice(null), null);
+  assert.equal(modelBadge({ slug: 'x', free: true }).value, 'free listing');
+  assert.equal(modelBadge({ slug: 'x', matched: true, free: false, cheapest: null }).value, 'no priced source');
+  // hostile names are escaped
+  const nasty = badgeSvg(modelBadge({ slug: '<img onerror=x>', cheapest: { source: 'venice', input: 1, output: 2 } }));
+  assert.ok(!nasty.includes('<img') && nasty.includes('&lt;img'));
+  const sb = siteBadge(GOOD_STATS);
+  assert.equal(sb.label, 'inference prices');
+  assert.equal(sb.value, '2 matched · 54.4% median gap');
+  assert.ok(badgeSvg(sb).includes('inference prices'));
+  assert.equal(siteBadge({ matched_rows: null, pricing: {} }).value, 'live prices', 'no data: honest generic value, no zero');
+  assert.equal(truncate('abcdefghij', 6), 'abc...');
+  const snip = badgeSnippets({ origin: 'https://board.example', imgPath: '/badge/gemini-4-carbon.svg', linkPath: '/m/gemini-4-carbon', alt: 'gemini-4-carbon badge' });
+  assert.equal(snip.markdown, '[![gemini-4-carbon badge](https://board.example/badge/gemini-4-carbon.svg)](https://board.example/m/gemini-4-carbon)');
+  assert.ok(snip.html.includes('src="https://board.example/badge/gemini-4-carbon.svg"'));
+});
+
+test('statsPageHtml: server-rendered from stats, no script, honest on failed reads (never 0), snippets link back', () => {
+  const page = statsPageHtml(GOOD_STATS, { origin: 'https://board.example', fetchedAt: '2026-12-28T06:00:00.000Z' });
+  assert.ok(page.startsWith('<!doctype html>') && page.includes('name="viewport"'));
+  assert.ok(!/<script|fetch\(/.test(page), 'no client script or fetch');
+  for (const s of ['Gap histogram', 'AntSeed on-chain stats', 'Top 1 share of 24h', 'DIEM supply and staked', 'Surplus Intelligence spot discounts', 'What this is and isn', 'Settled seller revenue is what buyers paid', 'badge/site.svg', 'https://board.example/', '2 matched · 54.4% median gap']) {
+    assert.ok(page.includes(s), `page has ${s}`);
+  }
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'pre', 'span', 'header', 'footer']) {
+    const open = (page.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (page.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `${t} balances`);
+  }
+  assert.ok(!/NaN|undefined/.test(page));
+  const failed = inferenceStats({
+    fetched_at: '2026-12-28T06:00:00.000Z', rows: [],
+    diem: { unavailable: true, reason: 'all 5 RPCs failed', fetched_at: '2026-12-28T06:00:00.000Z' },
+    antseed: { ok: false, error: 'HTTP 503' },
+    surplus: { ok: false, error: 'HTTP 503' },
+  }, { snaps: [] });
+  const bad = statsPageHtml(failed, { origin: 'https://board.example' });
+  assert.ok(bad.includes('unavailable'), 'failed reads say unavailable');
+  assert.ok(bad.includes('never shown as 0') && bad.includes('empty, not zero'));
+  assert.ok(!/\$0(\.00)?\b/.test(bad), 'no $0 for a failed read');
+  assert.ok(!/NaN|undefined/.test(bad));
 });
 
 console.log(`\n${passed} stats tests passed${process.exitCode ? ' (with failures)' : ''}`);

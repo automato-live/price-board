@@ -105,6 +105,9 @@ function fakeD1() {
         if (/INSERT OR REPLACE INTO diem_last/.test(sql)) {
           diemLast = { supply: args[0], staked: args[1], share_pct: args[2], read_at: args[3] };
         }
+        if (/UPDATE snapshots SET json = \? WHERE day = \?/.test(sql)) {
+          if (rows.has(args[1])) rows.get(args[1]).json = args[0];
+        }
         return { success: true };
       },
     };
@@ -918,6 +921,149 @@ await test('v3: llms.txt and the 404 endpoint list name the new routes', async (
   }
   const nf = await call(worker, env, '/api/nope');
   assert.ok(nf.body.endpoints.includes('/api/stats') && nf.body.endpoints.includes('/card/<name>.svg') && nf.body.endpoints.includes('/card/<name>.png') && nf.body.endpoints.includes('/card/spread.png?slug=') && nf.body.endpoints.includes('/cards'));
+});
+
+await test('v5: GET /stats is a server-rendered statistics page with inline SVG charts and badge snippets', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/stats');
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get('content-type').includes('text/html'));
+  assert.ok(text.startsWith('<!doctype html>') && text.includes('name="viewport"'), 'mobile-first html');
+  assert.ok(!/<script/.test(text), 'no client script or fetch');
+  assert.ok((text.match(/<svg /g) || []).length >= 3, 'inline SVG charts rendered on the server');
+  assert.equal((text.match(/<svg /g) || []).length, (text.match(/<\/svg>/g) || []).length, 'every chart closes');
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'pre', 'span', 'header', 'footer']) {
+    const open = (text.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (text.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `${t} tags balance`);
+  }
+  for (const s of ['Gap histogram', '&gt;=99%', '90-99%', '50-75%', 'AntSeed on-chain stats', 'Top 1 share of 24h', 'Top 10 share of 24h', 'DIEM supply and staked', 'Surplus Intelligence spot discounts', 'What this is and isn', 'Settled seller revenue is what buyers paid', 'DIEM is counts only', 'never 0', '/badge/site.svg', 'Markdown', 'HTML']) {
+    assert.ok(text.includes(s), `page has ${s}`);
+  }
+  assert.ok(text.includes('/badge/gemini-4-carbon.svg'), 'model badge example and snippet on the page');
+  assert.ok(!/NaN|undefined/.test(text));
+  assert.ok(!/(?:src|href)="https?:/.test(text), 'loads nothing external; badge snippets are escaped code');
+});
+
+await test('v5: /badge/<slug>.svg and /badge/site.svg are shields-style SVG; unknown slug 404', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const site = await call(worker, env, '/badge/site.svg');
+  assert.equal(site.res.status, 200);
+  assert.ok(site.res.headers.get('content-type').includes('image/svg+xml'));
+  assert.ok(site.text.startsWith('<svg') && site.text.includes('</svg>'));
+  assert.ok(site.text.includes('inference prices'), 'site badge says inference prices');
+  assert.ok(site.text.includes('matched'), 'site badge shows the matched count');
+  const carbon = await call(worker, env, '/badge/gemini-4-carbon.svg');
+  assert.equal(carbon.res.status, 200);
+  assert.ok(carbon.res.headers.get('content-type').includes('image/svg+xml'));
+  assert.ok(carbon.text.includes('gemini-4-carbon'));
+  assert.ok(carbon.text.includes('openrouter cheapest $4/$20'), 'model badge: source cheapest $in/$out');
+  assert.ok(carbon.text.includes('aria-label="gemini-4-carbon: openrouter cheapest $4/$20"'));
+  // a free row has an honest badge, never "$0 cheapest"
+  const free = await call(worker, env, '/badge/free-giveaway-model.svg');
+  assert.equal(free.res.status, 200);
+  assert.ok(free.text.includes('free listing'));
+  assert.ok(!free.text.includes('cheapest $0'));
+  const bad = await call(worker, env, '/badge/no-such-model.svg');
+  assert.equal(bad.res.status, 404);
+  assert.ok(bad.body.error && bad.body.site_badge === '/badge/site.svg');
+});
+
+await test('v5: /api/stats extends with gap_histogram, antseed.concentration, surplus.spot_stats and keeps old keys', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, body } = await call(worker, env, '/api/stats');
+  assert.equal(res.status, 200);
+  assert.ok(body.gap_histogram && body.gap_histogram.buckets.length === 5);
+  assert.equal(body.gap_histogram.buckets.reduce((a, b) => a + b.count, 0), body.gap_histogram.total);
+  assert.ok(body.antseed.concentration, 'antseed concentration');
+  assert.equal(body.antseed.concentration.sellers_listed > 0, true);
+  assert.equal(body.antseed.concentration.settled_24h_usd, body.antseed.sales_summary.settled_24h_usd);
+  assert.ok(body.antseed.concentration.top1_share_pct > 0);
+  assert.equal(typeof body.antseed.concentration.organic_count, 'number');
+  assert.equal(typeof body.antseed.concentration.tee_count, 'number');
+  assert.ok(body.surplus.spot_stats, 'surplus spot_stats');
+  assert.equal(body.surplus.spot_stats.markets, 2);
+  assert.equal(typeof body.surplus.spot_stats.median_sellers, 'number');
+  assert.equal(body.surplus.spot_stats.matched_models, 2);
+  assert.ok(body.diem.trend.points >= 1, 'diem trend kept');
+  assert.ok(body.badges.site === '/badge/site.svg' && body.stats_page === '/stats');
+  for (const k of ['pricing', 'matched_rows', 'cache_savings', 'counts', 'diem', 'antseed', 'surplus', 'cards', 'cards_png']) assert.ok(k in body, `keeps ${k}`);
+});
+
+await test('v5: model page embeds its badge and copy-paste snippets linking back', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/m/gemini-4-carbon');
+  assert.equal(res.status, 200);
+  assert.ok(text.includes('src="/badge/gemini-4-carbon.svg"'), 'badge image on the model page');
+  assert.ok(text.includes('[![gemini-4-carbon inference price: openrouter cheapest $4/$20](https://app-price-board.example/badge/gemini-4-carbon.svg)](https://app-price-board.example/m/gemini-4-carbon)'), 'markdown snippet links back');
+  assert.ok(text.includes('&lt;a href=&quot;https://app-price-board.example/m/gemini-4-carbon&quot;&gt;'), 'html snippet escaped in code');
+  assert.ok(!/src="https?:/.test(text), 'nothing loaded from outside');
+});
+
+await test('v5: a snapshot first stored without DIEM gets the day\'s DIEM filled in once, then is not rewritten', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const day = new Date().toISOString().slice(0, 10);
+  db.rows.set(day, { day, json: JSON.stringify({ day, fetched_at: day + 'T00:01:00.000Z', rows: [], diem: null, antseed: null, surplus: null }), created_at: day + 'T00:01:00.000Z' });
+  await call(worker, env, '/api/diem');
+  const filled = JSON.parse(db.rows.get(day).json);
+  assert.ok(filled.diem && filled.diem.staked > 0, 'DIEM filled into the day snapshot');
+  assert.ok(filled.antseed && filled.surplus, 'the other missing daily reads filled in too');
+  assert.equal(db.rows.get(day).created_at, day + 'T00:01:00.000Z', 'created_at untouched');
+  // a later request does not rewrite it
+  const before = db.rows.get(day).json;
+  filled.rows.push({ k: 'sentinel', s: 'sentinel' });
+  db.rows.get(day).json = JSON.stringify(filled);
+  await call(worker, env, '/api/diem');
+  assert.ok(JSON.parse(db.rows.get(day).json).rows.some((r) => r.s === 'sentinel'), 'no rewrite once the day is complete');
+  assert.notEqual(before, undefined);
+  // and the DIEM trend now has the stored day
+  const st = await call(worker, env, '/api/stats');
+  assert.ok(st.body.diem.trend.points >= 1);
+  assert.equal(st.body.diem.trend.days[st.body.diem.trend.days.length - 1].day, day);
+});
+
+await test('v5: /stats and badges stay honest when DIEM, AntSeed and Surplus fail — unavailable, never 0', async () => {
+  stubFetch({ diemFail: true, antseedFail: true, surplusPricesFail: true, surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const page = await call(worker, env, '/stats');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.text.includes('unavailable') && page.text.includes('empty, not zero'));
+  assert.ok(page.text.includes('never shown as 0'));
+  assert.ok(!/\$0(\.00)?\b/.test(page.text), 'no $0 for a failed read');
+  assert.ok(!/NaN|undefined/.test(page.text));
+  const site = await call(worker, env, '/badge/site.svg');
+  assert.equal(site.res.status, 200);
+  assert.ok(!site.text.includes('NaN') && !site.text.includes('undefined'));
+  const st = await call(worker, env, '/api/stats');
+  assert.equal(st.body.diem.staked, null);
+  assert.equal(st.body.surplus.spot_stats.median_live_discount_pct, null);
+  assert.equal(st.body.surplus.spot_stats.markets, null);
+  assert.equal(st.body.antseed.concentration.top1_share_pct, null);
+  assert.equal(st.body.antseed.concentration.sellers_listed, 0);
+});
+
+await test('v5: llms.txt and the 404 endpoint list name /stats and the badges', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { text } = await call(worker, env, '/llms.txt');
+  for (const s of ['/stats', '/badge/site.svg', '/badge/<slug>.svg', 'gap_histogram', 'antseed.concentration', 'surplus.spot_stats']) {
+    assert.ok(text.includes(s), `llms.txt names ${s}`);
+  }
+  const nf = await call(worker, env, '/api/nope');
+  assert.ok(nf.body.endpoints.includes('/stats') && nf.body.endpoints.includes('/badge/site.svg') && nf.body.endpoints.includes('/badge/<slug>.svg'));
 });
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

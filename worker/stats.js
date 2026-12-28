@@ -337,6 +337,114 @@ export function surplusStats(markets) {
   };
 }
 
+/** Gap histograms: counts of matched priced models by the % gap between the cheapest and the
+ *  priciest listed source. Rows with only one priced source (gap_pct null) are not in any bucket. */
+export const GAP_BUCKETS = [
+  { label: '>=99%', min: 99, max: Infinity },
+  { label: '90-99%', min: 90, max: 99 },
+  { label: '75-90%', min: 75, max: 90 },
+  { label: '50-75%', min: 50, max: 75 },
+  { label: '<50%', min: -Infinity, max: 50 },
+];
+
+export function gapHistogram(rows) {
+  const gaps = paidRows(rows)
+    .filter((r) => r && r.free !== true && r.matched && typeof r.gap_pct === 'number' && Number.isFinite(r.gap_pct))
+    .map((r) => r.gap_pct);
+  const total = gaps.length;
+  const buckets = GAP_BUCKETS.map((b) => {
+    const count = gaps.filter((g) => g >= b.min && g < b.max).length;
+    return {
+      label: b.label,
+      min: Number.isFinite(b.min) ? b.min : null,
+      max: Number.isFinite(b.max) ? b.max : null,
+      count,
+      share_pct: total > 0 ? round((count / total) * 100, 1) : null,
+    };
+  });
+  return {
+    buckets,
+    total,
+    note: 'counts of matched priced models by the gap between the cheapest and the priciest listed source; a model with only one priced source has no gap and is not counted',
+  };
+}
+
+/** AntSeed seller concentration on the list read (top sellers by 24h settled revenue), as a share of
+ *  the network's 24h settled volume. Revenue is what buyers settled on-chain, not a count of buyers. */
+export function antseedConcentration(sellerList, settled24, { read = null } = {}) {
+  const all = (Array.isArray(sellerList) ? sellerList : []).filter((s) => s && typeof s === 'object');
+  const revs = all
+    .map((s) => s.revenue_24h_usd)
+    .filter((v) => typeof v === 'number' && Number.isFinite(v))
+    .sort((a, b) => b - a);
+  const total = num(settled24);
+  const sum = (n) => (revs.length ? round(revs.slice(0, n).reduce((a, b) => a + b, 0), 2) : null);
+  const top1 = revs.length ? round(revs[0], 2) : null;
+  const top3 = sum(3);
+  const top10 = sum(10);
+  const share = (v) => (total !== null && total > 0 && v !== null ? round((v / total) * 100, 1) : null);
+  return {
+    sellers_listed: all.length,
+    sellers_read: read !== null && read !== undefined ? Math.round(Number(read)) : (all.length || null),
+    sellers_with_24h_revenue: revs.length,
+    settled_24h_usd: total === null ? null : round(total, 2),
+    top1_usd: top1,
+    top3_usd: top3,
+    top10_usd: top10,
+    top1_share_pct: share(top1),
+    top3_share_pct: share(top3),
+    top10_share_pct: share(top10),
+    organic_count: all.filter((s) => s.organic === true).length,
+    tee_count: all.filter((s) => s.tee === true).length,
+    note: 'concentration is on the sellers list read (top sellers by 24h settled revenue) as a share of the network 24h settled volume; settled revenue is what buyers paid on-chain, not a count of outside buyers',
+  };
+}
+
+/** Surplus Intelligence live spot discount stats: median live_discount_pct across matched models,
+ *  median sellers per spot market, markets count. Row-level numbers win; market aggregates fill in. */
+export function surplusSpotStats(rows, spStats = null) {
+  const matched = paidRows(rows).filter((r) => r && r.free !== true && r.matched && r.surplus);
+  const spotRows = matched.filter((r) => r.surplus && r.surplus.spot);
+  const rowDisc = spotRows
+    .map((r) => r.surplus.spot.live_discount_pct)
+    .filter((n) => typeof n === 'number' && Number.isFinite(n));
+  const rowSellers = spotRows
+    .map((r) => r.surplus.spot.sellers)
+    .filter((n) => typeof n === 'number' && Number.isFinite(n));
+  const agg = spStats && typeof spStats === 'object' ? spStats : {};
+  const medDisc = rowDisc.length ? median(rowDisc) : null;
+  const medSellers = rowSellers.length ? median(rowSellers) : null;
+  const top = spotRows
+    .filter((r) => typeof r.surplus.spot.live_discount_pct === 'number' && Number.isFinite(r.surplus.spot.live_discount_pct))
+    .sort((a, b) => b.surplus.spot.live_discount_pct - a.surplus.spot.live_discount_pct || String(a.slug).localeCompare(String(b.slug)))
+    .slice(0, 5)
+    .map((r) => ({
+      slug: r.slug,
+      name: r.name ?? r.slug,
+      live_discount_pct: r.surplus.spot.live_discount_pct,
+      sellers: r.surplus.spot.sellers ?? null,
+      input: r.surplus.spot.input ?? null,
+      output: r.surplus.spot.output ?? null,
+    }));
+  const markets = num(agg.markets) === null ? null : Math.round(Number(agg.markets));
+  const pick = (a, b) => (a !== null && a !== undefined ? a : (b !== null && b !== undefined ? b : null));
+  const medDiscFinal = medDisc !== null ? round(medDisc, 1) : pick(num(agg.median_live_discount_pct), null);
+  const maxDisc = rowDisc.length ? round(Math.max(...rowDisc), 1) : pick(num(agg.max_live_discount_pct), null);
+  return {
+    matched_models: matched.length,
+    spot_models: spotRows.length,
+    models_with_discount: rowDisc.length,
+    median_live_discount_pct: medDiscFinal,
+    max_live_discount_pct: maxDisc,
+    median_sellers: medSellers !== null ? Math.round(medSellers) : pick(num(agg.median_sellers), null),
+    markets,
+    markets_with_ask: num(agg.with_ask) === null ? null : Math.round(Number(agg.with_ask)),
+    volume_24h_sum: pick(num(agg.volume_24h_sum), null),
+    top,
+    note: 'median live_discount_pct across matched models with a live spot ask; the spot ask is a live market that varies per offer, not a listed price; median sellers is per spot market',
+  };
+}
+
 /** Everything /api/stats returns: the pricing + on-chain inference statistics, from one board read. */
 export function inferenceStats(board, { snaps = null } = {}) {
   const rows = board?.rows ?? [];
@@ -352,11 +460,21 @@ export function inferenceStats(board, { snaps = null } = {}) {
   const topSellers = antseedTopSellers(ant.top_sellers?.sellers ?? [], summary?.settled_24h_usd ?? num(ant.settled_24h_usd), 10);
   const gaps = biggestGaps(rows, 8);
   const wins = sourceWins(rows);
+  const hist = gapHistogram(rows);
+  const concentration = antseedConcentration(
+    ant.top_sellers?.sellers ?? [],
+    summary?.settled_24h_usd ?? num(ant.settled_24h_usd),
+    { read: sellerTotal },
+  );
+  const spAgg = sp.ok === true && sp.stats && typeof sp.stats === 'object' ? { ...sp.stats } : {};
+  if (sp.ok === true && sp.markets !== null && sp.markets !== undefined) spAgg.markets = sp.markets;
+  const spot = surplusSpotStats(rows, spAgg);
   return {
     fetched_at: board?.fetched_at ?? null,
     day: board?.fetched_at ? String(board.fetched_at).slice(0, 10) : null,
     blend_basis: BLEND_BASIS,
     counts: board?.counts ?? null,
+    gap_histogram: hist,
     pricing: {
       biggest_gaps: gaps.rows,
       avg_gap_pct: gaps.avg_gap_pct,
@@ -389,6 +507,7 @@ export function inferenceStats(board, { snaps = null } = {}) {
       sellers_total: ant.ok ? (summary?.sellers ?? ant.sellers ?? null) : null,
       sellers_read: sellerTotal,
       top_sellers: topSellers,
+      concentration,
       partial: ant.partial === true,
       listings_read: ant.listings_read ?? null,
       listings_total: ant.listings_total ?? null,
@@ -402,6 +521,7 @@ export function inferenceStats(board, { snaps = null } = {}) {
       models_matched: sp.ok ? sp.models_matched ?? null : null,
       spot_matched: sp.ok ? sp.spot_matched ?? null : null,
       stats: sp.ok ? sp.stats ?? null : null,
+      spot_stats: spot,
     },
   };
 }

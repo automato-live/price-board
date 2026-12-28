@@ -59,6 +59,7 @@ function fakeD1() {
       async run() {
         if (/INSERT OR IGNORE INTO snapshots/.test(sql)) { if (!rows.has(args[0])) rows.set(args[0], { day: args[0], json: args[1], created_at: args[2] }); }
         if (/INSERT OR REPLACE INTO diem_last/.test(sql)) diemLast = { supply: args[0], staked: args[1], share_pct: args[2], read_at: args[3] };
+        if (/UPDATE snapshots SET json = \? WHERE day = \?/.test(sql)) { if (rows.has(args[1])) rows.get(args[1]).json = args[0]; }
         return { success: true };
       },
     };
@@ -107,6 +108,7 @@ const routes = [
   '/card/overview.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
   '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
   '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
+  '/stats', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
 ];
 let fails = 0;
 for (const r of routes) {
@@ -306,6 +308,53 @@ console.log(`unavailable DIEM card: ${noDiemRes.status}, says unavailable, no ze
 
 const csv = await call('/api/prices.csv');
 assert.ok(csv.text.split('\n')[0].includes('surplus_spot_in') && csv.text.includes('free'), 'CSV has surplus columns and free flag');
+
+// ── v5: /stats page, badges, extended /api/stats ──
+const stats5 = (await call('/api/stats')).body;
+assert.ok(Array.isArray(stats5.gap_histogram.buckets) && stats5.gap_histogram.buckets.length === 5, 'gap histogram with 5 buckets');
+assert.ok(stats5.gap_histogram.buckets.reduce((a, b) => a + b.count, 0) === stats5.gap_histogram.total, 'bucket counts add up to total');
+assert.ok(stats5.antseed.concentration, 'antseed concentration present');
+assert.ok(stats5.antseed.concentration.top1_share_pct > 0, 'top1 share computed');
+assert.ok(stats5.surplus.spot_stats, 'surplus spot_stats present');
+assert.ok(typeof stats5.surplus.spot_stats.median_live_discount_pct === 'number', 'median live discount across matched models');
+assert.ok(stats5.diem.trend.points >= 1, 'diem trend kept');
+assert.ok(stats5.badges.site === '/badge/site.svg' && stats5.stats_page === '/stats', 'api/stats points at /stats and badges');
+console.log(`v5 stats: histogram ${JSON.stringify(stats5.gap_histogram.buckets.map((b) => b.count))} · top1 ${stats5.antseed.concentration.top1_share_pct}% · spot median ${stats5.surplus.spot_stats.median_live_discount_pct}%`);
+
+const statsPage = await call('/stats');
+assert.equal(statsPage.res.status, 200);
+assert.ok(statsPage.res.headers.get('content-type').includes('text/html'));
+assert.ok(statsPage.text.startsWith('<!doctype html>') && statsPage.text.includes('name="viewport"'), 'stats is a mobile-first html page');
+assert.ok(!/<script/.test(statsPage.text), 'stats has no client script or fetch');
+const svgs = (statsPage.text.match(/<svg /g) || []).length;
+assert.ok(svgs >= 3, `stats renders inline SVG charts (saw ${svgs})`);
+assert.ok((statsPage.text.match(/<\/svg>/g) || []).length === svgs, 'every chart svg closes');
+for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'pre', 'span', 'header', 'footer']) {
+  const open = (statsPage.text.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+  const close = (statsPage.text.match(new RegExp('</' + t + '>', 'g')) || []).length;
+  assert.equal(open, close, `stats ${t} tags balance`);
+}
+for (const s of ['Gap histogram', '&gt;=99%', 'AntSeed on-chain stats', 'Top 1 share of 24h', 'DIEM supply and staked', 'Surplus Intelligence spot discounts', 'What this is and isn', 'Settled seller revenue is what buyers paid', 'varies per offer', 'DIEM is counts only', '/badge/site.svg', 'Markdown', 'HTML']) {
+  assert.ok(statsPage.text.includes(s), `stats page has: ${s}`);
+}
+assert.ok(!/NaN|undefined/.test(statsPage.text), 'stats page has no NaN/undefined');
+console.log(`v5 /stats: ${statsPage.text.length} bytes, ${svgs} inline SVG charts, badge snippets, honest note`);
+
+const siteBadge = await call('/badge/site.svg');
+assert.equal(siteBadge.res.status, 200);
+assert.ok(siteBadge.res.headers.get('content-type').includes('image/svg+xml'), 'site badge is image/svg+xml');
+assert.ok(siteBadge.text.startsWith('<svg') && siteBadge.text.includes('</svg>'), 'site badge svg');
+assert.ok(siteBadge.text.includes('inference prices') && siteBadge.text.includes('matched'), 'site badge names the board and matched count');
+const modelBadgeRes = await call('/badge/gemini-4-carbon.svg');
+assert.equal(modelBadgeRes.res.status, 200);
+assert.ok(modelBadgeRes.text.includes('cheapest $') && modelBadgeRes.text.includes('gemini-4-carbon'), 'model badge shows source cheapest $in/$out');
+const noBadge = await call('/badge/no-such-model.svg');
+assert.equal(noBadge.res.status, 404, 'unknown model badge is 404');
+const mp5 = await call('/m/gemini-4-carbon');
+assert.ok(mp5.text.includes('/badge/gemini-4-carbon.svg') && mp5.text.includes('/badge/gemini-4-carbon.svg'), 'model page embeds its badge and snippet');
+const llms5 = await call('/llms.txt');
+for (const s of ['/stats', '/badge/site.svg', '/badge/<slug>.svg', 'gap_histogram', 'spot_stats', 'concentration']) assert.ok(llms5.text.includes(s), `llms.txt names ${s}`);
+console.log(`v5 badges: site ${siteBadge.text.length}b, model ${modelBadgeRes.text.length}b, unknown 404; llms.txt updated`);
 
 const page = await call('/');
 console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);

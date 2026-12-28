@@ -7,6 +7,9 @@
 // Routes:
 //   GET /                          the board (public/index.html)
 //   GET /m/<slug>                  one model, server-rendered, with an inline SVG history chart
+//   GET /stats                     server-rendered inference statistics page with inline SVG charts
+//   GET /badge/site.svg            embeddable shields-style site badge
+//   GET /badge/<slug>.svg          embeddable shields-style badge for one model
 //   GET /feed.xml                  Atom 1.0 feed of the day's changes
 //   GET /llms.txt                  what this board is, its endpoints, units and sources
 //   GET /api/prices                every row: Venice, OpenRouter, AntSeed, Surplus, cheapest, % gap
@@ -33,6 +36,8 @@ import {
   biggestGaps, sourceWins, diemTrend, antseedTrend, historySparks, surplusStats, inferenceStats,
 } from './stats.js';
 import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
+import { badgeSvg, modelBadge, siteBadge } from './charts.js';
+import { statsPageHtml } from './stats-page.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -369,8 +374,32 @@ async function storeDailySnapshot(env, board) {
   if (!env?.DB) return { stored: false, day, reason: 'no database bound' };
   if (!(await ensureSnapshots(env))) return { stored: false, day, reason: 'database unavailable' };
   try {
-    const existing = await env.DB.prepare('SELECT day FROM snapshots WHERE day = ?').bind(day).first();
-    if (existing) return { stored: false, day, reason: 'already stored today' };
+    const existing = await env.DB.prepare('SELECT json FROM snapshots WHERE day = ?').bind(day).first();
+    if (existing) {
+      // a snapshot first written while a read was failing gets that part filled in once, so the daily
+      // DIEM (and AntSeed / Surplus) history is not lost for the day. Otherwise it is never rewritten.
+      let prev = null;
+      try { prev = existing.json ? JSON.parse(existing.json) : null; } catch { prev = null; }
+      if (!prev) return { stored: false, day, reason: 'already stored today' };
+      const goodDiem = board.diem && !board.diem.unavailable && board.diem.staked !== null && board.diem.staked !== undefined;
+      const goodAnt = board.antseed?.ok === true;
+      const goodSp = board.surplus?.ok === true;
+      const needDiem = (!prev.diem || prev.diem.staked === null || prev.diem.staked === undefined) && goodDiem;
+      const needAnt = !prev.antseed && goodAnt;
+      const needSp = !prev.surplus && goodSp;
+      if (needDiem || needAnt || needSp) {
+        const cur = makeSnapshot(board, day);
+        const merged = {
+          ...prev,
+          diem: needDiem ? cur.diem : prev.diem,
+          antseed: needAnt ? cur.antseed : prev.antseed,
+          surplus: needSp ? cur.surplus : prev.surplus,
+        };
+        await env.DB.prepare('UPDATE snapshots SET json = ? WHERE day = ?').bind(JSON.stringify(merged), day).run();
+        return { stored: false, updated: true, day };
+      }
+      return { stored: false, day, reason: 'already stored today' };
+    }
     const snap = makeSnapshot(board, day);
     await env.DB.prepare('INSERT OR IGNORE INTO snapshots (day, json, created_at) VALUES (?, ?, ?)').bind(day, JSON.stringify(snap), nowIso()).run();
     return { stored: true, day };
@@ -501,6 +530,8 @@ async function handleApi(req, env, url, boardIn) {
       cards_png: CARD_NAMES.map((n) => `/card/${n}.png`),
       spread_card_png: '/card/spread.png?slug=<slug>',
       cards_page: '/cards',
+      stats_page: '/stats',
+      badges: { site: '/badge/site.svg', model: '/badge/<slug>.svg' },
     });
   }
   if (p === '/api/gaps') {
@@ -642,7 +673,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/m/<slug>', '/feed.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -734,6 +765,31 @@ export default {
           },
         });
       }
+      // /badge/site.svg and /badge/<slug>.svg — embeddable shields-style SVG badges (10-min cache)
+      const badgeMatch = /^\/badge\/([^/]+?)(?:\.svg)?\/?$/.exec(p);
+      if (badgeMatch) {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const raw = decodeURIComponent(badgeMatch[1]);
+        const svgHeaders = { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=600', 'access-control-allow-origin': '*' };
+        if (raw === 'site') {
+          const { stats } = await statsFor(env, board);
+          return new Response(badgeSvg(siteBadge(stats)), { headers: svgHeaders });
+        }
+        const row = findRow(board.rows, raw);
+        if (!row) {
+          return json({ error: 'no model matches that slug', slug: raw, fetched_at: board.fetched_at, hint: 'GET /api/prices lists every slug', site_badge: '/badge/site.svg' }, 404);
+        }
+        return new Response(badgeSvg(modelBadge(row)), { headers: svgHeaders });
+      }
+
+      if (p === '/stats' || p === '/stats/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const { stats } = await statsFor(env, board);
+        return html(statsPageHtml(stats, { origin: url.origin, fetchedAt: board.fetched_at }));
+      }
+
       if (p === '/cards' || p === '/cards/' || p === '/card' || p === '/card/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
@@ -775,7 +831,7 @@ export default {
         const snaps = await loadSnapshots(env, 60);
         const history = historyFor(snaps, row.slug);
         const { day, prev } = await dayDiff(env, board);
-        return html(modelPageHtml(row, history.days, { fetchedAt: board.fetched_at, blendBasis: BLEND_BASIS, against: prev?.day ?? null, day }));
+        return html(modelPageHtml(row, history.days, { fetchedAt: board.fetched_at, blendBasis: BLEND_BASIS, against: prev?.day ?? null, day, origin: url.origin }));
       }
 
       // page and anything else static is served by the assets binding; the first hit of the day also stores the snapshot

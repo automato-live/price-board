@@ -12,6 +12,8 @@
 //   DIEM       Base ERC-20 0xF4d97F2da56e8c3098f3a8D538DB630A2606a024
 //              totalSupply() 0x18160ddd, totalStaked() 0x817b1cd2   (supply/staked counts only)
 
+import { modelBadge, badgeSnippets } from './charts.js';
+
 export const URLS = {
   venice: 'https://api.venice.ai/api/v1/models',
   openrouter: 'https://openrouter.ai/api/v1/models',
@@ -846,7 +848,7 @@ footer{margin-top:26px;font-size:12px;color:var(--dim);border-top:1px solid var(
 
 /** GET /m/<slug>: a server-rendered, mobile-first page for one model: every source, cheapest, gap,
  *  an inline SVG history chart, and a watchlist toggle (localStorage). No external assets. */
-export function modelPageHtml(row, history, { fetchedAt, blendBasis = BLEND_BASIS, against = null, day = null } = {}) {
+export function modelPageHtml(row, history, { fetchedAt, blendBasis = BLEND_BASIS, against = null, day = null, origin = '' } = {}) {
   const days = Array.isArray(history) ? history : [];
   const title = `${row.name} — inference price board`;
   const srcRow = (label, cls, e, extra = '') => (e
@@ -905,6 +907,27 @@ export function modelPageHtml(row, history, { fetchedAt, blendBasis = BLEND_BASI
 </div>
 <h2>Price history</h2>
 <div class="panel">${histHtml}${changeRows}</div>
+${(() => {
+  const mb = modelBadge(row);
+  const snip = badgeSnippets({
+    origin,
+    imgPath: `/badge/${encodeURIComponent(row.slug)}.svg`,
+    linkPath: `/m/${encodeURIComponent(row.slug)}`,
+    alt: `${row.slug} inference price: ${mb.value}`,
+  });
+  return `<h2>Badge</h2>
+<div class="panel">
+  <p class="tiny muted" style="margin-top:0">Live SVG badge for this model, linking back to this page.</p>
+  <div class="badgebox">
+  <p><a href="/m/${encodeURIComponent(row.slug)}"><img src="/badge/${encodeURIComponent(row.slug)}.svg" alt="${xesc(`${row.slug} inference price badge`)}" height="20"></a></p>
+  <p class="tiny muted">Markdown</p>
+  <pre style="overflow-x:auto;background:#1c232c;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px">${xesc(snip.markdown)}</pre>
+  <p class="tiny muted">HTML</p>
+  <pre style="overflow-x:auto;background:#1c232c;border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px">${xesc(snip.html)}</pre>
+  <p class="tiny muted">More badges: <a href="/stats#badges">/stats</a></p>
+  </div>
+</div>`;
+})()}
 <footer>
   <p>Data as of ${xesc(String(fetchedAt ?? '').replace('T', ' ').slice(0, 16))} UTC${day ? ` · snapshot day ${xesc(day)}` : ''}. Sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0, antseedstats.com), Surplus Intelligence.</p>
   <p>An AntSeed listing is what a seller advertises, not a sale. Nothing here is investment advice. JSON for this model: <a href="/api/model?slug=${encodeURIComponent(row.slug)}" class="mono">/api/model?slug=${xesc(row.slug)}</a></p>
@@ -1034,7 +1057,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/api/antseed — AntSeed network summary
 - ${base}/api/surplus — Surplus Intelligence read status (reference models, markets, matched)
 - ${base}/api/board — everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks)
-- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend, AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list) and top sellers by revenue with their share, Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers)
+- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), gap_histogram (matched priced models by gap bucket: >=99%, 90-99%, 75-90%, 50-75%, <50%), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend (diem.trend.days), AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list), top sellers by revenue with their share, antseed.concentration (top-1/top-3/top-10 share of 24h settled volume, organic and TEE seller counts, sellers read), Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers) and surplus.spot_stats (median live_discount_pct across matched models, median sellers per spot market, markets count, top discounts)
 - ${base}/api/sellers?n=10 — AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume
 - ${base}/api/gaps?n=8 — biggest % gaps between the cheapest and priciest priced source, with avg/median gap
 - ${base}/api/prices.csv — the table as CSV
@@ -1043,7 +1066,10 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/card/<name>.png — the same 1200x630 stat card as a PNG (image/png, 10-min cache), for posting without an image model: ${CARD_LIST}
 - ${base}/card/spread.png?slug=<slug> — one model as bars: blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price
 - ${base}/cards — every stat card on one gallery page
-- ${base}/m/<slug> — server-rendered page for one model: every source, cheapest, gap, inline SVG history chart, watchlist toggle
+- ${base}/stats — server-rendered inference-statistics page (no client script): today's snapshot, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked with a staked-over-time line from daily snapshots, Surplus spot discounts, a "what this is and isn't" note and copy-paste badge snippets
+- ${base}/badge/site.svg — embeddable shields-style SVG badge: "inference prices" + matched models and median gap; links back to ${base}/
+- ${base}/badge/<slug>.svg — embeddable shields-style SVG badge for one model: "<source> cheapest $in/$out" per 1M tokens; links to /m/<slug>
+- ${base}/m/<slug> — server-rendered page for one model: every source, cheapest, gap, inline SVG history chart, watchlist toggle, badge and copy-paste snippets
 - ${base}/feed.xml — Atom 1.0 feed of the day's changes, entries link to /m/<slug>
 - ${base}/llms.txt — this file
 

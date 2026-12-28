@@ -136,7 +136,7 @@
 <div class="topbar">
   <span class="brand"><i></i>inference price board</span>
   <nav class="topnav">
-    <a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
+    <a href="/stats">Statistics</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
   </nav>
 </div>
 <header class="hero">
@@ -294,6 +294,8 @@
     <li><span class="mono">GET /card/&lt;name&gt;.png</span><span class="r muted tiny">the same stat card as a PNG (image/png, 1200×630, 10-min cache) — no image model needed</span></li>
     <li><span class="mono">GET /card/spread.png?slug=&lt;slug&gt;</span><span class="r muted tiny">one model as bars: blended price per source, with its in/out price</span></li>
     <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page</span></li>
+    <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
+    <li><span class="mono">GET /badge/&lt;slug&gt;.svg</span><span class="r muted tiny">embeddable SVG badge: "&lt;source&gt; cheapest $in/$out"; /badge/site.svg for the board</span></li>
     <li><span class="mono">GET /api/prices.csv</span><span class="r muted tiny">the table as CSV</span></li>
     <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered</span></li>
   </ul>
