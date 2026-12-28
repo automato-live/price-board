@@ -991,7 +991,7 @@
   }
 
   function renderFoot(b){
-    $('foot-src').textContent = 'Data as of ' + when(b.fetched_at) + '. Venice: ' + (b.counts ? b.counts.venice_text_priced : '—') + ' priced rows. OpenRouter: ' + (b.counts ? b.counts.openrouter_priced : '—') + ' priced models. AntSeed: ' + (b.antseed && b.antseed.ok ? (b.antseed.listings_read + ' trusted listings') : 'unavailable') + '. Surplus: ' + (b.surplus && b.surplus.ok ? ((b.surplus.reference_models || 0) + ' reference models, ' + (b.surplus.markets || 0) + ' live markets') : 'unavailable') + '. DIEM: ' + (b.diem && b.diem.unavailable ? 'unavailable' : b.diem && b.diem.stale ? 'stale (last good read ' + when(b.diem.read_at || b.diem.fetched_at) + ')' : 'Base eth_call') + '.';
+    $('foot-src').textContent = 'Data as of ' + when(b.fetched_at) + '. Venice: ' + (b.counts ? b.counts.venice_text_priced : '—') + ' priced rows. OpenRouter: ' + (b.counts ? b.counts.openrouter_priced : '—') + ' priced models. AntSeed: ' + (b.antseed && b.antseed.ok ? (b.antseed.listings_read + ' trusted listings') : 'unavailable') + '. Surplus: ' + (b.surplus && b.surplus.ok ? ((b.surplus.reference_models != null ? b.surplus.reference_models : '—') + ' reference models, ' + (b.surplus.markets_ok ? (b.surplus.markets != null ? b.surplus.markets + ' live markets' : 'live markets —') : 'live spot market unavailable') ) : 'unavailable') + '. DIEM: ' + (b.diem && b.diem.unavailable ? 'unavailable' : b.diem && b.diem.stale ? 'stale (last good read ' + when(b.diem.read_at || b.diem.fetched_at) + ')' : 'Base eth_call') + '.';
   }
 
   function boot(){

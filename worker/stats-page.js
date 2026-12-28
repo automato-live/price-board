@@ -127,11 +127,12 @@ export function statsPageHtml(stats, { origin = '', fetchedAt = null, index = nu
     ${tile('Index: matched models', fmtNum(idxToday.matched), idxToday.free_rows === null || idxToday.free_rows === undefined ? '' : `${fmtNum(idxToday.free_rows)} free rows kept apart`)}
     ${tile('Median cheapest', p1m(idxToday.median_cheapest_usd), 'blended, USD per 1M tokens')}
     ${tile('Lowest on the board', p1m(idxToday.cheapest_blend_usd), 'one matched model, blended')}
-    ${tile('Source wins', sw ? `${fmtNum(sw.antseed ?? 0)} AntSeed · ${fmtNum(sw.surplus ?? 0)} Surplus` : '—', sw ? `Venice ${fmtNum(sw.venice ?? 0)} · OpenRouter ${fmtNum(sw.openrouter ?? 0)} of ${fmtNum(sw.total ?? 0)}` : '')}
+    ${tile('Source wins', sw ? `${fmtNum(sw.antseed)} AntSeed · ${fmtNum(sw.surplus)} Surplus` : '—', sw ? `Venice ${fmtNum(sw.venice)} · OpenRouter ${fmtNum(sw.openrouter)} of ${fmtNum(sw.total)}` : '')}
     ${tile('DIEM staked', idxToday.diem_staked === null || idxToday.diem_staked === undefined ? '—' : fmtNum(idxToday.diem_staked, 2), 'counts only')}
     ${tile('Index days stored', fmtNum(idx?.days ?? idxHist.length), idx?.from_day ? `${xesc(String(idx.from_day))} to ${xesc(String(idxToday.day ?? ''))}` : '')}
     ${tile('Models priced per source', tm ? `${fmtNum(tm.venice)} Venice` : '—', tm ? `OpenRouter ${fmtNum(tm.openrouter)} · AntSeed ${fmtNum(tm.antseed)} · Surplus ${fmtNum(tm.surplus)}` : '')}
   </div>
+  ${idxToday.spot_ok === false ? `<p class="delta"><span class="pill warn">partial</span> <span class="tiny muted">today's read did not have the Surplus live spot market: this row is the spot-less read (spot asks left out of gap and cheapest) and writes nothing; the first read today that has the spot market stores the day's row.${idxToday.gap_source === 'stored' ? ' The numbers above are the stored row.' : ''}</span></p>` : ''}
   ${idxDeltaLine}
   <div class="chartwrap">${idxChart || '<p class="muted">The index history starts the first UTC day stored; today is its first point.</p>'}</div>
   <p class="tiny muted">The chart draws the median gap (left axis, %) and the matched model count (right axis) by UTC day. A day with no stored value is a gap, never 0. JSON: <a href="/api/stats" class="mono">/api/stats</a> → <span class="mono">index</span>.</p>
@@ -198,7 +199,9 @@ ${tile('Days tracked', fmtNum(trend.points), trend.from_day ? `${trend.from_day}
 <p class="tiny muted">DIEM is shown as counts only: supply, staked and their share, from Base eth_call. Never a price. One snapshot is stored per UTC day; the line adds today's live read.</p>`
     : `<p><span class="pill warn">unavailable</span> <span class="tiny muted">${xesc(diem.reason ?? 'all Base RPCs failed')}: DIEM counts are unavailable, never shown as 0.</span>`;
 
-  const spotOk = sp.ok === true && spot;
+  // v7: the spot tiles need the live spot read, not just the reference matrix: a failed spot read
+  // says unavailable and never shows 0 markets or 0 spot asks
+  const spotOk = sp.ok === true && sp.markets_ok === true && spot;
   const spotTiles = spotOk
     ? `<div class="tiles">
 ${tile('Surplus markets', fmtNum(spot.markets), spot.markets_with_ask !== null ? `${fmtNum(spot.markets_with_ask)} with a live ask` : '')}
@@ -210,7 +213,7 @@ ${tile('Spot asks (matched)', fmtNum(spot.spot_models), `${fmtNum(spot.models_wi
 </div>
 ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Live discount</th><th>Sellers</th><th>Spot ask / 1M</th></tr></thead><tbody>${spot.top.map((t) => `<tr><td class="left"><a href="/m/${encodeURIComponent(t.slug)}">${xesc(t.name)}</a></td><td>${xesc(pct(t.live_discount_pct))}</td><td>${xesc(fmtNum(t.sellers))}</td><td>${xesc(t.input === null ? '—' : `$${fmtNum(t.input, 3)} / $${fmtNum(t.output, 3)}`)}</td></tr>`).join('')}</tbody></table>` : ''}
 <p class="tiny muted">The Surplus spot ask is a live spot market that varies per offer; the live discount is against its reference price. It is not a listed price.</p>`
-    : `<p><span class="pill warn">unavailable</span> <span class="tiny muted">${xesc(sp.error ?? 'api.surplusintelligence.ai did not answer')}: the Surplus spot numbers are empty, not zero.</span></p>`;
+    : `<p><span class="pill warn">unavailable</span> <span class="tiny muted">${xesc(sp.error ?? sp.markets_error ?? 'api.surplusintelligence.ai did not answer')}: the Surplus spot numbers are empty, not zero.</span></p>`;
 
   // model badge examples: biggest gaps first, then the cheapest matched models
   const seen = new Set();

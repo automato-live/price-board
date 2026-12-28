@@ -385,6 +385,8 @@ const board = {
   diem: { supply: 37716.5, staked: 29613.2, share_pct: 78.52 },
   antseed: { ok: true, sellers: 108, settled_24h_usd: '12323.80', models_matched: 3 },
   counts: { venice_text_priced: 7, matched_any: 6 },
+  // v7: the spot market was read on 12-28, so the snapshot holds spot asks and the diff compares them
+  surplus: { ok: true, prices_ok: true, markets_ok: true, markets: 3, reference_models: 3, spot_matched: 2, markets_stale: false, spot_ok: true },
 };
 const snap28 = makeSnapshot(board, '2026-12-28');
 
@@ -557,7 +559,7 @@ test('makeSnapshot stores the spot ask and the free flag', () => {
     [], new Map(),
     { prices: parseSurplusPrices(SURPLUS_PRICES), markets: parseSurplusMarkets(SURPLUS_MARKETS) },
   );
-  const snap = makeSnapshot({ fetched_at: 'x', rows: rows2, diem: { supply: 1, staked: 1, share_pct: 100 }, antseed: { ok: false }, surplus: { ok: true, markets: 3, reference_models: 3 }, counts: {} }, '2026-12-28');
+  const snap = makeSnapshot({ fetched_at: 'x', rows: rows2, diem: { supply: 1, staked: 1, share_pct: 100 }, antseed: { ok: false }, surplus: { ok: true, markets_ok: true, markets: 3, reference_models: 3, spot_matched: 1 }, counts: {} }, '2026-12-28');
   const oss = snap.rows.find((r) => r.s === 'openai-gpt-oss-120b');
   assert.deepEqual(oss.x, [0.07, 0.3], 'spot ask in USD per 1M stored as x');
   assert.equal(oss.f, 0);

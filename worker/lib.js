@@ -372,12 +372,22 @@ export function parseSurplusPrices(json) {
   return out;
 }
 
+/** Is a Surplus /api/markets payload a real read? An empty list, a missing list, an error body or
+ *  junk is NOT a read: it is "markets unavailable", never "0 markets" (what the board showed once as
+ *  `surplus_markets: 0` with every spot ask null, which read like the spot market had vanished). */
+export function marketsPayloadList(json) {
+  if (Array.isArray(json)) return json;
+  if (json && typeof json === 'object' && Array.isArray(json.markets)) return json.markets;
+  return null;
+}
+
 /** Surplus Intelligence /api/markets -> live spot best ask per model.
  *  Values are MICRO-dollars per 1M tokens: divide by 1e6 for USD/1M. It is a spot market that varies
  *  per offer, so the ask is shown with its timestamp and seller count, never as a fixed list price.
- *  Nulls stay null (a missing ask is null, never 0). */
+ *  Nulls stay null (a missing ask is null, never 0). Returns [] for a payload that is not a markets
+ *  list; the caller checks marketsPayloadList() first and treats an empty list as unavailable. */
 export function parseSurplusMarkets(json) {
-  const list = Array.isArray(json?.markets) ? json.markets : Array.isArray(json) ? json : [];
+  const list = marketsPayloadList(json) ?? [];
   const out = [];
   const usd = (micro) => {
     const n = num(micro);
@@ -421,6 +431,36 @@ export function parseSurplusMarkets(json) {
     });
   }
   return out;
+}
+
+/** Split a Surplus /api/markets read into the part that can be compared with the other sources
+ *  (markets_ok, a non-empty list) and the part that only depends on /v1/prices.
+ *
+ *  WHY: a failed or empty /api/markets read used to empty the spot asks while the rows were still
+ *  built, so the gap and "cheapest place" numbers were computed over a smaller set of offers than a
+ *  good read gives (median gap 51% instead of 66% on 2026-12-28). That is a data artifact, not a
+ *  price move. So a read where the spot market did not answer gets its own board: rows with the
+ *  spot asks, spot-derived cheapest/gap (where the spot ask was the cheapest offer) and the Surplus
+ *  spot columns left out. `buildBoard` runs buildRows() twice on one read — with and without — so
+ *  the page, /api/stats, the snapshot and the stored index all use the same markets availability.
+ *
+ *  `spotRead` = { markets_ok, markets: [] | null, prices: [] | null, markets_error?, prices_error?,
+ *  markets_stale?, markets_read_at? }. Returns { full, priced, markets_ok, note }. */
+export function splitSpotRead(surplus, buildFn) {
+  const sp = surplus ?? {};
+  const pricesOk = sp.prices_ok !== false && Array.isArray(sp.prices) && sp.prices.length > 0;
+  const marketsOk = sp.markets_ok === true && Array.isArray(sp.markets) && sp.markets.length > 0;
+  const prices = pricesOk ? sp.prices : [];
+  const markets = marketsOk ? sp.markets : [];
+  const full = buildFn(prices, markets);
+  const priced = marketsOk ? full : buildFn(prices, []);
+  let note = null;
+  if (!marketsOk) {
+    note = sp.markets_error
+      ? `the Surplus live spot read did not answer (${String(sp.markets_error).slice(0, 80)}); spot asks are left out of cheapest and gap so the numbers match the sources that did answer`
+      : 'no Surplus live spot market was read; spot asks are left out of cheapest and gap so the numbers match the sources that did answer';
+  }
+  return { full, priced, markets_ok: marketsOk, prices_ok: pricesOk, note };
 }
 
 /** A row's prices are all 0: a free listing, shown in its own section and kept out of cheapest/gap. */
@@ -635,9 +675,42 @@ export function makeSnapshot(board, day) {
     })),
     diem: board.diem && !board.diem.unavailable ? { supply: board.diem.supply, staked: board.diem.staked, share_pct: board.diem.share_pct } : null,
     antseed: board.antseed?.ok ? { sellers: board.antseed.sellers ?? null, settled_24h_usd: board.antseed.settled_24h_usd ?? null, models: board.antseed.models_matched ?? null } : null,
-    surplus: board.surplus?.ok ? { markets: board.surplus.markets ?? null, reference_models: board.surplus.reference_models ?? null } : null,
+    // the Surplus part of the day: whether the live spot read answered (spot_ok), how many markets it
+    // carried and how many board rows got a spot ask. A failed spot read is spot_ok:false and a null
+    // markets count, never 0 — a day without the spot market is not a day of missing price moves.
+    surplus: board.surplus && (board.surplus.ok || board.surplus.prices_ok || board.surplus.markets_ok || board.surplus.markets_stale)
+      ? {
+        markets: board.surplus.markets_ok === true ? (board.surplus.markets ?? null) : null,
+        reference_models: board.surplus.reference_models ?? null,
+        spot_ok: board.surplus.spot_ok === true,
+        markets_error: board.surplus.markets_ok === true ? null : (board.surplus.markets_error ?? null),
+        markets_stale: board.surplus.markets_stale === true,
+        markets_read_at: board.surplus.markets_read_at ?? null,
+        spot_matched: board.surplus.spot_matched ?? null,
+      }
+      : null,
     counts: board.counts ?? null,
   };
+}
+
+/** Merge a day's stored Surplus snapshot part with a later read of the same day.
+ *  - a day with no surplse part, or one whose spot read failed (spot_ok:false), is replaced by the
+ *    first later read that has the spot market (marked spot_filled_at);
+ *  - a day that already had the spot market keeps its spot_ok/markets; only a missing
+ *    reference_models is filled in.
+ *  Returns { changed, surplus }. Never turns a spot_ok:false into a spot_ok:true without a real read. */
+export function mergeSurplusSnapshots(prev, cur, at = null) {
+  if (!cur) return { changed: false, surplus: prev ?? null };
+  if (!prev) return { changed: true, surplus: cur };
+  const prevSpotOk = prev.spot_ok !== false && prev.markets !== null && prev.markets !== undefined;
+  const curSpotOk = cur.spot_ok !== false && cur.markets !== null && cur.markets !== undefined;
+  if (!prevSpotOk && curSpotOk) {
+    return { changed: true, surplus: { ...cur, spot_filled_at: at } };
+  }
+  if ((prev.reference_models === null || prev.reference_models === undefined) && cur.reference_models !== null && cur.reference_models !== undefined) {
+    return { changed: true, surplus: { ...prev, reference_models: cur.reference_models } };
+  }
+  return { changed: false, surplus: prev };
 }
 
 const pairOf = (arr) => (Array.isArray(arr) && arr.length === 2 ? { input: arr[0], output: arr[1] } : null);
@@ -655,6 +728,17 @@ export function diffSnapshots(prev, cur) {
   const prices = [];
   const added = [];
   const removed = [];
+  // Did each side of the diff have the live Surplus spot market at all? A side whose spot read
+  // failed has no spot asks, so its missing asks are NOT a removal and its nulls are NOT a price
+  // move: price moves on the spot column are only compared when both sides read it.
+  const curHasSpot = cur.surplus != null && cur.surplus.spot_ok !== false;
+  const prevHasSpot = prev.surplus != null && prev.surplus.spot_ok !== false;
+  const spotBoth = curHasSpot && prevHasSpot;
+  const curMarkets = cur.surplus && cur.surplus.markets !== null && cur.surplus.markets !== undefined ? cur.surplus.markets : null;
+  const prevMarkets = prev.surplus && prev.surplus.markets !== null && prev.surplus.markets !== undefined ? prev.surplus.markets : null;
+  // one side read fewer spot markets than the other: the missing asks cannot be told apart from a
+  // shrinking market, so they are flagged in the diff, never reported as removals
+  const spotCoverage = (curMarkets !== null && prevMarkets !== null && curMarkets !== prevMarkets) || (!curHasSpot && prevHasSpot) || (curHasSpot && !prevHasSpot);
   for (const r of curRows) {
     const p = prevByKey.get(r.k);
     if (!p) {
@@ -664,6 +748,18 @@ export function diffSnapshots(prev, cur) {
     for (const [src, pk, ck] of [['venice', 'v', 'v'], ['openrouter', 'o', 'o'], ['antseed', 'a', 'a'], ['surplus', 'x', 'x']]) {
       const a = pairOf(p[pk]);
       const b = pairOf(r[ck]);
+      if (src === 'surplus') {
+        if (!spotBoth) continue;
+        if (!a && b) {
+          // a new spot ask on an existing model is a new listing only when both sides read the market
+          if (!spotCoverage) added.push(`${r.s} (surplus)`);
+          continue;
+        }
+        if (a && !b) {
+          if (!spotCoverage) removed.push(`${r.s} (surplus)`);
+          continue;
+        }
+      }
       if (!a && b) {
         if (src !== 'venice') added.push(`${r.s} (${src})`);
         continue;
@@ -705,7 +801,22 @@ export function diffSnapshots(prev, cur) {
   prices.sort((a, b) => Math.abs(b.pct ?? 0) - Math.abs(a.pct ?? 0) || a.slug.localeCompare(b.slug));
   added.sort();
   removed.sort();
-  return { prices, added, removed, diem, antseed, counts: cur.counts ?? null, against_day: prev.day ?? null };
+  // surplus: did the spot market answer on each side, and was the same number of markets read on both?
+  // spot_compared:false means the spot column was left out of the diff (a side failed to read it).
+  const surplus = (cur.surplus || prev.surplus)
+    ? {
+      spot_ok: curHasSpot,
+      against_spot_ok: prevHasSpot,
+      markets: curMarkets,
+      markets_from: prevMarkets,
+      spot_compared: spotBoth,
+      coverage_mismatch: spotCoverage,
+      note: spotBoth
+        ? (spotCoverage ? 'the number of Surplus spot markets read differs between the two days, so a missing spot ask is not reported as a removal' : null)
+        : (prevHasSpot ? 'the Surplus live spot read did not answer today: the spot column is left out of this diff, never reported as price moves' : 'the Surplus live spot read did not answer on the earlier day: the spot column is left out of this diff'),
+    }
+    : null;
+  return { prices, added, removed, diem, antseed, surplus, counts: cur.counts ?? null, against_day: prev.day ?? null };
 }
 
 /** Price series for one model from stored snapshots, oldest first. */
@@ -1040,6 +1151,10 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - Surplus Intelligence /api/markets values are micro-dollars per 1M tokens: divided by 1e6 here. Its spot ask is a live spot market that varies per offer.
 - DIEM is shown as supply and staked counts only (Base ERC-20 totalSupply/totalStaked), never a price.
 - A failed read is null and shown as "unavailable", never 0. A missing price is "—".
+- Surplus live spot (/api/markets) is read with up to 2 retries and a short backoff, and kept as the last good read in D1 (markets_stale:true + markets_read_at when served from it). When no spot read is available at all, every Surplus spot column is empty (never 0), \`surplus.markets_ok\` is false with \`surplus.markets_error\`, and the spot ask is left out of "cheapest place" and "% gap" on that read — the same markets availability is used by the board, /api/stats, the daily snapshot and the stored index. A day whose spot read failed is marked \`spot_ok:false\` (partial): its index row carries no gap/cheapest price from a spot-less read, and a later read that day that does get the spot market fills the row in once.
+- The daily snapshot reports whether the spot market was included: \`surplus.spot_ok\`, \`surplus.markets\`, \`surplus.spot_matched\`.
+- v7 — a failed Surplus live spot read (/api/markets) is never a 0: \`surplus.markets_ok:false\`, \`markets:null\`, \`spot_matched:null\`, \`spot_stats.markets:null\`, \`spot_stats.spot_models:null\`, and /api/health reports \`surplus_markets:"unavailable"\` with \`surplus_markets_count:null\`. When D1 holds a last good spot read it is served instead, marked \`surplus.markets_stale:true\` with \`markets_read_at\`, and /api/health says \`surplus_markets:"stale (last good read)"\`. Spot asks are left out of cheapest and gap in the same read, so gap/matched/cheapest/source-wins are never computed over a smaller set of offers.
+- The daily index row is written only by a read that had the live spot market (\`spot_ok:true\`); a spot-less read writes no row, and index.today then serves the stored row (\`gap_source:"stored"\`) or, if nothing is stored yet, the partial live read (\`spot_ok:false\`, \`surplus_markets:null\`, \`surplus_spot_matched:null\`). \`gap_source\` is one of \`live\`, \`merged\` (a missing part filled into the stored row) or \`stored\`. Rows stored before v7 have \`spot_ok:null\` (unknown, never false).
 - Free listings (every price 0, e.g. an AntSeed free seller) are kept in their own section and never win cheapest or gap. /api/prices puts them in \`free_rows\` and keeps \`rows\` priced only; /api/board returns every row in \`rows\` with \`free: true\` flagged, plus \`free_rows\`.
 - ?fresh=1 on any GET bypasses the 10-minute cache. Snapshots are one row per UTC day, written on the first request of the day.
 
@@ -1057,7 +1172,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/api/antseed — AntSeed network summary
 - ${base}/api/surplus — Surplus Intelligence read status (reference models, markets, matched)
 - ${base}/api/board — everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks)
-- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), gap_histogram (matched priced models by gap bucket: >=99%, 90-99%, 75-90%, 50-75%, <50%), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend (diem.trend.days), AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list), top sellers by revenue with their share, antseed.concentration (top-1/top-3/top-10 share of 24h settled volume, organic and TEE seller counts, sellers read), Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers), surplus.spot_stats (median live_discount_pct across matched models, median sellers per spot market, markets count, top discounts), and index: the daily inference price index stored once per UTC day in D1 table price_index — index.today (the live read merged with the stored row), index.yesterday (the last earlier stored day, or null), index.delta (signed change vs yesterday, null when either side is missing: against_day, median_gap_pct, avg_gap_pct, matched, free_rows, cheapest_blend_usd, median_cheapest_usd, diem_staked, source_wins), index.history (up to 60 stored days, oldest first), index.days, index.from_day, index.to_day, index.stored_today. Each index row: day, median_gap_pct, avg_gap_pct (cheapest vs priciest source across matched models), matched (matched priced models), free_rows (free listings kept apart), source_wins = { venice, openrouter, antseed, surplus, total } (how often each source was cheapest for a matched model), cheapest_blend_usd (lowest blended price on the board), median_cheapest_usd (median of each matched model's cheapest blend), diem_staked (counts only), total_models = { venice, openrouter, antseed, surplus, surplus_markets, free_rows } (models priced per source)
+- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), gap_histogram (matched priced models by gap bucket: >=99%, 90-99%, 75-90%, 50-75%, <50%), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend (diem.trend.days), AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list), top sellers by revenue with their share, antseed.concentration (top-1/top-3/top-10 share of 24h settled volume, organic and TEE seller counts, sellers read), Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers), surplus.spot_stats (median live_discount_pct across matched models, median sellers per spot market, markets count, top discounts), and index: the daily inference price index stored once per UTC day in D1 table price_index — index.today (the live read merged with the stored row), index.yesterday (the last earlier stored day, or null), index.delta (signed change vs yesterday, null when either side is missing: against_day, median_gap_pct, avg_gap_pct, matched, free_rows, cheapest_blend_usd, median_cheapest_usd, diem_staked, source_wins), index.history (up to 60 stored days, oldest first), index.days, index.from_day, index.to_day, index.stored_today, index.gap_source (live | merged | stored: where today's numbers came from). Each index row: day, median_gap_pct, avg_gap_pct (cheapest vs priciest source across matched models), matched (matched priced models), free_rows (free listings kept apart), source_wins = { venice, openrouter, antseed, surplus, total } (how often each source was cheapest for a matched model), cheapest_blend_usd (lowest blended price on the board), median_cheapest_usd (median of each matched model's cheapest blend), diem_staked (counts only), total_models = { venice, openrouter, antseed, surplus, surplus_markets, free_rows } (models priced per source), spot_ok (true when the Surplus live spot market was included in this row), surplus_markets (spot markets read, null when the spot read failed), surplus_spot_matched (matched board rows with a spot ask), partial (true when the spot read failed and the row was written from a spot-less read). index.today and index.delta carry spot_ok, surplus_markets, surplus_spot_matched and partial; index.delta.spread_ok is false when the two days did not both include the spot market, in which case the gap/matched/cheapest deltas are null rather than a false price move
 - ${base}/api/sellers?n=10 — AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume
 - ${base}/api/gaps?n=8 — biggest % gaps between the cheapest and priciest priced source, with avg/median gap
 - ${base}/api/movers?n=12 — biggest movers since yesterday: the largest price change per 1M tokens on any source (input and output separately) against the last stored UTC day snapshot, with from, to, delta_usd, pct and dir (up/down)

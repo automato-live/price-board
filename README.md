@@ -1,6 +1,45 @@
-# price-board v6 — live inference prices, a daily price index, biggest movers, an inference-statistics page and embeddable badges
+# price-board v7 — live inference prices, a daily price index, biggest movers, an inference-statistics page and embeddable badges
 
-## What's new in v6
+## What's new in v7 — data integrity: a failed Surplus spot read is never a 0
+
+The Surplus Intelligence live spot read (`GET api.surplusintelligence.ai/api/markets`) fails
+intermittently (empty or unreadable body, or an HTTP error). A failed spot read used to be silent
+and wrong: the spot table lost its columns and the counts fell to 0.
+
+- **A failed spot read is unavailable, never 0.** `surplus.markets_ok:false`, `surplus.markets:null`,
+  `surplus.spot_matched:null`, `counts.surplus_markets:null`, `surplus.stats:null`, and in
+  `/api/stats` `surplus.spot_stats.markets:null`, `spot_models:null`, `matched_models:null`,
+  `available:false`. `/api/health` reports `surplus_markets:"unavailable"`,
+  `surplus_markets_count:null`, `surplus_spot_matched:null` and `spot_pricing:"without spot (spot
+  asks left out of cheapest and gap)"`. `/stats` renders the spot section as **unavailable**
+  (`sp.ok && sp.markets_ok`, not just the reference matrix), and `/card/surplus.svg` says the live
+  spot read failed instead of drawing 0 markets.
+- **The last good read is kept.** The last good `/api/markets` payload is stored in D1 table
+  `surplus_markets_last` and served when a live read fails, marked `surplus.markets_stale:true`
+  with `markets_read_at` and `markets_from:"last good read from D1"`; `/api/health` then says
+  `surplus_markets:"stale (last good read)"` and shows that read's count. The failed live read is
+  still recorded in `errors.surplus_markets`. Same pattern as the DIEM last-good read.
+- **Spot asks are left out of cheapest and gap in the same read** (`splitSpotRead`): the board is
+  built twice from one Surplus read, so a spot-less read never computes gap / matched / source wins
+  over a smaller set of offers.
+- **The daily index row is written only by a read that had the spot market** (`spot_ok:true`). A
+  spot-less read writes no row; `index.today` then serves the stored row (`gap_source:"stored"`) or,
+  when nothing is stored yet, the partial live read (`spot_ok:false`, `surplus_markets:null`,
+  `surplus_spot_matched:null`, `partial:true`). `index.gap_source` is `live`, `merged` (a missing
+  part filled into the stored row) or `stored`. A row written before v7 has `spot_ok:null` (unknown,
+  never false) and is never stamped false by a spot-less read.
+- **The v7 spot columns are migrated on an older `price_index` table** (`spot_ok`,
+  `surplus_markets`, `surplus_spot_matched`): `withSpotCols` adds them with `ALTER TABLE ADD COLUMN`
+  once per isolate, probes the table, and retries with the v6 column list if the table cannot be
+  altered — so the day still stores its row (spot columns null) instead of failing.
+  `loadPriceIndex` and `storePriceIndex` both go through it with the v6 fallback.
+- Tests: a column-aware in-memory D1 (an unknown column throws `no such column`, `ALTER TABLE`
+  adds one) so the migration is exercised; regression tests for a failing Surplus spot read (with
+  and without a last good read), the pre-v7 table migration, and the v6 fallback; the same three
+  checks in `npm run smoke`.
+
+
+## What was new in v6
 
 - **Daily inference price index** — one row per UTC day in D1 table
   `price_index(day PRIMARY KEY, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins,
@@ -347,12 +386,12 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   text fit right-edge rule (1144 with the date, 1150 without) and `scripts/render-card.mjs` (13),
   including the index card render from `tools/card-index-today.json` and the root
   `card-index-today.png` byte for byte.
-- `test/worker.test.mjs` — every route against stubbed upstreams and an in-memory D1, incl. all nine
+- `test/worker.test.mjs` — every route against stubbed upstreams and a column-aware in-memory D1, incl. all nine
   `/card/<name>.svg` and `/card/<name>.png` routes, `?slug=` on the spread card, unknown slug 404,
   every PNG inflated with Node's zlib, plus `/stats`, both badge routes, the extended `/api/stats`
   fields, the model-page badge snippets, the daily DIEM snapshot fill-in and honest failed reads,
   the v6 daily index, movers, sitemap, and the index card rendering today's row instead of its
-  empty state (44).
+  empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (49).
 - `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states (11).
 - `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
   route answers 200 and the v2/v3/v4/v5 markers are in the bodies (SVG chart, Atom entries, alerts,

@@ -193,6 +193,41 @@ export function diemTrend(snapshots, current = null) {
   };
 }
 
+/** Surplus spot coverage by UTC day from stored snapshots (days tracked, how many had the live spot
+ *  market read, the last day it failed). Spot is a full-day-partial flag: a day with spot_ok:false
+ *  is listed, never counted as a day of zero markets. */
+export function surplusTrend(snapshots, current = null) {
+  const byDay = new Map();
+  for (const s of snapshots ?? []) {
+    const sp = s?.surplus;
+    if (!s?.day || !sp) continue;
+    byDay.set(s.day, {
+      day: s.day,
+      spot_ok: sp.spot_ok !== false,
+      markets: sp.markets ?? null,
+      spot_matched: sp.spot_matched ?? null,
+    });
+  }
+  const today = current?.fetched_at ? String(current.fetched_at).slice(0, 10) : null;
+  if (today && current && !byDay.has(today)) {
+    byDay.set(today, {
+      day: today,
+      spot_ok: current.spot_ok === true,
+      markets: current.spot_ok === true ? current.markets ?? null : null,
+      spot_matched: current.spot_ok === true ? current.spot_matched ?? null : null,
+    });
+  }
+  const days = [...byDay.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+  const failed = days.filter((d) => d.spot_ok === false);
+  return {
+    days,
+    points: days.length,
+    spot_ok_days: days.filter((d) => d.spot_ok === true).length,
+    spot_failed_days: failed.map((d) => d.day),
+    last_failed_day: failed.length ? failed[failed.length - 1].day : null,
+  };
+}
+
 /** AntSeed network totals by UTC day from stored snapshots (sellers, settled 24h), today appended. */
 export function antseedTrend(snapshots, current = null) {
   const byDay = new Map();
@@ -455,6 +490,7 @@ export function inferenceStats(board, { snaps = null } = {}) {
   const matched = paid.filter((r) => r && r.matched && r.cheapest && r.cheapest.blend !== null);
   const dTrend = diemTrend(snaps ?? [], diem);
   const aTrend = antseedTrend(snaps ?? [], ant);
+  const spTrend = surplusTrend(snaps ?? [], sp);
   const summary = ant.summary ?? null;
   const sellerTotal = ant.top_sellers?.total ?? null;
   const topSellers = antseedTopSellers(ant.top_sellers?.sellers ?? [], summary?.settled_24h_usd ?? num(ant.settled_24h_usd), 10);
@@ -466,9 +502,19 @@ export function inferenceStats(board, { snaps = null } = {}) {
     summary?.settled_24h_usd ?? num(ant.settled_24h_usd),
     { read: sellerTotal },
   );
-  const spAgg = sp.ok === true && sp.stats && typeof sp.stats === 'object' ? { ...sp.stats } : {};
-  if (sp.ok === true && sp.markets !== null && sp.markets !== undefined) spAgg.markets = sp.markets;
-  const spot = surplusSpotStats(rows, spAgg);
+  // spot aggregates come only from a board read that had the spot market: a failed spot read must
+  // not look like a spot market with 0 markets (the row-level numbers are built the same way)
+  const spotOk = sp.markets_ok === true;
+  const spAgg = spotOk && sp.stats && typeof sp.stats === 'object' ? { ...sp.stats } : {};
+  if (spotOk && sp.markets !== null && sp.markets !== undefined) spAgg.markets = sp.markets;
+  const spot = surplusSpotStats(rows, spotOk ? spAgg : null);
+  // a failed spot read is not a spot market with 0 asks: every spot count is null, never 0
+  spot.available = spotOk;
+  if (!spotOk) {
+    spot.matched_models = null;
+    spot.spot_models = null;
+    spot.models_with_discount = null;
+  }
   return {
     fetched_at: board?.fetched_at ?? null,
     day: board?.fetched_at ? String(board.fetched_at).slice(0, 10) : null,
@@ -517,11 +563,18 @@ export function inferenceStats(board, { snaps = null } = {}) {
       ok: sp.ok === true,
       error: sp.ok ? null : sp.error ?? 'no answer',
       reference_models: sp.ok ? sp.reference_models ?? null : null,
-      markets: sp.ok ? sp.markets ?? null : null,
+      // the live spot market (/api/markets): null when that read failed or was empty — never 0
+      markets: sp.markets_ok === true ? sp.markets ?? null : null,
+      markets_ok: sp.markets_ok === true,
+      markets_error: sp.markets_ok === true ? null : sp.markets_error ?? 'no spot market was read',
+      markets_stale: sp.markets_stale === true,
+      markets_read_at: sp.markets_read_at ?? null,
+      pricing_ok: sp.pricing_ok === true,
       models_matched: sp.ok ? sp.models_matched ?? null : null,
       spot_matched: sp.ok ? sp.spot_matched ?? null : null,
-      stats: sp.ok ? sp.stats ?? null : null,
+      stats: sp.markets_ok === true ? sp.stats ?? null : null,
       spot_stats: spot,
+      trend: spTrend,
     },
   };
 }
@@ -556,6 +609,11 @@ export function priceIndex(board, day = null) {
   const medGap = median(gaps);
   const avgGap = gaps.length ? gaps.reduce((a, b) => a + b, 0) / gaps.length : null;
   const medCheap = median(blends);
+  // Did this board read include the Surplus live spot market? A read without it has a different
+  // gap/cheapest/source-wins set than a read with it, so the row says so (spot_ok) and is partial.
+  const sp = board?.surplus ?? {};
+  const spotOk = sp.markets_ok === true;
+  const spotMatched = rows.filter((r) => r && r.surplus && r.surplus.spot).length;
   return {
     day: d,
     median_gap_pct: medGap === null ? null : round(medGap, 1),
@@ -572,25 +630,70 @@ export function priceIndex(board, day = null) {
     cheapest_blend_usd: blends.length ? round(Math.min(...blends), 4) : null,
     median_cheapest_usd: medCheap === null ? null : round(medCheap, 4),
     diem_staked: diemStaked,
+    spot_ok: spotOk,
+    surplus_markets: spotOk ? (sp.markets ?? null) : null,
+    surplus_spot_matched: spotOk ? spotMatched : null,
+    partial: !spotOk,
     total_models: {
       venice: n(c.venice_text_priced, rows.length),
       openrouter: n(c.openrouter_priced, countRows('openrouter')),
       antseed: n(c.antseed_models, countRows('antseed')),
       surplus: n(c.surplus_reference_models, countRows('surplus')),
-      surplus_markets: n(c.surplus_markets, null),
+      surplus_markets: spotOk ? n(c.surplus_markets, null) : null,
       free_rows: free,
     },
   };
 }
 
 /** One index row per UTC day, never rewritten — except to fill in a part the first read of the day
- *  could not read (a source or the DIEM read that was down). A value already stored stays. */
+ *  could not read (a source or the DIEM read that was down). A value already stored stays.
+ *
+ *  v7 — the Surplus live spot market: a row is written only by a read that had the spot market
+ *  (spot_ok:true); a spot-less read never writes the row at all (storePriceIndex refuses it) and
+ *  never changes numbers here. A row written before the spot fields existed, or one marked partial
+ *  (spot_ok:false), is completed in place by the first read of the day that does have the spot
+ *  market: its gap/cheapest/source-wins become that read's values, and spot_ok becomes true. A row
+ *  that already has spot_ok:true is final: only a still-missing DIEM read is filled in. */
 export function mergePriceIndex(existing, fresh) {
   if (!existing) return { changed: Boolean(fresh), row: fresh ? { ...fresh } : null };
   const row = { ...existing, source_wins: { ...(existing.source_wins ?? {}) }, total_models: { ...(existing.total_models ?? {}) } };
   if (!fresh) return { changed: false, row };
   let changed = false;
-  for (const k of ['median_gap_pct', 'avg_gap_pct', 'free_rows', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'matched']) {
+  const freshSpot = fresh.spot_ok === true;
+  const existingSpot = existing.spot_ok === true;
+  const existingUnknownSpot = existing.spot_ok === null || existing.spot_ok === undefined;
+  const NUM_KEYS = ['median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked'];
+  const sameJson = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  if (freshSpot && !existingSpot) {
+    // complete a partial (or pre-v7) row: the first read of the day that has the spot market wins
+    for (const k of NUM_KEYS) {
+      const nv = fresh[k];
+      if (nv === null || nv === undefined) continue;
+      if (row[k] !== nv) { row[k] = nv; changed = true; }
+    }
+    const fw = fresh.source_wins ?? null;
+    if (fw && Number(fw.total) > 0 && !sameJson(row.source_wins, fw)) { row.source_wins = { ...fw }; changed = true; }
+    const ft = fresh.total_models ?? {};
+    for (const k of Object.keys(ft)) {
+      const nv = ft[k];
+      if (nv === null || nv === undefined) continue;
+      if (row.total_models[k] !== nv) { row.total_models[k] = nv; changed = true; }
+    }
+    if (row.spot_ok !== true) { row.spot_ok = true; changed = true; }
+    if (row.surplus_markets !== (fresh.surplus_markets ?? null)) { row.surplus_markets = fresh.surplus_markets ?? null; changed = true; }
+    if (row.surplus_spot_matched !== (fresh.surplus_spot_matched ?? null)) { row.surplus_spot_matched = fresh.surplus_spot_matched ?? null; changed = true; }
+    return { changed, row };
+  }
+  if (!freshSpot) {
+    // a spot-less read never touches a row that had the spot market: only a missing DIEM read is
+    // filled in (DIEM is independent of the spot market). A row written before v7 (spot_ok null,
+    // unknown) keeps its numbers and stays unknown: a spot-less read is not evidence that the day
+    // itself was missing the spot market, so it is never stamped spot_ok:false here.
+    if ((row.diem_staked === null || row.diem_staked === undefined) && fresh.diem_staked !== null && fresh.diem_staked !== undefined) { row.diem_staked = fresh.diem_staked; changed = true; }
+    return { changed, row };
+  }
+  // both have the spot market: fill in only what is still missing, never change a stored value
+  for (const k of NUM_KEYS) {
     const cur = row[k];
     const nv = fresh[k];
     if (nv === null || nv === undefined) continue;
@@ -611,7 +714,7 @@ export function mergePriceIndex(existing, fresh) {
     const nv = ft[k];
     if (nv === null || nv === undefined) continue;
     const cur = row.total_models[k];
-    if (cur === null || cur === undefined || Number(nv) > Number(cur)) {
+    if (cur === null || cur === undefined) {
       row.total_models[k] = nv;
       changed = true;
     }
@@ -619,7 +722,11 @@ export function mergePriceIndex(existing, fresh) {
   return { changed, row };
 }
 
-/** Day-over-day change of the index: signed differences, null when either side is missing. */
+/** Day-over-day change of the index: signed differences, null when either side is missing.
+ *  A day whose Surplus spot read failed (spot_ok:false, partial) is not comparable with a day that
+ *  had the spot market: its gap/matched/cheapest/source-wins numbers were computed over a smaller
+ *  set of offers, so those deltas are null (never a price move), and the flags say why. DIEM staked
+ *  is independent of the spot read and still gets its delta. */
 export function indexDelta(today, yesterday) {
   if (!today || !yesterday) return null;
   const diff = (k, d) => {
@@ -629,20 +736,32 @@ export function indexDelta(today, yesterday) {
     if (!Number.isFinite(Number(a)) || !Number.isFinite(Number(b))) return null;
     return round(Number(a) - Number(b), d);
   };
+  const spotToday = today.spot_ok !== false;
+  const spotYesterday = yesterday.spot_ok !== false;
+  const spreadOk = spotToday && spotYesterday;
   const wins = {};
   for (const s of ['venice', 'openrouter', 'antseed', 'surplus', 'total']) {
     const a = today.source_wins?.[s];
     const b = yesterday.source_wins?.[s];
-    wins[s] = typeof a === 'number' && typeof b === 'number' ? a - b : null;
+    wins[s] = spreadOk && typeof a === 'number' && typeof b === 'number' ? a - b : null;
   }
+  const spreadDiff = (k, d) => (spreadOk ? diff(k, d) : null);
   return {
     against_day: yesterday.day ?? null,
-    median_gap_pct: diff('median_gap_pct', 1),
-    avg_gap_pct: diff('avg_gap_pct', 1),
-    matched: diff('matched', 0),
+    spot_ok: spotToday,
+    against_spot_ok: spotYesterday,
+    surplus_markets: today.surplus_markets ?? null,
+    surplus_markets_from: yesterday.surplus_markets ?? null,
+    surplus_spot_matched: today.surplus_spot_matched ?? null,
+    partial: today.partial === true || !spreadOk,
+    spread_ok: spreadOk,
+    spread_note: spreadOk ? null : 'the Surplus live spot read was missing on one of the two days, so gap, matched, cheapest and cheapest-source changes are not shown',
+    median_gap_pct: spreadDiff('median_gap_pct', 1),
+    avg_gap_pct: spreadDiff('avg_gap_pct', 1),
+    matched: spreadDiff('matched', 0),
     free_rows: diff('free_rows', 0),
-    cheapest_blend_usd: diff('cheapest_blend_usd', 4),
-    median_cheapest_usd: diff('median_cheapest_usd', 4),
+    cheapest_blend_usd: spreadDiff('cheapest_blend_usd', 4),
+    median_cheapest_usd: spreadDiff('median_cheapest_usd', 4),
     diem_staked: diff('diem_staked', 2),
     source_wins: wins,
   };

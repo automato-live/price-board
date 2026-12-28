@@ -1,6 +1,6 @@
 {
   "name": "price-board",
-  "version": "6.0.0",
+  "version": "7.0.0",
   "private": true,
   "type": "module",
   "description": "Live inference price board: Venice vs OpenRouter vs AntSeed vs Surplus Intelligence in USD per 1M tokens, with a daily inference price index stored per UTC day (median gap, matched models, source wins, cheapest prices, DIEM staked, per-source counts) and an index-vs-yesterday delta, biggest movers since yesterday, on-chain inference stats (AntSeed sellers, concentrations and volumes, DIEM staked share and trend, biggest price gaps, gap histogram, cheapest to run), a server-rendered /stats page with inline SVG charts and a sitemap.xml, embeddable /badge/site.svg and /badge/<slug>.svg badges, daily snapshots, sparklines, stat cards at /card/<name>.svg and /card/<name>.png (pure-JS PNG rasterizer + encoder, no image model), a spread card per model, per-model pages with history charts, an Atom feed, a watchlist API and a JSON API for agents.",

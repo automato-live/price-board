@@ -77,14 +77,27 @@ const ANTSEED_SELLERS = {
 const DIEM_SUPPLY_HEX = '0x' + (37694506118353310000000n).toString(16);
 const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
 
-// in-memory D1 with just the statements the worker runs
-// (snapshots, price_index, diem_last). price_index rows keep the same column order as the worker's SQL.
-const IDX_COLS = ['day', 'median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'source_wins', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'total_models', 'created_at', 'updated_at'];
-function fakeD1() {
+// in-memory D1 with just the statements the worker runs (snapshots, price_index, diem_last).
+// The price_index table is column-aware like real D1: a statement that names a column the table
+// does not have throws "no such column: <col>" (so the v7 spot-column migration is exercised),
+// ALTER TABLE ADD COLUMN adds a column (or fails when the fake is told it cannot alter), and a
+// SELECT returns the named columns only, with null for a column a stored row never set.
+const IDX_V6_COLS = ['day', 'median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'source_wins', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'total_models', 'created_at', 'updated_at'];
+const IDX_SPOT_COLS = ['spot_ok', 'surplus_markets', 'surplus_spot_matched'];
+const IDX_COLS = [...IDX_V6_COLS, ...IDX_SPOT_COLS];
+function fakeD1(opts = {}) {
   const rows = new Map();
   const index = new Map();
   let diemLast = null;
+  let surplusLast = null;
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
+  const alters = []; // every ALTER TABLE on price_index
+  // the table's columns: v7 by default, or a v6 table from before the spot columns existed
+  const indexCols = new Set(opts.indexSchema === 'v6' ? IDX_V6_COLS : IDX_COLS);
+  const sqlError = (msg) => { const e = new Error(msg); e.message = msg; throw e; };
+  const checkCols = (cols) => { for (const c of cols) if (!indexCols.has(c)) sqlError(`no such column: ${c}`); };
+  const project = (r, cols) => { const o = {}; for (const c of cols) o[c] = r[c] === undefined ? null : r[c]; return o; };
+  const listCols = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
   const stmt = (sql) => {
     let args = [];
     const s = {
@@ -92,8 +105,13 @@ function fakeD1() {
       async first() {
         if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
         if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
-        if (/SELECT .* FROM price_index WHERE day = \?/.test(sql)) return index.has(args[0]) ? { ...index.get(args[0]) } : null;
+        if (/^SELECT (.+) FROM price_index WHERE day = \?$/.test(sql)) {
+          const cols = listCols(sql.match(/^SELECT (.+) FROM price_index/)[1]);
+          checkCols(cols);
+          return index.has(args[0]) ? project(index.get(args[0]), cols) : null;
+        }
         if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
+        if (/SELECT json, markets, read_at FROM surplus_markets_last/.test(sql)) return surplusLast;
         return null;
       },
       async all() {
@@ -101,9 +119,12 @@ function fakeD1() {
           const list = [...rows.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
           return { results: list.map((r) => ({ day: r.day, json: r.json })) };
         }
-        if (/SELECT .* FROM price_index ORDER BY day DESC LIMIT \?/.test(sql)) {
-          const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
-          return { results: list.map((r) => ({ ...r })) };
+        if (/^SELECT (.+) FROM price_index( ORDER BY day DESC LIMIT \?)?$/.test(sql)) {
+          const cols = listCols(sql.match(/^SELECT (.+) FROM price_index/)[1]);
+          checkCols(cols);
+          const limit = /LIMIT \?/.test(sql) ? (args[0] ?? 60) : null;
+          const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, limit ?? undefined);
+          return { results: list.map((r) => project(r, cols)) };
         }
         return { results: [] };
       },
@@ -114,26 +135,40 @@ function fakeD1() {
         if (/INSERT OR REPLACE INTO diem_last/.test(sql)) {
           diemLast = { supply: args[0], staked: args[1], share_pct: args[2], read_at: args[3] };
         }
+        if (/INSERT OR REPLACE INTO surplus_markets_last/.test(sql)) {
+          surplusLast = { json: args[0], markets: args[1], read_at: args[2] };
+        }
         if (/UPDATE snapshots SET json = \? WHERE day = \?/.test(sql)) {
           if (rows.has(args[1])) rows.get(args[1]).json = args[0];
         }
-        if (/INSERT OR IGNORE INTO price_index/.test(sql)) {
+        const addCol = /^ALTER TABLE price_index ADD COLUMN (\w+)/.exec(sql);
+        if (addCol) {
+          alters.push(addCol[1]);
+          if (opts.alterFails) sqlError('table price_index cannot be altered');
+          indexCols.add(addCol[1]);
+          return { success: true };
+        }
+        if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
+        const ins = /^INSERT OR IGNORE INTO price_index \((.+)\) VALUES \(/.exec(sql);
+        if (ins) {
+          const cols = listCols(ins[1]);
+          checkCols(cols);
+          if (cols.length !== args.length) sqlError('column count does not match bind count');
           const row = {};
-          IDX_COLS.forEach((c, i) => { row[c] = args[i]; });
+          cols.forEach((c, i) => { row[c] = args[i]; });
           if (!index.has(row.day)) index.set(row.day, row);
           writes.push({ kind: 'insert', day: row.day });
+          return { success: true };
         }
-        if (/UPDATE price_index SET median_gap_pct = \?/.test(sql)) {
-          // SET median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd,
-          //     median_cheapest_usd, diem_staked, total_models, updated_at ... WHERE day = ?
+        const upd = /^UPDATE price_index SET (.+) WHERE day = \?$/.exec(sql);
+        if (upd) {
+          const setCols = upd[1].split(',').map((x) => x.trim().replace(/ = \?$/, ''));
+          checkCols(setCols);
           const day = args[args.length - 1];
           const prev = index.get(day);
-          if (prev) {
-            const cols = IDX_COLS.filter((c) => c !== 'day' && c !== 'created_at' && c !== 'updated_at');
-            cols.forEach((c, i) => { prev[c] = args[i]; });
-            prev.updated_at = args[cols.length];
-          }
+          if (prev) setCols.forEach((c, i) => { prev[c] = args[i]; });
           writes.push({ kind: 'update', day });
+          return { success: true };
         }
         return { success: true };
       },
@@ -141,8 +176,9 @@ function fakeD1() {
     return s;
   };
   return {
-    rows, index, writes, prepare: stmt,
+    rows, index, writes, alters, indexCols, prepare: stmt,
     get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; },
+    get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; },
   };
 }
 
@@ -1232,8 +1268,8 @@ await test('v6: an index row first stored with a failed read gets its missing pa
   assert.equal(db.writes.length, 1, 'idempotent: the fill-in happens once');
 });
 
-await test('v6: the index stays honest when DIEM, AntSeed and Surplus fail — null, never 0', async () => {
-  stubFetch({ diemFail: true, antseedFail: true, surplusPricesFail: true, surplusMarketsFail: true });
+await test('v6/v7: the index stays honest when DIEM and AntSeed fail — null, never 0', async () => {
+  stubFetch({ diemFail: true, antseedFail: true });
   const worker = await freshWorker();
   const db = fakeD1();
   const env = { DB: db };
@@ -1243,7 +1279,9 @@ await test('v6: the index stays honest when DIEM, AntSeed and Surplus fail — n
   assert.equal(typeof t.median_gap_pct, 'number', 'the gap still computes from the sources that answered');
   assert.equal(t.total_models.antseed, 0);
   const stored = db.index.get(new Date().toISOString().slice(0, 10));
-  assert.equal(stored.diem_staked, null, 'the stored row keeps the null');
+  assert.equal(stored.diem_staked, null, 'the stored row keeps the null (the Surplus spot read answered, so the day has its row)');
+  assert.equal(stored.spot_ok, 1);
+  assert.equal(Number(stored.surplus_markets), 2);
   const html = await call(worker, env, '/stats');
   assert.equal(html.res.status, 200);
   assert.ok(html.text.includes('Daily price index'));
@@ -1255,6 +1293,42 @@ await test('v6: the index stays honest when DIEM, AntSeed and Surplus fail — n
   const withYesterday = await call(w2, env, '/api/stats');
   assert.equal(withYesterday.body.index.delta.diem_staked, null, 'no delta against a missing DIEM read');
   assert.equal(typeof withYesterday.body.index.delta.median_gap_pct, 'number');
+});
+
+await test('v7: every source failing (incl. the Surplus spot market) writes no index row and never shows a 0', async () => {
+  stubFetch({ diemFail: true, antseedFail: true, surplusPricesFail: true, surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const { body } = await call(worker, env, '/api/stats');
+  const t = body.index.today;
+  assert.equal(t.diem_staked, null, 'a failed DIEM read is null, never 0');
+  assert.equal(t.spot_ok, false, 'the live spot read failed: the index row is partial');
+  assert.equal(t.surplus_markets, null, 'never 0 markets');
+  assert.equal(t.surplus_spot_matched, null, 'never 0');
+  assert.equal(t.partial, true);
+  assert.equal(body.index.partial, true);
+  assert.equal(db.writes.length, 0, 'a spot-less read writes no index row for the day');
+  assert.equal(db.index.size, 0);
+  // a day stored before v7 (spot_ok null): a spot-less live read keeps the stored numbers, no 0, no overwrite
+  const day = new Date().toISOString().slice(0, 10);
+  db.index.set(day, {
+    day, median_gap_pct: 80, avg_gap_pct: 79, matched: 10, free_rows: 1,
+    source_wins: JSON.stringify({ venice: 0, openrouter: 0, antseed: 6, surplus: 4, total: 10 }),
+    cheapest_blend_usd: 0.01, median_cheapest_usd: 0.4, diem_staked: 29500,
+    total_models: JSON.stringify({ venice: 100, openrouter: 50, antseed: 40, surplus: 30, free_rows: 1 }),
+    created_at: `${day}T00:01:00.000Z`, updated_at: null,
+  });
+  const w2 = await freshWorker();
+  const kept = await call(w2, env, '/api/stats');
+  assert.equal(kept.body.index.today.median_gap_pct, 80, 'the stored day stands against a spot-less read');
+  assert.equal(kept.body.index.today.gap_source, 'stored', 'and says the numbers are the stored row');
+  assert.equal(kept.body.index.today.spot_ok, null, 'a row written before v7 does not know whether the spot market was in it');
+  assert.equal(kept.body.index.today.surplus_markets, null, 'never 0');
+  assert.equal(db.writes.length, 0, 'nothing rewritten');
+  const html = await call(w2, env, '/stats');
+  assert.equal(html.res.status, 200);
+  assert.ok(!/NaN|undefined/.test(html.text));
 });
 
 await test('v6: /api/movers lists the biggest price changes since the last stored snapshot, with both prices and direction', async () => {
@@ -1396,5 +1470,143 @@ await test('v6: /stats renders the daily price index (history chart + vs yesterd
   }
   assert.ok(llms.text.includes('daily price index') && llms.text.includes('/api/stats'));
 });
+
+
+// ── v7: a failing Surplus /api/markets read is unavailable (never 0), keeps the last good read, and
+// the price_index spot columns are migrated on an older table ──
+
+await test('v7: a failing Surplus spot read serves the last good read from D1 marked stale, never 0', async () => {
+  const db = fakeD1();
+  db.surplusLast = { json: JSON.stringify(SURPLUS_MARKETS), markets: SURPLUS_MARKETS.markets.length, read_at: '2026-12-27T22:00:00.000Z' };
+  stubFetch({ surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const env = { DB: db };
+  const { body } = await call(worker, env, '/api/prices');
+  assert.equal(body.surplus.markets_ok, true, 'the last good spot read stands in');
+  assert.equal(body.surplus.markets_stale, true, 'and is marked stale');
+  assert.equal(body.surplus.markets_read_at, '2026-12-27T22:00:00.000Z');
+  assert.equal(body.surplus.markets_from, 'last good read from D1');
+  assert.equal(body.surplus.markets, 2, 'two markets from the last good read, not 0');
+  assert.equal(body.surplus.spot_matched, 1, 'the spot ask is still on the board');
+  assert.ok(body.errors.surplus_markets, 'the failed live read is still reported in errors');
+  assert.equal(body.surplus.markets_error, null, 'no error on the served stale read');
+  const h = await call(worker, env, '/api/health');
+  assert.equal(h.body.surplus_markets, 'stale (last good read)');
+  assert.equal(h.body.surplus_markets_count, 2, 'health shows the count of the last good read, never 0');
+  assert.equal(h.body.surplus_spot_matched, 1);
+  const s = await call(worker, env, '/api/stats');
+  assert.equal(s.body.surplus.markets, 2);
+  assert.equal(s.body.surplus.spot_stats.markets, 2);
+  assert.equal(s.body.index.today.spot_ok, true, 'the day index still gets its row from the last good read');
+});
+
+await test('v7: a failing Surplus spot read with no last good read is unavailable everywhere — null, never 0', async () => {
+  stubFetch({ surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const p = await call(worker, env, '/api/prices');
+  assert.equal(p.body.surplus.ok, true, 'the reference matrix still answered');
+  assert.equal(p.body.surplus.markets_ok, false);
+  assert.equal(p.body.surplus.markets, null, 'null, never 0 markets');
+  assert.equal(p.body.surplus.spot_matched, null, 'null, never 0 spot asks');
+  assert.equal(p.body.counts.surplus_markets, null, 'counts.surplus_markets is null, never 0');
+  assert.equal(p.body.surplus.stats, null);
+  const h = await call(worker, env, '/api/health');
+  assert.equal(h.body.surplus_markets, 'unavailable');
+  assert.equal(h.body.surplus_markets_count, null, 'health never shows 0 markets for a failed read');
+  assert.equal(h.body.surplus_spot_matched, null, 'health never shows 0 spot asks for a failed read');
+  assert.equal(h.body.spot_pricing, 'without spot (spot asks left out of cheapest and gap)');
+  assert.ok(h.body.surplus_markets_error);
+  const s = await call(worker, env, '/api/stats');
+  assert.equal(s.body.surplus.markets, null);
+  assert.equal(s.body.surplus.markets_ok, false);
+  assert.equal(s.body.surplus.spot_stats.markets, null);
+  assert.equal(s.body.surplus.spot_stats.spot_models, null, 'null, never 0 spot asks');
+  assert.equal(s.body.surplus.spot_stats.matched_models, null);
+  assert.equal(s.body.surplus.spot_stats.available, false);
+  assert.equal(s.body.index.today.spot_ok, false);
+  assert.equal(s.body.index.today.surplus_markets, null);
+  assert.equal(s.body.index.today.surplus_spot_matched, null);
+  // /stats renders the spot section as unavailable, never a tile reading 0
+  const page = await call(worker, env, '/stats');
+  assert.equal(page.res.status, 200);
+  assert.ok(!/NaN|undefined/.test(page.text));
+  const spotSection = page.text.slice(page.text.indexOf('Surplus Intelligence spot discounts'));
+  assert.ok(spotSection.includes('unavailable') && spotSection.includes('empty, not zero'));
+  assert.ok(!/>0<\/div>/.test(spotSection.slice(0, 4000)), 'no tile reading 0 in the spot section');
+  // the surplus stat card is unavailable too, not a 0
+  const card = await call(worker, env, '/card/surplus.svg');
+  assert.equal(card.res.status, 200);
+  assert.ok(card.text.includes('unavailable') && card.text.includes('empty, not zero'));
+  assert.ok(!/>0(\.00+)?</.test(card.text));
+  // and no index row is written for the day
+  assert.equal(db.index.size, 0, 'a spot-less read writes no index row');
+});
+
+await test('v7: the spot columns are added to a pre-v7 price_index table, and the day is read and written', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1({ indexSchema: 'v6' });
+  const env = { DB: db };
+  const day = new Date().toISOString().slice(0, 10);
+  // an older day stored before the spot columns existed
+  db.index.set('2026-12-27', {
+    day: '2026-12-27', median_gap_pct: 60, avg_gap_pct: 59, matched: 5, free_rows: 1,
+    source_wins: JSON.stringify({ venice: 0, openrouter: 1, antseed: 3, surplus: 1, total: 5 }),
+    cheapest_blend_usd: 0.02, median_cheapest_usd: 0.5, diem_staked: 29500,
+    total_models: JSON.stringify({ venice: 100, openrouter: 50, antseed: 40, surplus: 30, free_rows: 1 }),
+    created_at: '2026-12-27T00:01:00.000Z', updated_at: null,
+  });
+  assert.equal(db.indexCols.has('spot_ok'), false, 'the table starts without the v7 columns');
+  const { res, body } = await call(worker, env, '/api/stats');
+  assert.equal(res.status, 200);
+  // the ALTERs ran once and the table now has all three v7 columns
+  for (const c of ['spot_ok', 'surplus_markets', 'surplus_spot_matched']) assert.ok(db.indexCols.has(c), `added ${c}`);
+  assert.equal(db.alters.length, 3, 'three ALTER TABLEs, once');
+  // the older row is read back with spot_ok null (unknown), never false and never 0
+  const older = body.index.history.find((r) => r.day === '2026-12-27');
+  assert.equal(older.spot_ok, null, 'a pre-v7 row is unknown, not false');
+  assert.equal(older.surplus_markets, null);
+  assert.equal(older.median_gap_pct, 60, 'its stored numbers are intact');
+  // today's row is written with the spot columns filled in
+  const stored = db.index.get(day);
+  assert.equal(stored.spot_ok, 1);
+  assert.equal(Number(stored.surplus_markets), 2);
+  assert.equal(Number(stored.surplus_spot_matched), 1);
+  assert.equal(body.index.today.spot_ok, true);
+  assert.equal(body.index.today.gap_source, 'live');
+  assert.equal(body.index.partial, false);
+  // a second request does not alter or write again
+  await call(worker, env, '/api/stats');
+  assert.equal(db.alters.length, 3, 'the migration runs once per isolate');
+  assert.equal(db.writes.length, 1, 'one insert for the day, still');
+});
+
+await test('v7: a price_index table that cannot be altered falls back to the v6 columns — the day still stores, spot null', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1({ indexSchema: 'v6', alterFails: true });
+  const env = { DB: db };
+  const day = new Date().toISOString().slice(0, 10);
+  const { res, body } = await call(worker, env, '/api/stats');
+  assert.equal(res.status, 200);
+  // the day row is still written, with the v6 column list
+  const stored = db.index.get(day);
+  assert.ok(stored, 'the day still has its index row');
+  assert.equal(stored.median_gap_pct, body.pricing.median_gap_pct);
+  assert.equal(stored.spot_ok, undefined, 'no spot columns on this table');
+  assert.equal(db.writes.length, 1);
+  assert.equal(db.writes[0].kind, 'insert');
+  // today is served from the live read (it has the spot market), the stored row cannot say
+  assert.equal(body.index.today.spot_ok, true);
+  assert.equal(body.index.today.surplus_markets, 2);
+  assert.equal(body.index.stored_today, true);
+  // history rows come back without spot columns: spot_ok null (unknown), never false
+  const todayRow = body.index.history.find((r) => r.day === day);
+  assert.equal(todayRow.spot_ok, true, 'today is the live read');
+  assert.ok(!/NaN|undefined/.test((await call(worker, env, '/stats')).text));
+});
+
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

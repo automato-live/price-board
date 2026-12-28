@@ -31,14 +31,14 @@
 
 import {
   URLS, DIEM, BLEND, BLEND_BASIS,
-  parseVenice, parseOpenRouter, parseAntSeed, parseSurplusPrices, parseSurplusMarkets,
+  parseVenice, parseOpenRouter, parseAntSeed, parseSurplusPrices, parseSurplusMarkets, marketsPayloadList, splitSpotRead,
   buildRows, cheapestList, freeRows, paidRows,
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId,
-  diemWithFallback, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
+  diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
 } from './lib.js';
 import {
   parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers,
-  biggestGaps, sourceWins, diemTrend, antseedTrend, historySparks, surplusStats, inferenceStats,
+  biggestGaps, sourceWins, diemTrend, antseedTrend, surplusTrend, historySparks, surplusStats, inferenceStats,
   priceIndex, mergePriceIndex, indexDelta, biggestMovers,
 } from './stats.js';
 import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
@@ -158,32 +158,119 @@ async function storeDiemLast(env, d) {
   }
 }
 
-async function readSurplus() {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const SURPLUS_MARKETS_RETRIES = 2;
+const SURPLUS_MARKETS_BACKOFF_MS = 250;
+
+/** GET /api/markets with up to 2 retries and a short backoff (250ms, 500ms). A 200 with an empty or
+ *  unreadable body is a failed read too, not "0 markets": it is retried like an error. Returns the
+ *  raw parsed payload, or { list, error } where list is the markets array when one was read. */
+async function fetchSurplusMarkets() {
+  let lastError = null;
+  for (let attempt = 0; attempt <= SURPLUS_MARKETS_RETRIES; attempt++) {
+    if (attempt > 0) await sleep(SURPLUS_MARKETS_BACKOFF_MS * attempt);
+    try {
+      const raw = await getJson(URLS.surplusMarkets);
+      const list = marketsPayloadList(raw);
+      if (!list) { lastError = 'no markets list in the response'; continue; }
+      if (list.length === 0) { lastError = 'empty markets list'; continue; }
+      return { list, attempts: attempt + 1, error: null };
+    } catch (e) {
+      lastError = String(e?.message ?? e).slice(0, 120);
+    }
+  }
+  return { list: null, attempts: SURPLUS_MARKETS_RETRIES + 1, error: lastError ?? 'no answer' };
+}
+
+// ── D1: last good Surplus /api/markets read (table surplus_markets_last, one row) ──
+async function ensureSurplusMarketsLast(env) {
+  if (!env?.DB) return false;
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS surplus_markets_last (id INTEGER PRIMARY KEY, json TEXT NOT NULL, markets INTEGER, read_at TEXT NOT NULL)').run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadSurplusMarketsLast(env) {
+  if (!env?.DB) return null;
+  try {
+    await ensureSurplusMarketsLast(env);
+    const r = await env.DB.prepare('SELECT json, markets, read_at FROM surplus_markets_last WHERE id = 1').first();
+    if (!r || typeof r.json !== 'string') return null;
+    let list = null;
+    try { list = marketsPayloadList(JSON.parse(r.json)); } catch { list = null; }
+    if (!Array.isArray(list) || list.length === 0) return null;
+    return { list, markets: r.markets ?? list.length, read_at: r.read_at ?? null };
+  } catch {
+    return null;
+  }
+}
+
+async function storeSurplusMarketsLast(env, list, readAt) {
+  if (!env?.DB || !Array.isArray(list) || list.length === 0) return false;
+  try {
+    await ensureSurplusMarketsLast(env);
+    await env.DB.prepare('INSERT OR REPLACE INTO surplus_markets_last (id, json, markets, read_at) VALUES (1, ?, ?, ?)')
+      .bind(JSON.stringify(list), list.length, readAt ?? nowIso()).run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Surplus Intelligence: /v1/prices (reference matrix) and /api/markets (live spot ask).
+ *  A failed or empty markets read is `markets_ok:false`, `markets: null` and `markets_error` — never
+ *  an empty list passed off as 0 markets. The last good markets payload in D1 is used instead, marked
+ *  `markets_stale:true` with its `markets_read_at`, the same way DIEM reads fall back. */
+async function readSurplus(env) {
   const out = { ok: false, fetched_at: nowIso(), source: 'Surplus Intelligence: api.surplusintelligence.ai/v1/prices and /api/markets' };
-  const [pRes, mRes] = await Promise.allSettled([getJson(URLS.surplusPrices), getJson(URLS.surplusMarkets)]);
+  const [pRes, mRead] = await Promise.all([
+    getJson(URLS.surplusPrices).then((v) => ({ ok: true, v }), (e) => ({ ok: false, e })),
+    fetchSurplusMarkets(),
+  ]);
   let prices = [];
-  let markets = [];
-  if (pRes.status === 'fulfilled') {
-    prices = parseSurplusPrices(pRes.value);
+  if (pRes.ok) {
+    prices = parseSurplusPrices(pRes.v);
     out.prices = prices;
-    out.prices_ok = true;
+    out.prices_ok = prices.length > 0;
+    if (!out.prices_ok) out.prices_error = 'empty prices list';
   } else {
-    out.prices_error = String(pRes.reason?.message ?? pRes.reason).slice(0, 120);
+    out.prices_error = String(pRes.e?.message ?? pRes.e).slice(0, 120);
     out.prices_ok = false;
   }
-  if (mRes.status === 'fulfilled') {
-    markets = parseSurplusMarkets(mRes.value);
+  out.markets_attempts = mRead.attempts;
+  if (Array.isArray(mRead.list)) {
+    const markets = parseSurplusMarkets({ markets: mRead.list });
     out.markets = markets;
-    out.markets_ok = true;
+    out.markets_ok = markets.length > 0;
+    out.markets_stale = false;
+    out.markets_read_at = out.fetched_at;
+    if (!out.markets_ok) out.markets_error = 'markets list had no readable row';
+    else await storeSurplusMarketsLast(env, mRead.list, out.fetched_at);
   } else {
-    out.markets_error = String(mRes.reason?.message ?? mRes.reason).slice(0, 120);
+    out.markets = null;
     out.markets_ok = false;
+    out.markets_error = mRead.error ?? 'no answer';
+    const last = await loadSurplusMarketsLast(env);
+    if (last) {
+      const markets = parseSurplusMarkets({ markets: last.list });
+      if (markets.length > 0) {
+        out.markets = markets;
+        out.markets_ok = true;
+        out.markets_stale = true;
+        out.markets_read_at = last.read_at;
+        out.markets_from = 'last good read from D1';
+      }
+    }
   }
+  const markets = out.markets ?? [];
   out.ok = out.prices_ok || out.markets_ok;
   out.error = out.ok ? null : `${out.prices_error ?? ''} ${out.markets_error ?? ''}`.trim().slice(0, 160) || 'no answer';
   out.reference_models = prices.length;
-  out.market_models = markets.length;
-  out.stats = surplusStats(markets);
+  out.market_models = out.markets_ok ? markets.length : null;
+  out.stats = out.markets_ok ? surplusStats(markets) : null;
   return out;
 }
 
@@ -250,10 +337,12 @@ async function getBoard(env, { fresh = false } = {}) {
       getJson(URLS.venice).catch((e) => ((errors.venice = String(e?.message ?? e).slice(0, 120)), null)),
       getJson(URLS.openrouter).catch((e) => ((errors.openrouter = String(e?.message ?? e).slice(0, 120)), null)),
       readAntSeed(),
-      readSurplus(),
+      readSurplus(env),
       readDiem(),
     ]);
     if (!spRes.ok) errors.surplus = spRes.error ?? 'no answer';
+    else if (spRes.markets_ok !== true) errors.surplus_markets = spRes.markets_error ?? 'no live spot market was read';
+    else if (spRes.markets_stale === true) errors.surplus_markets = `live read failed (${spRes.markets_error ?? 'no answer'}); served the last good read from ${spRes.markets_read_at ?? 'D1'}`;
     if (asRes.error) errors.antseed = asRes.error;
 
     // DIEM: fresh read -> store as last good; all-RPC failure -> last good from D1, marked stale; else unavailable
@@ -269,7 +358,14 @@ async function getBoard(env, { fresh = false } = {}) {
     const venice = vRes ? parseVenice(vRes) : [];
     const openrouter = oRes ? parseOpenRouter(oRes) : [];
     const antseedMap = parseAntSeed(asRes.listings ?? []);
-    const rows = buildRows(venice, openrouter, antseedMap, { prices: spRes.prices ?? [], markets: spRes.markets ?? [] });
+    // One Surplus read, two builds: `full` (with the live spot asks) and `priced` (that depends only
+    // on the reference matrix). When the spot market was read the rows are `full`; when it was not,
+    // the rows are `priced`, so the spot asks — and any cheapest/gap that came from a spot ask — are
+    // left out of the board, /api/stats, the snapshot and the index together. `full` feeds the
+    // spot-only stats (coverage, discounts) so they never read 0 for a market that was not read.
+    const split = splitSpotRead(spRes, (spPrices, spMarkets) => buildRows(venice, openrouter, antseedMap, { prices: spPrices, markets: spMarkets }));
+    const rows = split.markets_ok ? split.full : split.priced;
+    const fullRows = split.full;
     const free = freeRows(rows);
     const paid = paidRows(rows);
     const matchedOr = paid.filter((r) => r.openrouter).length;
@@ -297,23 +393,41 @@ async function getBoard(env, { fresh = false } = {}) {
       top_sellers_error: asRes.top_sellers_error ?? null,
       note: asRes.ok ? null : 'antseedstats.com did not answer; the AntSeed column is empty, not zero',
     };
+    const spotOK = spRes.markets_ok === true && split.markets_ok;
+    // spot coverage is measured on the full build: the board rows leave the spot offers out when the
+    // spot market was not read, but the spot-only stats still report what the read held (no 0s)
+    const fullSpotRows = fullRows.filter((r) => r.surplus && r.surplus.spot).length;
     const surplus = {
       ok: spRes.ok === true,
       source: spRes.source,
       fetched_at: spRes.fetched_at,
       error: spRes.error ?? null,
       prices_ok: spRes.prices_ok === true,
-      markets_ok: spRes.markets_ok === true,
+      markets_ok: spotOK,
       prices_error: spRes.prices_error ?? null,
-      markets_error: spRes.markets_error ?? null,
+      markets_error: spotOK ? null : (spRes.markets_error ?? 'no live spot market was read'),
+      markets_attempts: spRes.markets_attempts ?? null,
+      markets_stale: spotOK && spRes.markets_stale === true,
+      markets_read_at: spotOK ? (spRes.markets_read_at ?? null) : null,
+      markets_from: spotOK ? (spRes.markets_from ?? 'live read') : null,
       reference_models: spRes.reference_models ?? 0,
-      markets: spRes.market_models ?? 0,
+      // null, never 0, when the spot market was not read
+      markets: spotOK ? (spRes.market_models ?? null) : null,
+      pricing_ok: split.markets_ok,
       models_matched: matchedSp,
-      spot_matched: rows.filter((r) => r.surplus && r.surplus.spot).length,
-      stats: spRes.stats ?? null,
-      note: spRes.ok
-        ? 'the spot ask is a live spot market that varies per offer; the reference price is the listed one'
-        : 'api.surplusintelligence.ai did not answer; the Surplus column is empty, not zero',
+      // null, never 0, when the spot read failed: the rows then carry no spot asks at all
+      spot_matched: spotOK ? rows.filter((r) => r.surplus && r.surplus.spot).length : null,
+      spot_matched_full_read: spotOK ? fullSpotRows : null,
+      spot_models_matched: fullRows.filter((r) => r.surplus).length,
+      stats: spotOK ? (spRes.stats ?? null) : null,
+      spot_note: split.note,
+      note: !spRes.ok
+        ? 'api.surplusintelligence.ai did not answer; the Surplus column is empty, not zero'
+        : (!split.markets_ok
+          ? 'the live spot market was not read; the spot ask column is empty, not zero, and spot asks are left out of cheapest and gap'
+          : (spRes.markets_stale
+            ? 'the live spot market read did not answer; using the last good read from D1 (markets_read_at), marked stale'
+            : 'the spot ask is a live spot market that varies per offer; the reference price is the listed one')),
     };
     const board = {
       fetched_at,
@@ -327,7 +441,8 @@ async function getBoard(env, { fresh = false } = {}) {
         antseed_models: antseedMap.size,
         matched_antseed: matchedAs,
         surplus_reference_models: spRes.reference_models ?? 0,
-        surplus_markets: spRes.market_models ?? 0,
+        // null, never 0, when the live spot market was not read
+        surplus_markets: spotOK ? (spRes.market_models ?? null) : null,
         matched_surplus: matchedSp,
         matched_any: paid.filter((r) => r.matched).length,
         free_rows: free.length,
@@ -375,18 +490,81 @@ async function loadSnapshots(env, limit = 60) {
 }
 
 // ── D1: one daily inference price index row per UTC day (table price_index) ──
-// Columns: day (PK), median_gap_pct, avg_gap_pct, matched, free_rows, source_wins (json),
+// v6 columns: day (PK), median_gap_pct, avg_gap_pct, matched, free_rows, source_wins (json),
 // cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models (json), created_at, updated_at.
-const PRICE_INDEX_COLS = 'day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models';
+// v7 adds the Surplus live spot columns: spot_ok, surplus_markets, surplus_spot_matched.
+const PRICE_INDEX_V6_COLS = 'day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models';
+const PRICE_INDEX_SPOT_COLS = ['spot_ok', 'surplus_markets', 'surplus_spot_matched'];
+const PRICE_INDEX_COLS = `${PRICE_INDEX_V6_COLS}, ${PRICE_INDEX_SPOT_COLS.join(', ')}`;
 
+const isMissingSpotCols = (e) => /no such column|has no column/i.test(String(e?.message ?? e));
+
+/** The v7 price_index columns, in the order they are selected and bound. */
+const PRICE_INDEX_LEGACY_COLS = 'day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models, created_at, updated_at';
+const PRICE_INDEX_INSERT_LEGACY = 'day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models, created_at, updated_at';
+const PRICE_INDEX_INSERT_V7 = 'day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models, created_at, updated_at, spot_ok, surplus_markets, surplus_spot_matched';
+const PRICE_INDEX_UPDATE_LEGACY = 'UPDATE price_index SET median_gap_pct = ?, avg_gap_pct = ?, matched = ?, free_rows = ?, source_wins = ?, cheapest_blend_usd = ?, median_cheapest_usd = ?, diem_staked = ?, total_models = ?, updated_at = ? WHERE day = ?';
+const PRICE_INDEX_UPDATE_V7 = 'UPDATE price_index SET median_gap_pct = ?, avg_gap_pct = ?, matched = ?, free_rows = ?, source_wins = ?, cheapest_blend_usd = ?, median_cheapest_usd = ?, diem_staked = ?, total_models = ?, updated_at = ?, spot_ok = ?, surplus_markets = ?, surplus_spot_matched = ? WHERE day = ?';
+
+/** The v7 spot columns, added to a price_index table created by an earlier version. Each ALTER runs
+ *  once per isolate (a column that is already there just fails and is skipped); true means the
+ *  table has the v7 columns now. A table that still cannot be altered is reported false by the
+ *  callers, which then read and write the v6 columns only and keep the spot columns null. */
+const spotCols = { tried: false, ok: false };
+async function ensurePriceIndexSpotCols(env, { force = false } = {}) {
+  if (spotCols.tried && !force) return spotCols.ok;
+  spotCols.tried = true;
+  let ok = true;
+  for (const ddl of [
+    'ALTER TABLE price_index ADD COLUMN spot_ok INTEGER',
+    'ALTER TABLE price_index ADD COLUMN surplus_markets INTEGER',
+    'ALTER TABLE price_index ADD COLUMN surplus_spot_matched INTEGER',
+  ]) {
+    try { await env.DB.prepare(ddl).run(); } catch { /* column already there (or the table cannot be altered: checked below) */ }
+  }
+  // a probe: reads all three v7 columns, so a table that is still missing any of them answers false,
+  // not a guess (an ALTER can fail for one column while another succeeds)
+  try {
+    await env.DB.prepare('SELECT spot_ok, surplus_markets, surplus_spot_matched FROM price_index LIMIT 1').all();
+    spotCols.ok = true;
+  } catch {
+    spotCols.ok = false;
+    ok = false;
+  }
+  return ok;
+}
+
+/** Run a price_index statement that uses the v7 spot columns. The columns are ensured before a
+ *  statement that names them runs (once per isolate, cached once they are known to be there); if
+ *  the table cannot be altered, the statement is retried with the v6 column list (legacy), and a
+ *  failure that is not about a missing column is rethrown. `legacy` builds the v6-only statement. */
+async function withSpotCols(env, fn, legacy = null) {
+  const hasCols = await ensurePriceIndexSpotCols(env);
+  if (!hasCols) {
+    if (!legacy) throw new Error('price_index has no spot_ok column and cannot be altered');
+    return await legacy();
+  }
+  try {
+    return await fn();
+  } catch (e) {
+    if (!isMissingSpotCols(e)) throw e;
+    // the table lost its spot columns or the ALTER did not take: try the v6 column list instead
+    if (!legacy) throw e;
+    spotCols.ok = false;
+    return await legacy();
+  }
+}
+
+/** price_index DDL (idempotent): the v6 table, then the v7 columns on an older table. */
 async function ensurePriceIndex(env) {
   if (!env?.DB) return false;
   try {
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS price_index (day TEXT PRIMARY KEY, median_gap_pct REAL, avg_gap_pct REAL, matched INTEGER, free_rows INTEGER, source_wins TEXT, cheapest_blend_usd REAL, median_cheapest_usd REAL, diem_staked REAL, total_models TEXT, created_at TEXT NOT NULL, updated_at TEXT)').run();
-    return true;
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS price_index (day TEXT PRIMARY KEY, median_gap_pct REAL, avg_gap_pct REAL, matched INTEGER, free_rows INTEGER, source_wins TEXT, cheapest_blend_usd REAL, median_cheapest_usd REAL, diem_staked REAL, total_models TEXT, spot_ok INTEGER, surplus_markets INTEGER, surplus_spot_matched INTEGER, created_at TEXT NOT NULL, updated_at TEXT)').run();
   } catch {
     return false;
   }
+  await ensurePriceIndexSpotCols(env);
+  return true;
 }
 
 const parseJsonCell = (v, fallback = null) => {
@@ -395,10 +573,13 @@ const parseJsonCell = (v, fallback = null) => {
   try { return JSON.parse(v); } catch { return fallback; }
 };
 
-/** One D1 price_index row -> the index shape a JSON client sees (json columns parsed, nulls kept). */
+/** One D1 price_index row -> the index shape a JSON client sees (json columns parsed, nulls kept).
+ *  spot_ok: true when the Surplus live spot market was in the row; null on a row written before v7
+ *  (unknown); a row with spot_ok false is partial (spot_markets and spot_matched are null). */
 function rowToPriceIndex(r) {
   if (!r || !r.day) return null;
   const n = (v) => (v === null || v === undefined ? null : Number(v));
+  const spotOk = r.spot_ok === null || r.spot_ok === undefined ? null : Number(r.spot_ok) === 1 || r.spot_ok === true;
   return {
     day: r.day,
     median_gap_pct: n(r.median_gap_pct),
@@ -410,15 +591,23 @@ function rowToPriceIndex(r) {
     median_cheapest_usd: n(r.median_cheapest_usd),
     diem_staked: n(r.diem_staked),
     total_models: parseJsonCell(r.total_models, null),
+    spot_ok: spotOk,
+    surplus_markets: spotOk === false ? null : n(r.surplus_markets),
+    surplus_spot_matched: spotOk === false ? null : n(r.surplus_spot_matched),
+    partial: spotOk === false,
   };
 }
 
-/** Stored index rows, oldest first, at most `limit` days. [] on any failure (never a throw). */
+/** Stored index rows, oldest first, at most `limit` days. Uses the v7 columns (withSpotCols adds
+ *  them to an older table); a table that cannot take them is read with the v6 column list, and
+ *  those rows come back with spot_ok null (unknown), never false. [] on any failure (never a throw). */
 async function loadPriceIndex(env, limit = 60) {
   if (!env?.DB) return [];
   try {
     await ensurePriceIndex(env);
-    const r = await env.DB.prepare(`SELECT ${PRICE_INDEX_COLS} FROM price_index ORDER BY day DESC LIMIT ?`).bind(limit).all();
+    const readV7 = () => env.DB.prepare(`SELECT ${PRICE_INDEX_COLS} FROM price_index ORDER BY day DESC LIMIT ?`).bind(limit).all();
+    const readLegacy = () => env.DB.prepare(`SELECT ${PRICE_INDEX_LEGACY_COLS} FROM price_index ORDER BY day DESC LIMIT ?`).bind(limit).all();
+    const r = await withSpotCols(env, readV7, readLegacy);
     return (r?.results ?? []).map(rowToPriceIndex).filter(Boolean).reverse();
   } catch {
     return [];
@@ -427,32 +616,62 @@ async function loadPriceIndex(env, limit = 60) {
 
 /** Store today's index row once. INSERT OR IGNORE on the day primary key; when the day already has a
  *  row it is never rewritten, except to fill in a part the first read of the day could not read.
- *  Idempotent per day: a second call with the same board writes nothing. */
+ *  Idempotent per day: a second call with the same board writes nothing.
+ *
+ *  v7: a read where the Surplus live spot market did not answer (spot_ok:false) NEVER writes the
+ *  day's row: the gap/cheapest/wins of a spot-less read are not the day's numbers. The first read of
+ *  the day that has the spot market writes it; if a partial row was somehow already stored, a good
+ *  read completes it in place. Returns { stored, partial, day, ... }.
+ *
+ *  The v7 statement writes the spot columns; a price_index table that cannot take them falls back
+ *  to the v6 column list (withSpotCols), so the day still gets its row and the spot columns stay
+ *  null (unknown) until the columns exist. */
 async function storePriceIndex(env, board) {
   const day = utcDay();
   if (!env?.DB) return { stored: false, day, reason: 'no database bound' };
   if (!(await ensurePriceIndex(env))) return { stored: false, day, reason: 'database unavailable' };
   const fresh = priceIndex(board, day);
+  if (fresh.spot_ok !== true) {
+    return { stored: false, partial: true, day, reason: 'Surplus live spot read failed: no index row written for this read' };
+  }
   try {
-    const existing = await env.DB.prepare(`SELECT ${PRICE_INDEX_COLS} FROM price_index WHERE day = ?`).bind(day).first();
+    const readExisting = (cols) => env.DB.prepare(`SELECT ${cols} FROM price_index WHERE day = ?`).bind(day).first();
+    const existing = await withSpotCols(env, () => readExisting(`${PRICE_INDEX_V6_COLS}, ${PRICE_INDEX_SPOT_COLS.join(', ')}, created_at, updated_at`), () => readExisting(PRICE_INDEX_LEGACY_COLS));
     if (!existing) {
-      await env.DB.prepare('INSERT OR IGNORE INTO price_index (day, median_gap_pct, avg_gap_pct, matched, free_rows, source_wins, cheapest_blend_usd, median_cheapest_usd, diem_staked, total_models, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      const createdAt = nowIso();
+      const insertV7 = () => env.DB.prepare(`INSERT OR IGNORE INTO price_index (${PRICE_INDEX_INSERT_V7}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(
           day, fresh.median_gap_pct, fresh.avg_gap_pct, fresh.matched, fresh.free_rows,
           JSON.stringify(fresh.source_wins ?? null), fresh.cheapest_blend_usd, fresh.median_cheapest_usd,
-          fresh.diem_staked, JSON.stringify(fresh.total_models ?? null), nowIso(), nowIso(),
+          fresh.diem_staked, JSON.stringify(fresh.total_models ?? null), createdAt, createdAt,
+          fresh.spot_ok === true ? 1 : 0, fresh.surplus_markets ?? null, fresh.surplus_spot_matched ?? null,
         ).run();
-      return { stored: true, day };
+      const insertLegacy = () => env.DB.prepare(`INSERT OR IGNORE INTO price_index (${PRICE_INDEX_INSERT_LEGACY}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(
+          day, fresh.median_gap_pct, fresh.avg_gap_pct, fresh.matched, fresh.free_rows,
+          JSON.stringify(fresh.source_wins ?? null), fresh.cheapest_blend_usd, fresh.median_cheapest_usd,
+          fresh.diem_staked, JSON.stringify(fresh.total_models ?? null), createdAt, createdAt,
+        ).run();
+      await withSpotCols(env, insertV7, insertLegacy);
+      return { stored: true, partial: false, day };
     }
     const merged = mergePriceIndex(rowToPriceIndex(existing), fresh);
     if (!merged.changed || !merged.row) return { stored: false, day, reason: 'already stored today' };
     const row = merged.row;
-    await env.DB.prepare('UPDATE price_index SET median_gap_pct = ?, avg_gap_pct = ?, matched = ?, free_rows = ?, source_wins = ?, cheapest_blend_usd = ?, median_cheapest_usd = ?, diem_staked = ?, total_models = ?, updated_at = ? WHERE day = ?')
+    const values = [
+      row.median_gap_pct, row.avg_gap_pct, row.matched, row.free_rows,
+      JSON.stringify(row.source_wins ?? null), row.cheapest_blend_usd, row.median_cheapest_usd,
+      row.diem_staked, JSON.stringify(row.total_models ?? null), nowIso(),
+    ];
+    const updateV7 = () => env.DB.prepare(PRICE_INDEX_UPDATE_V7)
       .bind(
-        row.median_gap_pct, row.avg_gap_pct, row.matched, row.free_rows,
-        JSON.stringify(row.source_wins ?? null), row.cheapest_blend_usd, row.median_cheapest_usd,
-        row.diem_staked, JSON.stringify(row.total_models ?? null), nowIso(), day,
+        ...values,
+        row.spot_ok === true ? 1 : (row.spot_ok === false ? 0 : null),
+        row.surplus_markets ?? null, row.surplus_spot_matched ?? null,
+        day,
       ).run();
+    const updateLegacy = () => env.DB.prepare(PRICE_INDEX_UPDATE_LEGACY).bind(...values, day).run();
+    await withSpotCols(env, updateV7, updateLegacy);
     return { stored: false, updated: true, day };
   } catch (e) {
     return { stored: false, day, reason: String(e?.message ?? e).slice(0, 120) };
@@ -460,7 +679,15 @@ async function storePriceIndex(env, board) {
 }
 
 /** The index as /api/stats serves it: today's row (the live read merged with the stored row),
- *  the last earlier stored day, the day-over-day delta and up to 60 stored days, oldest first. */
+ *  the last earlier stored day, the day-over-day delta and up to 60 stored days, oldest first.
+ *
+ *  v7: today's row always carries whether the Surplus live spot market was in it (spot_ok,
+ *  surplus_markets, surplus_spot_matched, partial) and where its numbers came from (gap_source:
+ *  'live' = this read, 'stored' = the day's stored row because the live read had no spot market,
+ *  'merged' = the stored row with a missing part filled in). A live read without the spot market
+ *  never replaces a stored today that had it and never writes one: the stored row is served with
+ *  partial:false (the day's numbers stand) and gap_source 'stored'. Only when nothing is stored
+ *  yet is today the partial, spot-less read. */
 async function indexFor(env, board) {
   const day = utcDay();
   const live = priceIndex(board, day);
@@ -468,26 +695,38 @@ async function indexFor(env, board) {
   const storedToday = stored.find((r) => r.day === day) ?? null;
   let today = live;
   let history = stored;
+  let gapSource = 'live';
   if (storedToday) {
     const m = mergePriceIndex(storedToday, live);
-    today = { ...(m.row ?? storedToday), day };
+    const row = m.row ?? storedToday;
+    today = { ...row, day };
     history = stored.map((r) => (r.day === day ? today : r));
+    // a spot-less live read leaves the day's numbers as the stored row's (gap_source 'stored'); a live
+    // read with the spot market is this read's numbers, or 'merged' when it filled a missing part in
+    gapSource = live.spot_ok === true ? (m.changed ? 'merged' : 'live') : 'stored';
   } else {
     history = [...stored, today];
   }
-  history = history.slice(-60);
+  today = { ...today, gap_source: gapSource };
+  history = history.map((r) => (r.day === day ? today : r)).slice(-60);
   const prev = history.filter((r) => r.day && r.day < day).slice(-1)[0] ?? null;
+  const delta = indexDelta(today, prev);
   return {
     today,
     yesterday: prev,
-    delta: indexDelta(today, prev),
+    delta,
     history,
     days: history.length,
     from_day: history[0]?.day ?? null,
     to_day: today.day,
     stored_today: Boolean(storedToday),
-    source: { index: 'D1 table price_index, one row per UTC day, written on the first request of the day' },
-    note: 'one row per UTC day: median gap (cheapest vs priciest source across matched models), matched count, source wins, median and lowest cheapest blended price (USD per 1M tokens), DIEM staked (counts only), priced model count per source; today is the live read merged with the stored row; a failed read is null, never 0',
+    gap_source: gapSource,
+    partial: today.spot_ok !== true,
+    spot_ok: today.spot_ok === true,
+    surplus_markets: today.spot_ok === true ? (today.surplus_markets ?? null) : null,
+    surplus_spot_matched: today.spot_ok === true ? (today.surplus_spot_matched ?? null) : null,
+    source: { index: 'D1 table price_index, one row per UTC day, written on the first request of the day that read the Surplus live spot market' },
+    note: 'one row per UTC day: median gap (cheapest vs priciest source across matched models), matched count, source wins, median and lowest cheapest blended price (USD per 1M tokens), DIEM staked (counts only), priced model count per source, spot_ok/surplus_markets/surplus_spot_matched (whether the Surplus live spot market was in the row); today is the live read merged with the stored row (gap_source says which: live, stored or merged); a day whose spot read failed is partial (spot_ok:false), writes no row, and its row is written by the first read that day that does get the spot market; a failed read is null, never 0',
   };
 }
 
@@ -522,13 +761,17 @@ async function storeSnapshotOnce(env, board) {
       const needDiem = (!prev.diem || prev.diem.staked === null || prev.diem.staked === undefined) && goodDiem;
       const needAnt = !prev.antseed && goodAnt;
       const needSp = !prev.surplus && goodSp;
-      if (needDiem || needAnt || needSp) {
-        const cur = makeSnapshot(board, day);
+      // a day first snapshotted while the Surplus live spot read was failing (spot_ok:false) gets the
+      // spot part filled in once a later read the same day does get the spot market
+      const cur = makeSnapshot(board, day);
+      const spMerge = mergeSurplusSnapshots(prev.surplus ?? null, board.surplus?.markets_ok === true ? cur.surplus : null, nowIso());
+      const needSpot = spMerge.changed;
+      if (needDiem || needAnt || needSp || needSpot) {
         const merged = {
           ...prev,
           diem: needDiem ? cur.diem : prev.diem,
           antseed: needAnt ? cur.antseed : prev.antseed,
-          surplus: needSp ? cur.surplus : prev.surplus,
+          surplus: (needSp || needSpot) ? spMerge.surplus : prev.surplus,
         };
         await env.DB.prepare('UPDATE snapshots SET json = ? WHERE day = ?').bind(JSON.stringify(merged), day).run();
         return { stored: false, updated: true, day };
@@ -611,6 +854,7 @@ async function statsFor(env, board) {
     day, snaps, today, prev, diff, stats, index,
     diem_series: stats.diem.trend.days,
     antseed_series: stats.antseed.trend.days,
+    surplus_series: stats.surplus.trend.days,
     sparks: historySparks(snaps, board.rows, { days: 14 }),
   };
 }
@@ -661,6 +905,7 @@ async function handleApi(req, env, url, boardIn) {
     const s = await statsFor(env, board);
     return json({
       ...s.stats,
+      surplus_series: s.surplus_series,
       index: s.index,
       source: SOURCES,
       cards: CARD_NAMES.map((n) => `/card/${n}.svg`),
@@ -795,11 +1040,18 @@ async function handleApi(req, env, url, boardIn) {
       diem: board.diem.unavailable ? 'unavailable' : board.diem.stale ? 'stale (last good read)' : 'ok',
       antseed: board.antseed.ok ? 'ok' : 'unavailable',
       surplus: board.surplus.ok ? 'ok' : 'unavailable',
+      // the live spot market on its own: "ok" | "stale (last good read)" | "unavailable". Never a 0.
+      surplus_markets: board.surplus.markets_ok ? (board.surplus.markets_stale ? 'stale (last good read)' : 'ok') : 'unavailable',
+      surplus_markets_count: board.surplus.markets ?? null,
+      surplus_markets_error: board.surplus.markets_ok ? null : (board.surplus.markets_error ?? null),
+      surplus_markets_read_at: board.surplus.markets_read_at ?? null,
+      surplus_spot_matched: board.surplus.spot_matched ?? null,
+      spot_pricing: board.surplus.markets_ok ? 'with spot' : 'without spot (spot asks left out of cheapest and gap)',
       cache_seconds: board.cache_seconds,
     });
   }
   if (p === '/api/board') {
-    const { day, snaps, today, prev, diff, stats, diem_series, antseed_series, sparks } = await statsFor(env, board);
+    const { day, snaps, today, prev, diff, stats, index, diem_series, antseed_series, surplus_series, sparks } = await statsFor(env, board);
     return json({
       fetched_at,
       source: SOURCES,
@@ -816,8 +1068,11 @@ async function handleApi(req, env, url, boardIn) {
       changes_against: prev?.day ?? null,
       snapshot_days: snaps.map((s) => s.day),
       stats,
+      // the same index object /api/stats serves, from the same read, so the two always agree
+      index: { today: index.today, delta: index.delta, partial: index.partial, spot_ok: index.spot_ok },
       diem_series,
       antseed_series,
+      surplus_series,
       sparks,
     });
   }

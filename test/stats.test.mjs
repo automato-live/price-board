@@ -278,7 +278,7 @@ test('inferenceStats: a failed read stays null/unavailable, never 0', () => {
       summary: parseAntSeedSummary(SUMMARY),
       top_sellers: parseAntSeedSellers(SELLERS),
     },
-    surplus: { ok: true, reference_models: 120, markets: 60, models_matched: 3, spot_matched: 2, stats: surplusStats([{ slug: 'a', live_discount_pct: 50, sellers: 5, ask: { blend: 1 } }]) },
+    surplus: { ok: true, markets_ok: true, reference_models: 120, markets: 60, models_matched: 3, spot_matched: 2, stats: surplusStats([{ slug: 'a', live_discount_pct: 50, sellers: 5, ask: { blend: 1 } }]) },
   };
   const s = inferenceStats(board, { snaps: [] });
   assert.equal(s.diem.unavailable, false);
@@ -325,7 +325,7 @@ const GOOD_STATS = inferenceStats({
   counts: { matched_any: 2, priced_rows: 3, matched_openrouter: 1, matched_antseed: 1, matched_surplus: 0 },
   diem: { supply: 37694.51, staked: 29594.09, share_pct: 78.51, fetched_at: '2026-12-28T06:00:00.000Z' },
   antseed: { ok: true, sellers: 375, settled_24h_usd: '11739.19', summary: parseAntSeedSummary(SUMMARY), top_sellers: parseAntSeedSellers(SELLERS) },
-  surplus: { ok: true, reference_models: 120, markets: 60, models_matched: 2, spot_matched: 1, stats: surplusStats([{ slug: 'a', live_discount_pct: 97.7, sellers: 105, ask: { input: 0.07, output: 0.3, blend: 0.1275, source_side: 'trusted' } }, { slug: 'b', live_discount_pct: 31, sellers: 3, ask: { input: 1, output: 2, blend: 1.25 } }]) },
+  surplus: { ok: true, markets_ok: true, reference_models: 120, markets: 60, models_matched: 2, spot_matched: 1, stats: surplusStats([{ slug: 'a', live_discount_pct: 97.7, sellers: 105, ask: { input: 0.07, output: 0.3, blend: 0.1275, source_side: 'trusted' } }, { slug: 'b', live_discount_pct: 31, sellers: 3, ask: { input: 1, output: 2, blend: 1.25 } }]) },
 }, {
   snaps: [
     { day: '2026-12-27', diem: { supply: 37694, staked: 29583.9, share_pct: 78.46 }, antseed: { sellers: 100, settled_24h_usd: '11000.00', models: 25 }, rows: [{ k: 'glm53', s: 'glm-5-3', v: [2, 4], o: [1.75, 5.5], a: [0.32, 0.7], x: null, f: 0 }] },
@@ -594,6 +594,9 @@ test('statsPageHtml: server-rendered from stats, no script, honest on failed rea
 
 const IDX_BOARD = {
   fetched_at: '2026-12-28T06:00:00.000Z',
+  // v7: the board's surplus block says the live spot market was read; without it the index row
+  // is partial (spot_ok:false) and writes nothing
+  surplus: { ok: true, prices_ok: true, markets_ok: true, markets: 2, markets_stale: false, reference_models: 2, markets_error: null },
   counts: { venice_text_priced: 3, openrouter_priced: 3, antseed_models: 2, surplus_reference_models: 2, surplus_markets: 2, matched_any: 2 },
   diem: { supply: 37694.5, staked: 29594.09, share_pct: 78.51, stale: false },
   rows: [
@@ -644,12 +647,14 @@ test('mergePriceIndex: a stored day is never rewritten; a missing part is filled
   const again = mergePriceIndex({ ...fresh }, fresh);
   assert.equal(again.changed, false);
   assert.deepEqual(again.row, fresh);
-  // a first read of the day that failed DIEM and had no matched rows: the parts fill in once
+  // a row stored before v7 (spot_ok unknown/null) that failed DIEM and had no matched rows: the
+  // parts fill in once when the first read of the day that has the spot market arrives
   const partial = {
-    ...fresh, median_gap_pct: null, avg_gap_pct: null, matched: 0, cheapest_blend_usd: null,
+    ...fresh, spot_ok: null, surplus_markets: null, surplus_spot_matched: null,
+    median_gap_pct: null, avg_gap_pct: null, matched: 0, cheapest_blend_usd: null,
     median_cheapest_usd: null, diem_staked: null,
     source_wins: { venice: 0, openrouter: 0, antseed: 0, surplus: 0, total: 0 },
-    total_models: { venice: 3, openrouter: 0, antseed: 0, surplus: 0, surplus_markets: 0, free_rows: 1 },
+    total_models: { venice: 3, openrouter: 0, antseed: 0, surplus: 0, surplus_markets: null, free_rows: 1 },
   };
   const filled = mergePriceIndex(partial, fresh);
   assert.equal(filled.changed, true);

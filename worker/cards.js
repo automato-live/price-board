@@ -406,10 +406,14 @@ function cardAntseed(s, at, over = null) {
 function cardSurplus(s, at, over = null) {
   const sp = s.surplus ?? {};
   const body = [];
-  if (!sp.ok) {
+  const spotOk = sp.ok === true && sp.markets_ok === true;
+  if (!sp.ok || !spotOk) {
+    const why = !sp.ok
+      ? 'api.surplusintelligence.ai did not answer — empty, not zero'
+      : 'the live spot market read (/api/markets) failed — empty, not zero';
     body.push(
       T(56, 300, 'unavailable', 54, { weight: 700, color: C.dim, maxW: W - 112 }),
-      T(56, 350, 'api.surplusintelligence.ai did not answer — empty, not zero', 22, { color: C.dim, maxW: W - 112 }),
+      T(56, 350, why, 22, { color: C.dim, maxW: W - 112 }),
     );
   } else {
     const st = sp.stats ?? {};
