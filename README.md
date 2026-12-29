@@ -1,6 +1,91 @@
-# price-board v7 — live inference prices, a daily price index, biggest movers, an inference-statistics page and embeddable badges
+# price-board v8 — live inference prices, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page and embeddable badges
 
-## What's new in v7 — data integrity: a failed Surplus spot read is never a 0
+## What's new in v8 — a daily cron snapshot and `/changes`
+
+### 1. The daily snapshot is written by a Cloudflare cron, not only by a visit
+
+- **`export default { fetch, scheduled }`** in `worker/index.js`. `scheduled(controller, env, ctx)` is
+  the daily job: it calls `getBoard(env, { fresh: true })` and then **`runDailyJob()` →
+  `storeDailySnapshot()`**, the exact function the first request of the UTC day runs, so the cron and
+  the on-read fallback write the same snapshot row (`snapshots`) and the same price index row
+  (`price_index`) and never disagree. It is idempotent per UTC day: a second run the same day writes
+  nothing new and is still recorded `ok`.
+- **The cron expression is `5 0 * * *`** (00:05 UTC daily), exported from the worker as
+  `CRON_SCHEDULE` and shown in `/api/health` as `cron_schedule`.
+- **Every run is recorded in D1**, table
+  `cron_runs(id INTEGER PRIMARY KEY AUTOINCREMENT, ran_at TEXT NOT NULL, day TEXT NOT NULL,
+  ok INTEGER NOT NULL, note TEXT)`. `ok` is 1 when the day has its snapshot and its index row
+  (written, completed, or already stored), 0 when a read failed — with the reason in `note`. A
+  failed run never leaves a silent gap.
+- **`GET /api/health` → `cron`**: `{ last_run_at, last_day, ok, age_hours, note }` read from the
+  latest `cron_runs` row, or `{ last_run_at:null, last_day:null, ok:null, age_hours:null }` when no
+  run has been recorded yet (`ok` is never `true` for a run that has not happened). `age_hours` is
+  measured from now, so a cron that stops firing shows up as an aging number.
+- **The on-read fallback stays**: the first request of each UTC day still calls
+  `storeDailySnapshot()`, so nothing breaks if the cron has not run (or is not registered).
+
+**Wrangler config change** — `wrangler.toml` (new file, at the project root):
+
+```toml
+name = "app-runway"
+main = "worker/index.js"
+compatibility_date = "2026-11-01"
+
+[triggers]
+crons = ["5 0 * * *"]
+```
+
+**Will the deploy pick up the cron trigger? No — not by itself.** This project is not deployed with
+`wrangler deploy`. The guard uploads `worker/*.js` + `public/*` through the Cloudflare **Script
+Upload API** (`PUT /accounts/{account_id}/workers/scripts/app-runway`, multipart `metadata` +
+modules), and that metadata schema has **no `triggers`/`crons` field** (it carries `main_module`,
+`bindings`, `assets`, `compatibility_date`, `keep_bindings`, …). So `wrangler.toml` is the
+configuration of record and the guard's deploy does not register the schedule. Registering the
+trigger is one extra API call, run once:
+
+```bash
+curl -X PUT "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/workers/scripts/app-runway/schedules" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '[{"cron":"5 0 * * *"}]'
+```
+
+(or dashboard: Workers & Pages → app-runway → Settings → Triggers → Cron Triggers). Until that call
+runs, `scheduled()` never fires and the first request of the day still writes the snapshot and the
+index row; once it is registered, `/api/health.cron` shows the run.
+
+### 2. `GET /changes` — every price change per UTC day
+
+- **Server-rendered, mobile-first** (390px; every table inside `overflow-x:auto`), no client script,
+  no external assets. Header: the day and the count of changed prices and changed models, plus
+  how many rose and how many were cut.
+- **One row per change**: model name (linked to `/m/<slug>`), source, field (input / output),
+  old → new USD per 1M tokens, the signed change, the % change, and the direction as a pill
+  (`rose` / `cut`). A Surplus spot ask is flagged `spot`.
+- **The diff is the existing one**: `dayChanges()` in `worker/stats.js` calls `diffSnapshots(prev,
+  cur)` (the same function `/api/changes`, `/api/movers` and `/feed.xml` use) and flattens it with
+  `priceChanges()`, uncapped. Nothing is recomputed.
+- **`/changes?date=YYYY-MM-DD`** shows one stored day. The page has a **day selector** over every
+  stored snapshot day, **previous/next day links**, an **Atom link** (`/feed.xml`, also in the head
+  as `rel="alternate"`), and links back to `/stats` and `/llms.txt`. An unknown date says
+  *"No snapshot is stored for YYYY-MM-DD"* and still offers the stored days; an unparseable date
+  falls back to today.
+- **Honest zeros**: a compared source with no change reads a real `0` (*no changes*); a source that
+  had no prices on both days reads **`unavailable`** with `by_source[src].changes === null` (never
+  0); a day with no earlier day says there is nothing earlier to compare; a day with no price change
+  prints `no changes` (`#no-changes`), never an empty table.
+- `/stats` links to `/changes` (nav and the movers section); `sitemap.xml` lists `/changes`;
+  `llms.txt` documents it; the 404 endpoint list names `/changes?date=`.
+- **Bug fixed on the way**: the board's `surplus` object never carried `spot_ok`, so `makeSnapshot`
+  stored `spot_ok:false` every day and `diffSnapshots` never compared the Surplus spot column.
+  `board.surplus.spot_ok` is now `spotOK` (true only when the live spot market was read), so the
+  stored snapshot says so and a spot ask move shows in `/changes`, `/api/changes` and `/api/movers`.
+
+Tests: `priceChanges`, `sourcePresence`, `dayChanges` and `changesPageHtml` in `test/stats.test.mjs`;
+the cron record, `scheduled()`, `/api/health.cron`, `/changes`, `/changes?date=`, the no-change and
+unavailable cases and the `spot_ok` regression in `test/worker.test.mjs`; `/changes` and the cron job
+end to end in `npm run smoke`.
+
+## What was new in v7 — data integrity: a failed Surplus spot read is never a 0
 
 The Surplus Intelligence live spot read (`GET api.surplusintelligence.ai/api/markets`) fails
 intermittently (empty or unreadable body, or an HTTP error). A failed spot read used to be silent
@@ -239,7 +324,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/board` | everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks, stats) |
 | `GET /api/movers?n=12` | biggest movers since yesterday: largest price change per 1M tokens on any source vs the last stored UTC day snapshot, with from, to, delta_usd, pct, dir (up/down) and a /m/<slug> link (v6) |
 | `GET /api/prices.csv` | the table as CSV (free rows flagged `free=1`, Surplus columns included) |
-| `GET /api/health` | which sources answered |
+| `GET /api/health` | which sources answered, plus `cron`: `{ last_run_at, last_day, ok, age_hours, note }` from the latest `cron_runs` row (null fields before the first scheduled run) and `cron_schedule` (v8) |
 | `GET /card/<name>.svg` | a 1200×630 stat-card SVG (`overview`, `index`, `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache`, `spread`); `index` renders today's stored `price_index` row (median gap, matched, source wins bar + counts, lowest/median cheapest blend, DIEM staked, delta vs yesterday once a second day exists); unknown name → 404 with the list |
 | `GET /card/<name>.png` | the same card as a PNG (`image/png`, 1200×630, `Cache-Control: public, max-age=600`), rendered from the same draw list — for posting without an image model |
 | `GET /card/spread.png?slug=<slug>` | one model as four bars: the blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price, cheapest marked. No `slug` uses the biggest-gap model; an unknown slug → 404 |
@@ -247,8 +332,18 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /stats` | server-rendered inference-statistics page (no client script): today's snapshot, the daily price index (history chart + index-vs-yesterday delta line), biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked + staked-over-time line from daily snapshots, Surplus spot discounts, the "what this is and isn't" note, copy-paste badge snippets |
 | `GET /badge/site.svg` | shields-style SVG badge: "inference prices" + matched models and median gap (`image/svg+xml`, 10-min cache, CORS `*`) |
 | `GET /badge/<slug>.svg` | shields-style SVG badge for one model: "`<source> cheapest $in/$out`" per 1M tokens; unknown slug → 404 JSON with the site badge hint |
-| `GET /sitemap.xml` | sitemap: home, /stats, /llms.txt and every /m/<slug>, absolute URLs from the request origin, lastmod = today (v6) |
+| `GET /changes` | server-rendered page of every price change per UTC day across the stored snapshots (all four sources): date + count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut), link to /m/<slug>, day selector over the stored days, Atom link, per-source counts (a source not read on both days is unavailable, never 0). `?date=YYYY-MM-DD` shows one day (v8) |
+| `GET /sitemap.xml` | sitemap: home, /stats, /changes, /llms.txt and every /m/<slug>, absolute URLs from the request origin, lastmod = today (v6/v8) |
 | `GET /llms.txt` | plain-text description of the board, all endpoints, units, the blend and attribution |
+
+### Scheduled job (v8)
+
+`export default { fetch, scheduled }` in `worker/index.js`. The cron `5 0 * * *` (00:05 UTC) runs
+`scheduled(controller, env, ctx)`, which reads a fresh board and calls `runDailyJob()` →
+`storeDailySnapshot()` — the same snapshot + `price_index` write the first request of the UTC day
+runs, idempotent per day — then records the run in D1 `cron_runs(ran_at, day, ok, note)`. A failed
+run is recorded `ok:0` with its reason. `/api/health.cron` serves the latest run. The on-read write
+stays, so a missed cron is filled in by the first request of the day.
 
 `?fresh=1` bypasses the 10-minute in-memory cache. Cache: 10 minutes per isolate; D1 snapshots: one
 row per UTC day (`snapshots(day PRIMARY KEY, json, created_at)`), written on the first request of the
@@ -355,6 +450,8 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   `badgeSnippets`.
 - `worker/stats-page.js` — the `/stats` HTML page (mobile-first, no client script, no external
   assets, honest empty/error states).
+- `worker/changes-page.js` — the `/changes` HTML page: every price change per UTC day across the
+  stored snapshots, day selector, `?date=`, Atom link, per-source counts (v8).
 - `worker/cards.js` — the stat cards as draw lists (`cardDrawList`, `spreadSources`), the SVG
   (`statCardSvg`) and PNG (`statCardPng`) entry points, and the `/cards` gallery page.
 - `worker/draw.js` — the draw list backends: text metrics (`textWidth` the bitmap font, `svgTextWidth` the proportional SVG font, `measureWidth` the wider of the two, `fitText`/`wrapText`),
@@ -370,16 +467,20 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   74.5%, 141 matched, source wins Surplus 82 / AntSeed 58 / OpenRouter 1 / Venice 0, median cheapest
   $0.4423, lowest $0.0004, DIEM staked 29,594.36, one index day stored).
 - `worker/index.js` — fetch handlers, upstream reads (5 RPC DIEM chain), D1 (`snapshots` +
-  `price_index` + `diem_last`), routes (the card route hands `{ ...stats, index }` from one
+  `price_index` + `diem_last` + `cron_runs`), routes (the card route hands `{ ...stats, index }` from one
   `statsFor` read to `statCardSvg`/`statCardPng`, so `/card/index.*` and `/api/stats` show the same
-  index row), the `model_price` tool.
+  index row), the `scheduled()` daily cron job (v8), the `model_price` tool.
+- `wrangler.toml` — the configuration of record: `name = "app-runway"`, `main = "worker/index.js"`,
+  `[triggers] crons = ["5 0 * * *"]`. **Not what ships**: the guard deploys through the Script Upload
+  API, which has no `triggers` field, so the schedule is registered once with
+  `PUT /accounts/{account_id}/workers/scripts/app-runway/schedules` (see *What's new in v8*).
 - `public/index.html` — the page (one inline script, nothing loaded from outside).
 - `test/lib.test.mjs` — matching, Surplus parsing, free filter, DIEM fallback, page/feed/llms (27).
 - `test/stats.test.mjs` — stats layer, charts, badges and stat cards: AntSeed, gaps, histogram,
   concentration, spot stats, wins, trends, sparks, cache savings, every chart/badge, the `/stats`
   page renderer, failed reads stay null/unavailable, the v6 index card (median gap, matched,
   source wins bar + counts, median cheapest, delta vs yesterday with the source whose wins moved
-  most, an honest missing-wins state) (31).
+  most, an honest missing-wins state) (35), plus v8: priceChanges, sourcePresence, dayChanges and the /changes page renderer (no changes / unavailable / unknown day).
 - `test/draw.test.mjs` — the draw list, SVG serializer, bitmap font, PNG signature + IHDR
   (1200×630, 8-bit RGB) + chunk CRCs + Node zlib decode of IDAT + painted pixels, the zlib override
   and stored-block fallback, the spread card, `tools/card.mjs` (incl. `public/card.png`), the SVG/bitmap
@@ -391,7 +492,7 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   every PNG inflated with Node's zlib, plus `/stats`, both badge routes, the extended `/api/stats`
   fields, the model-page badge snippets, the daily DIEM snapshot fill-in and honest failed reads,
   the v6 daily index, movers, sitemap, and the index card rendering today's row instead of its
-  empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (49).
+  empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (56), plus v8: /api/health.cron, scheduled() writing the day snapshot + index row and recording cron_runs, a failed run recorded ok:0, /changes and ?date=, the no-change and unavailable cases, and the spot_ok regression.
 - `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states (11).
 - `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
   route answers 200 and the v2/v3/v4/v5 markers are in the bodies (SVG chart, Atom entries, alerts,

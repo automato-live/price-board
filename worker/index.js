@@ -10,6 +10,8 @@
 //   GET /m/<slug>                  one model, server-rendered, with an inline SVG history chart
 //   GET /stats                     server-rendered inference statistics page: daily price index
 //                                  + history chart + index vs yesterday, biggest movers, inline SVG charts
+//   GET /changes                   server-rendered list of every price change per UTC day across the
+//                                  stored snapshots (all four sources); /changes?date=YYYY-MM-DD for one day
 //   GET /badge/site.svg            embeddable shields-style site badge
 //   GET /badge/<slug>.svg          embeddable shields-style badge for one model
 //   GET /feed.xml                  Atom 1.0 feed of the day's changes
@@ -26,7 +28,9 @@
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
 //   GET /api/antseed               AntSeed network summary (antseedstats.com, CC BY 4.0)
 //   GET /api/stats                 the on-chain inference statistics + `index` (today + 60-day history)
-//   GET /api/health                what is fresh and what failed
+//   GET /api/health                what is fresh and what failed, plus `cron` (the daily job's last run)
+// scheduled() (cron "5 0 * * *", 00:05 UTC) writes the day's snapshot + index row without a visit and
+// records the run in D1 table cron_runs; the first request of the day still writes it as the fallback.
 // Everything JSON carries fetched_at and source. A failed read is null, never 0.
 
 import {
@@ -36,10 +40,11 @@ import {
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId,
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
 } from './lib.js';
+import { changesPageHtml } from './changes-page.js';
 import {
   parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers,
   biggestGaps, sourceWins, diemTrend, antseedTrend, surplusTrend, historySparks, surplusStats, inferenceStats,
-  priceIndex, mergePriceIndex, indexDelta, biggestMovers,
+  priceIndex, mergePriceIndex, indexDelta, biggestMovers, dayChanges,
 } from './stats.js';
 import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
@@ -57,6 +62,8 @@ const SOURCES = {
   diem: { url: 'https://mainnet.base.org eth_call', note: 'DIEM ERC-20 totalSupply() and totalStaked() on Base over 5 public RPCs, last good read kept in D1; counts only' },
 };
 
+// v8: the daily job's cron expression, in one place (wrangler.toml's triggers.crons matches it)
+export const CRON_SCHEDULE = '5 0 * * *';
 const CACHE_MS = 10 * 60 * 1000;
 const mem = { board: null, boardAt: 0, inflight: null };
 // rendered PNG cards, keyed by card + slug + the board read they were drawn from (10-min, like the board)
@@ -404,6 +411,10 @@ async function getBoard(env, { fresh = false } = {}) {
       error: spRes.error ?? null,
       prices_ok: spRes.prices_ok === true,
       markets_ok: spotOK,
+      // v8 fix: the snapshot and the index read this flag to know whether the day held the Surplus
+      // live spot market (makeSnapshot's spot_ok). It was missing from the board, so every stored
+      // snapshot said spot_ok:false and diffSnapshots never compared the spot column.
+      spot_ok: spotOK,
       prices_error: spRes.prices_error ?? null,
       markets_error: spotOK ? null : (spRes.markets_error ?? 'no live spot market was read'),
       markets_attempts: spRes.markets_attempts ?? null,
@@ -742,6 +753,85 @@ async function storeDailySnapshot(env, board) {
   return out;
 }
 
+// ── v8: the scheduled daily job's own record (table cron_runs) ──
+// One row per scheduled() run: when it ran, the UTC day it ran for, whether the snapshot + index
+// write succeeded, and a short note. /api/health reads the latest row, so a cron that stops firing
+// is visible (last_run_at ages) instead of silent. The on-read snapshot write stays as the fallback.
+async function ensureCronRuns(env) {
+  if (!env?.DB) return false;
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS cron_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, ran_at TEXT NOT NULL, day TEXT NOT NULL, ok INTEGER NOT NULL, note TEXT)').run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function storeCronRun(env, { ranAt, day, ok, note = null }) {
+  if (!env?.DB) return false;
+  try {
+    await ensureCronRuns(env);
+    await env.DB.prepare('INSERT INTO cron_runs (ran_at, day, ok, note) VALUES (?, ?, ?, ?)')
+      .bind(ranAt, day, ok ? 1 : 0, note === null || note === undefined ? null : String(note).slice(0, 240)).run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The latest cron run, or null when none is recorded (or the table cannot be read). */
+async function loadLastCronRun(env) {
+  if (!env?.DB) return null;
+  try {
+    await ensureCronRuns(env);
+    const r = await env.DB.prepare('SELECT ran_at, day, ok, note FROM cron_runs ORDER BY id DESC LIMIT 1').first();
+    if (!r || !r.ran_at) return null;
+    return { ran_at: r.ran_at, day: r.day ?? null, ok: Number(r.ok) === 1 || r.ok === true, note: r.note ?? null };
+  } catch {
+    return null;
+  }
+}
+
+/** The cron block /api/health serves: the latest run with its age in hours (null if never run).
+ *  age_hours is measured from `now`, so a dead cron shows up as an aging number, never a green ok. */
+export function cronHealth(lastRun, now = Date.now()) {
+  if (!lastRun || !lastRun.ran_at) {
+    return { last_run_at: null, last_day: null, ok: null, age_hours: null, note: 'no scheduled run recorded yet; the first request of the day still writes the snapshot and index' };
+  }
+  const t = Date.parse(lastRun.ran_at);
+  const age = Number.isFinite(t) ? Math.round(((now - t) / 3600000) * 100) / 100 : null;
+  return {
+    last_run_at: lastRun.ran_at,
+    last_day: lastRun.day ?? null,
+    ok: lastRun.ok === true,
+    age_hours: age === null ? null : Math.max(0, age),
+    note: lastRun.note ?? null,
+  };
+}
+
+/** The daily job both the cron and the first request of the day run: today's snapshot + index row.
+ *  Idempotent per UTC day (storeDailySnapshot never rewrites a stored day), so the cron at 00:05 UTC
+ *  and any request later that day agree, and a missed cron is filled in by the first request. */
+async function runDailyJob(env, board) {
+  const day = utcDay();
+  const snap = await storeDailySnapshot(env, board);
+  const idx = snap.index ?? null;
+  // "already stored today" is a successful run: the day has its row, the job is idempotent per day
+  const snapOk = snap.stored === true || snap.updated === true || snap.reason === 'already stored today';
+  let idxOk = Boolean(idx) && (idx.stored === true || idx.updated === true || idx.reason === 'already stored today');
+  let idxNote = idx ? (idx.stored ? 'index written' : idx.updated ? 'index completed' : idxOk ? 'index already stored' : `index: ${idx.reason ?? 'failed'}`) : 'index: not run';
+  // a spot-less live read writes nothing, but the day may already hold its stored row: then the day is fine
+  if (!idxOk && idx?.partial === true) {
+    const has = await loadPriceIndex(env, 1);
+    if (has.some((r) => r.day === day)) { idxOk = true; idxNote = 'index already stored (this read had no spot market)'; }
+  }
+  const note = [
+    snap.stored ? 'snapshot written' : snap.updated ? 'snapshot completed' : (snapOk ? 'snapshot already stored' : `snapshot: ${snap.reason ?? 'failed'}`),
+    idxNote,
+  ].join('; ').slice(0, 240);
+  return { day, snapshot: snap, ok: snapOk && idxOk, note };
+}
+
 /** The snapshot half of storeDailySnapshot: today's snapshot once (first request of the UTC day). */
 async function storeSnapshotOnce(env, board) {
   const day = utcDay();
@@ -837,6 +927,27 @@ async function dayDiff(env, board) {
   const prev = earlier.length ? earlier[earlier.length - 1] : null;
   const curSnap = today ?? makeSnapshot(board, day);
   return { day, snaps, today, prev, diff: diffSnapshots(prev, curSnap) };
+}
+
+/** One day's full change list for /changes: that day's stored snapshot against the previous stored
+ *  day, or — for today, when the cron or an earlier request already stored it — the stored snapshot
+ *  (so a page view never diffs a live read against yesterday and calls it a price move the day did
+ *  not store). `date` is a ?date=YYYY-MM-DD, else today. An unknown day returns view:null and the
+ *  stored days, so the page can say "no snapshot is stored for that day". */
+async function changesFor(env, board, date) {
+  const today = utcDay();
+  const snaps = await loadSnapshots(env, 60);
+  const days = snaps.map((s) => s.day).filter(Boolean).reverse();
+  const wanted = /^\d{4}-\d{2}-\d{2}$/.test(String(date ?? '')) ? String(date) : today;
+  // today with no stored snapshot (the day's write failed) falls back to the live read, the same way
+  // /api/changes does; any other day with no snapshot has no view at all
+  const cur = snaps.find((s) => s.day === wanted) ?? (wanted === today ? makeSnapshot(board, today) : null);
+  if (!cur) return { day: wanted, days, view: null, requested: date ?? null, today };
+  const earlier = snaps.filter((s) => s.day < wanted);
+  const prev = earlier.length ? earlier[earlier.length - 1] : null;
+  const view = dayChanges({ day: wanted, prev, cur, rows: board.rows });
+  if (wanted === today && !snaps.some((s) => s.day === today)) view.note = 'today has no stored snapshot yet: this is the live read against the previous stored day';
+  return { day: wanted, days, view, requested: date ?? null, today };
 }
 
 /** One D1 read of the snapshots feeding the day's diff AND the on-chain stats (trends, sparks). */
@@ -1030,8 +1141,11 @@ async function handleApi(req, env, url, boardIn) {
     return json({ fetched_at: board.surplus.fetched_at ?? fetched_at, source: SOURCES.surplus, surplus: board.surplus });
   }
   if (p === '/api/health') {
+    const cron = cronHealth(await loadLastCronRun(env));
     return json({
       fetched_at,
+      cron,
+      cron_schedule: CRON_SCHEDULE,
       sources: SOURCES,
       errors: board.errors,
       counts: board.counts,
@@ -1079,7 +1193,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -1199,6 +1313,14 @@ export default {
         return html(statsPageHtml(stats, { origin: url.origin, fetchedAt: board.fetched_at, index, movers, againstDay: prev?.day ?? null, day }));
       }
 
+      if (p === '/changes' || p === '/changes/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const date = url.searchParams.get('date');
+        const { day, days, view, requested } = await changesFor(env, board, date);
+        return html(changesPageHtml({ origin: url.origin, fetchedAt: board.fetched_at, day, days, view, requested }));
+      }
+
       if (p === '/sitemap.xml') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
@@ -1267,5 +1389,23 @@ export default {
       console.error('board failed', e);
       return json({ error: 'board failed', fetched_at: nowIso() }, 500);
     }
+  },
+
+  /** v8: the daily snapshot + price index row, written without a visit (cron "5 0 * * *", 00:05 UTC).
+   *  The same storeDailySnapshot() the first request of the day runs, so the two never disagree and a
+   *  missed cron is filled in by the first request. Every run — ok or failed — is recorded in D1
+   *  (cron_runs) and surfaced in /api/health.cron, so a cron that stops firing is visible. */
+  async scheduled(controller, env, ctx) {
+    const ranAt = nowIso();
+    const day = utcDay();
+    let result = { day, ok: false, note: null, snapshot: null };
+    try {
+      const board = await getBoard(env, { fresh: true });
+      result = await runDailyJob(env, board);
+    } catch (e) {
+      result.note = `job failed: ${String(e?.message ?? e).slice(0, 160)}`;
+    }
+    await storeCronRun(env, { ranAt, day, ok: result.ok === true, note: result.note });
+    return { ran_at: ranAt, day, ok: result.ok === true, note: result.note, cron: controller?.cron ?? CRON_SCHEDULE };
   },
 };

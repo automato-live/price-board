@@ -1,0 +1,24 @@
+# wrangler.toml — the configuration of record for app-runway (project price-board).
+#
+# NOTE ON DEPLOY: this project is NOT deployed with `wrangler deploy`. The agent's guard uploads
+# worker/*.js and public/* with the Cloudflare Script Upload API (a multipart PUT of `metadata` +
+# modules), so this file is documentation, not what ships. The cron trigger below is the schedule
+# the code is written for; registering it is a separate Cloudflare API call, because the upload
+# metadata has no `triggers` field:
+#
+#   PUT https://api.cloudflare.com/client/v4/accounts/<account_id>/workers/scripts/app-runway/schedules
+#   Authorization: Bearer <token>
+#   Content-Type: application/json
+#   [{"cron": "5 0 * * *"}]
+#
+# (or in the dashboard: Workers & Pages > app-runway > Settings > Triggers > Cron Triggers).
+# Until that call is made the scheduled() handler never fires, and the on-read snapshot write on
+# the first request of each UTC day still writes the day's snapshot and index row.
+
+name = "app-runway"
+main = "worker/index.js"
+compatibility_date = "2026-11-01"
+
+[triggers]
+# 00:05 UTC daily: write the day's snapshot + price index row without waiting for a visit.
+crons = ["5 0 * * *"]

@@ -1157,6 +1157,8 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - The daily index row is written only by a read that had the live spot market (\`spot_ok:true\`); a spot-less read writes no row, and index.today then serves the stored row (\`gap_source:"stored"\`) or, if nothing is stored yet, the partial live read (\`spot_ok:false\`, \`surplus_markets:null\`, \`surplus_spot_matched:null\`). \`gap_source\` is one of \`live\`, \`merged\` (a missing part filled into the stored row) or \`stored\`. Rows stored before v7 have \`spot_ok:null\` (unknown, never false).
 - Free listings (every price 0, e.g. an AntSeed free seller) are kept in their own section and never win cheapest or gap. /api/prices puts them in \`free_rows\` and keeps \`rows\` priced only; /api/board returns every row in \`rows\` with \`free: true\` flagged, plus \`free_rows\`.
 - ?fresh=1 on any GET bypasses the 10-minute cache. Snapshots are one row per UTC day, written on the first request of the day.
+- v8 — the day's snapshot and price index row are also written by a Cloudflare cron trigger at 00:05 UTC (\`scheduled()\`), through the same storeDailySnapshot() the first request of the day runs, so the two never disagree and a missed cron is filled in by the first request. Every scheduled run is recorded in D1 table \`cron_runs\` (ran_at, day, ok, note) and served at /api/health as \`cron: { last_run_at, last_day, ok, age_hours, note }\` (null fields when it has never run).
+- v8 — \`/changes\` lists every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): model, source, field, old → new USD per 1M, % change and direction (rose / cut), each model linking to /m/<slug>. \`/changes?date=YYYY-MM-DD\` shows one stored day. The day diff is diffSnapshots() against the previous stored day, the same diff /api/changes, /api/movers and /feed.xml serve. A day with no price change says "no changes"; a source that was not read on both days is "unavailable", never 0 changes.
 
 ## Endpoints
 
@@ -1184,11 +1186,12 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/card/spread.png?slug=<slug> — one model as bars: blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price
 - ${base}/cards — every stat card on one gallery page
 - ${base}/stats — server-rendered inference-statistics page (no client script): today's snapshot, the daily price index with a history chart and an index-vs-yesterday delta line, biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked with a staked-over-time line from daily snapshots, Surplus spot discounts, a "what this is and isn't" note and copy-paste badge snippets
+- ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none.
 - ${base}/badge/site.svg — embeddable shields-style SVG badge: "inference prices" + matched models and median gap; links back to ${base}/
 - ${base}/badge/<slug>.svg — embeddable shields-style SVG badge for one model: "<source> cheapest $in/$out" per 1M tokens; links to /m/<slug>
 - ${base}/m/<slug> — server-rendered page for one model: every source, cheapest, gap, inline SVG history chart, watchlist toggle, badge and copy-paste snippets
 - ${base}/feed.xml — Atom 1.0 feed of the day's changes, entries link to /m/<slug>
-- ${base}/sitemap.xml — sitemap: home, /stats, /llms.txt and every /m/<slug> model page, lastmod = today
+- ${base}/sitemap.xml — sitemap: home, /stats, /changes, /llms.txt and every /m/<slug> model page, lastmod = today
 - ${base}/llms.txt — this file
 
 ## Matching
@@ -1207,8 +1210,8 @@ An AntSeed listing is what a seller advertises, not a sale. Nothing here is inve
 `;
 }
 
-/** /sitemap.xml: home, /stats, /llms.txt and every /m/<slug> model page, absolute URLs from the
- *  request origin, lastmod = today (the UTC day of the read). Every loc and lastmod is XML-escaped. */
+/** /sitemap.xml: home, /stats, /changes, /llms.txt and every /m/<slug> model page, absolute URLs from
+ *  the request origin, lastmod = today (the UTC day of the read). Every loc and lastmod is XML-escaped. */
 export function sitemapXml({ origin, day = null, slugs = [] } = {}) {
   const base = String(origin ?? '').replace(/\/+$/, '');
   const lastmod = String(day ?? new Date().toISOString().slice(0, 10));
@@ -1216,6 +1219,7 @@ export function sitemapXml({ origin, day = null, slugs = [] } = {}) {
   const add = (path, changefreq, priority) => urls.push({ loc: `${base}${path}`, changefreq, priority });
   add('/', 'hourly', '1.0');
   add('/stats', 'daily', '0.9');
+  add('/changes', 'daily', '0.8');
   add('/llms.txt', 'daily', '0.5');
   const seen = new Set();
   for (const raw of Array.isArray(slugs) ? slugs : []) {

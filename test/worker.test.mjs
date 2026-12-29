@@ -90,6 +90,7 @@ function fakeD1(opts = {}) {
   const index = new Map();
   let diemLast = null;
   let surplusLast = null;
+  const cronRuns = []; // v8: the scheduled job's rows
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
   // the table's columns: v7 by default, or a v6 table from before the spot columns existed
@@ -112,6 +113,10 @@ function fakeD1(opts = {}) {
         }
         if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
         if (/SELECT json, markets, read_at FROM surplus_markets_last/.test(sql)) return surplusLast;
+        if (/SELECT ran_at, day, ok, note FROM cron_runs ORDER BY id DESC LIMIT 1/.test(sql)) {
+          const last = cronRuns[cronRuns.length - 1];
+          return last ? { ran_at: last.ran_at, day: last.day, ok: last.ok, note: last.note } : null;
+        }
         return null;
       },
       async all() {
@@ -149,6 +154,8 @@ function fakeD1(opts = {}) {
           return { success: true };
         }
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
+        if (/INSERT INTO cron_runs \(ran_at, day, ok, note\)/.test(sql)) { cronRuns.push({ ran_at: args[0], day: args[1], ok: args[2], note: args[3] }); return { success: true }; }
         const ins = /^INSERT OR IGNORE INTO price_index \((.+)\) VALUES \(/.exec(sql);
         if (ins) {
           const cols = listCols(ins[1]);
@@ -176,7 +183,7 @@ function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, prepare: stmt,
     get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; },
     get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; },
   };
@@ -1421,7 +1428,7 @@ await test('v6: /sitemap.xml lists home, /stats, /llms.txt and every /m/<slug>, 
     assert.ok(text.includes(`<loc>https://app-price-board.example/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
   }
   const locs = text.match(/<loc>([^<]+)<\/loc>/g) || [];
-  assert.equal(locs.length, 3 + slugs.length, 'home, /stats, /llms.txt and one entry per model row');
+  assert.equal(locs.length, 4 + slugs.length, 'home, /stats, /changes, /llms.txt and one entry per model row');
   assert.equal(new Set(locs).size, locs.length, 'no duplicate loc');
   assert.equal((text.match(new RegExp(`<lastmod>${today}</lastmod>`, 'g')) || []).length, locs.length, 'every url lastmod today');
   assert.ok(!text.includes('NaN') && !text.includes('undefined'));
@@ -1608,5 +1615,229 @@ await test('v7: a price_index table that cannot be altered falls back to the v6 
   assert.ok(!/NaN|undefined/.test((await call(worker, env, '/stats')).text));
 });
 
+
+// ── v8: the cron daily job (scheduled), the cron_runs record and /api/health.cron, and /changes ──
+
+await test('v8: /api/health carries cron fields; with no run recorded they are null, never a fake ok', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const h = await call(worker, env, '/api/health');
+  assert.equal(h.res.status, 200);
+  assert.ok(h.body.cron, 'health has a cron block');
+  assert.equal(h.body.cron.last_run_at, null);
+  assert.equal(h.body.cron.last_day, null);
+  assert.equal(h.body.cron.ok, null, 'never true for a run that has not happened');
+  assert.equal(h.body.cron.age_hours, null);
+  assert.equal(h.body.cron_schedule, '5 0 * * *', 'the schedule the code is written for is stated');
+  assert.equal(db.cronRuns.length, 0);
+});
+
+await test('v8: scheduled() writes the day snapshot + index row and records the run in cron_runs', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  // the cron fires with no request at all
+  const res = await worker.scheduled({ cron: '5 0 * * *', scheduledTime: Date.now() }, env, { waitUntil: (p) => p });
+  assert.equal(res.ok, true, `the run succeeded: ${res.note}`);
+  assert.equal(res.day, today);
+  assert.equal(res.cron, '5 0 * * *');
+  assert.equal(db.rows.size, 1, 'the day snapshot was written by the cron');
+  assert.equal(db.index.size, 1, 'the day price_index row was written by the cron');
+  assert.equal(db.cronRuns.length, 1, 'the run is recorded');
+  assert.equal(db.cronRuns[0].day, today);
+  assert.equal(db.cronRuns[0].ok, 1);
+  assert.ok(db.cronRuns[0].ran_at);
+  assert.ok(String(db.cronRuns[0].note).includes('snapshot written'));
+  assert.ok(String(db.cronRuns[0].note).includes('index written'));
+  // /api/health surfaces that run
+  const h = await call(worker, env, '/api/health');
+  assert.equal(h.body.cron.ok, true);
+  assert.equal(h.body.cron.last_day, today);
+  assert.equal(h.body.cron.last_run_at, db.cronRuns[0].ran_at);
+  assert.equal(typeof h.body.cron.age_hours, 'number');
+  assert.ok(h.body.cron.age_hours >= 0 && h.body.cron.age_hours < 1, 'a run just now is under an hour old');
+  // a second run the same day is idempotent: no rewrite, and it is still a successful run
+  const second = await worker.scheduled({ cron: '5 0 * * *' }, env, { waitUntil: (p) => p });
+  assert.equal(second.ok, true, 'a second run the same day still succeeds');
+  assert.ok(String(second.note).includes('already stored'));
+  assert.equal(db.rows.size, 1, 'still one snapshot row');
+  assert.equal(db.index.size, 1, 'still one index row');
+  assert.equal(db.cronRuns.length, 2, 'both runs are recorded');
+  // a request after the cron does not rewrite what the cron wrote
+  const board = await call(worker, env, '/api/stats');
+  assert.equal(board.res.status, 200);
+  assert.equal(board.body.index.today.day, today);
+  assert.equal(db.rows.size, 1);
+  assert.equal(db.index.size, 1);
+});
+
+await test('v8: a scheduled run whose reads fail is recorded ok:0 with a reason, and the first request still fills the day in', async () => {
+  stubFetch({ veniceFail: true, openrouterFail: true, antseedFail: true, surplusPricesFail: true, surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const res = await worker.scheduled({ cron: '5 0 * * *' }, env, { waitUntil: (p) => p });
+  assert.equal(res.ok, false, 'a run with every source down did not store the day');
+  assert.equal(db.cronRuns.length, 1);
+  assert.equal(db.cronRuns[0].ok, 0);
+  assert.ok(String(db.cronRuns[0].note).length > 0, 'the failed run says why');
+  assert.equal(db.index.size, 0, 'no index row from a spot-less read');
+  const h = await call(worker, env, '/api/health');
+  assert.equal(h.body.cron.ok, false, 'health shows the failed run');
+  assert.ok(h.body.cron.age_hours !== null);
+  // the reads come back: the first request of the day writes the snapshot and the index row
+  stubFetch();
+  const worker2 = await freshWorker();
+  const ok = await call(worker2, env, '/api/stats');
+  assert.equal(ok.res.status, 200);
+  assert.equal(db.rows.size, 1, 'the on-read fallback still stores the day snapshot');
+  assert.equal(db.index.size, 1, 'and the day index row');
+  assert.equal(ok.body.index.today.spot_ok, true);
+  // the cron record is untouched by the request (only scheduled() writes it)
+  assert.equal(db.cronRuns.length, 1);
+});
+
+await test('v8: GET /changes is a server-rendered page of the day changes; ?date= picks a stored day; unknown day is named', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  // yesterday: carbon venice 4.5/22 (vs today's 5/25) and no AntSeed row
+  db.rows.set(yday, {
+    day: yday,
+    json: JSON.stringify({
+      day: yday, fetched_at: yday + 'T05:00:00.000Z',
+      rows: [
+        { k: 'gemini4carbon', s: 'gemini-4-carbon', v: [4.5, 22], o: [4, 20], a: null, x: [4, 20], f: 0 },
+        { k: 'zaiglm53', s: 'z-ai-glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.2, 0.6], x: null, f: 0 },
+        { k: 'openaigpt6astra', s: 'openai-gpt-6-astra', v: [10, 50], o: [10, 50], a: [0.04, 0.2], x: null, f: 0 },
+        { k: 'veniceuncensored12', s: 'venice-uncensored-1-2', v: [0.5, 2], o: null, a: null, x: null, f: 0 },
+      ],
+      diem: { supply: 37694.51, staked: 29500, share_pct: 78.2 },
+      antseed: { sellers: 108, settled_24h_usd: 12323.8, models: 20 },
+      surplus: { markets: 1, reference_models: 2, spot_ok: true, spot_matched: 1 },
+    }),
+  });
+  const r = await call(worker, env, '/changes');
+  assert.equal(r.res.status, 200);
+  assert.ok(r.res.headers.get('content-type').includes('text/html'));
+  assert.ok(r.text.startsWith('<!doctype html>'));
+  assert.ok(r.text.includes(`Price changes — ${today}`), 'defaults to today');
+  // today's stored snapshot (written by the request) vs yesterday: carbon venice rose
+  for (const s of ['Every price change', 'against ' + yday, 'Gemini 4 Carbon', 'Venice', 'rose', 'href="/m/gemini-4-carbon"', 'href="/feed.xml"', 'href="/stats"', `/changes?date=${yday}`, 'overflow-x:auto', 'application/atom+xml']) {
+    assert.ok(r.text.includes(s), `/changes has ${s}`);
+  }
+  assert.ok(!/NaN|undefined/.test(r.text), 'no NaN or undefined on /changes');
+  // the earlier day: its own view (no earlier stored day, so nothing to compare)
+  const yd = await call(worker, env, `/changes?date=${yday}`);
+  assert.equal(yd.res.status, 200);
+  assert.ok(yd.text.includes(`Price changes — ${yday}`));
+  assert.ok(yd.text.includes('no earlier stored day'), 'the first stored day says there is nothing earlier');
+  // a day with no snapshot is named, not silently today's
+  const none = await call(worker, env, '/changes?date=2020-01-01');
+  assert.equal(none.res.status, 200);
+  assert.ok(none.text.includes('No snapshot is stored for 2020-01-01'));
+  assert.ok(none.text.includes(`href="/changes?date=${today}"`), 'the stored days are still offered');
+  // an unparseable date falls back to today
+  const junk = await call(worker, env, '/changes?date=not-a-date');
+  assert.equal(junk.res.status, 200);
+  assert.ok(junk.text.includes(`Price changes — ${today}`));
+});
+
+await test('v8: /changes is honest when there is nothing to compare — "no changes", never a fake 0 source', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  // the same day twice: no change at all
+  const r = await call(worker, env, '/changes');
+  assert.equal(r.res.status, 200);
+  // first request of the day: one stored day only, so no earlier day exists
+  assert.ok(r.text.includes('no earlier stored day'));
+  const snapToday = db.rows.get(today).json;
+  db.rows.set(yday, { day: yday, json: JSON.stringify({ ...JSON.parse(snapToday), day: yday }) });
+  const same = await call(worker, env, '/changes');
+  assert.equal(same.res.status, 200);
+  assert.ok(same.text.includes('no changes'), 'two identical days: no changes');
+  assert.ok(same.text.includes('id="no-changes"'));
+  assert.ok(!same.text.includes('>unavailable<'), 'every source was compared and reads a real 0');
+  // a day where the earlier snapshot had no AntSeed rows: AntSeed is unavailable, not 0 changes
+  const y = JSON.parse(db.rows.get(yday).json);
+  for (const row of y.rows) row.a = null;
+  db.rows.set(yday, { day: yday, json: JSON.stringify(y) });
+  const noAnt = await call(worker, env, '/changes');
+  assert.equal(noAnt.res.status, 200);
+  assert.ok(noAnt.text.includes('unavailable'), 'a source absent on the earlier day says unavailable');
+  assert.ok(noAnt.text.includes('not compared: the source had no prices on both days'));
+  // the earlier snapshot keeps the Surplus spot ask both days hold, so Surplus stays compared
+  assert.ok(noAnt.text.includes('<td class="left">Venice</td><td>0</td>'), 'Venice was compared and reads a real 0 changes');
+  // llms.txt and the 404 list document /changes
+  const llms = await call(worker, env, '/llms.txt');
+  for (const s of ['/changes', '/changes?date=YYYY-MM-DD', 'cron', 'cron_runs', 'cron: { last_run_at']) {
+    assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
+  }
+  const nf = await call(worker, env, '/api/nope');
+  assert.ok(nf.body.endpoints.includes('/changes?date='), 'the 404 endpoint list names /changes');
+  const stats = await call(worker, env, '/stats');
+  assert.ok(stats.text.includes('href="/changes"'), '/stats links to /changes');
+});
+
+await test('v8: the stored snapshot records spot_ok, so a Surplus spot ask change is compared (not left out)', async () => {
+  // stubFetch's SURPLUS_MARKETS has a spot ask for gemini-4-carbon ($4/$20)
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  // yesterday's snapshot: same prices except the carbon spot ask was $5/$25 (it moved to $4/$20 today)
+  db.rows.set(yday, {
+    day: yday,
+    json: JSON.stringify({
+      day: yday, fetched_at: yday + 'T05:00:00.000Z',
+      rows: [
+        { k: 'gemini4carbon', s: 'gemini-4-carbon', v: [5, 25], o: [4, 20], a: null, x: [5, 25], f: 0 },
+        { k: 'zaiglm53', s: 'z-ai-glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.2, 0.6], x: null, f: 0 },
+        { k: 'openaigpt6astra', s: 'openai-gpt-6-astra', v: [10, 50], o: [10, 50], a: [0.04, 0.2], x: null, f: 0 },
+        { k: 'veniceuncensored12', s: 'venice-uncensored-1-2', v: [0.5, 2], o: null, a: null, x: null, f: 0 },
+      ],
+      diem: { supply: 37694.51, staked: 29500, share_pct: 78.2 },
+      antseed: { sellers: 108, settled_24h_usd: 12323.8, models: 20 },
+      surplus: { markets: 1, reference_models: 2, spot_ok: true, spot_matched: 1 },
+    }),
+  });
+  const prices = await call(worker, env, '/api/prices');
+  assert.equal(prices.body.surplus.spot_ok, true, 'the board carries spot_ok (was missing, so every snapshot said false)');
+  const snap = JSON.parse(db.rows.get(today).json);
+  assert.equal(snap.surplus.spot_ok, true, 'the stored snapshot records that the day held the live spot market');
+  assert.deepEqual(snap.rows.find((r) => r.s === 'gemini-4-carbon').x, [4, 20], 'the spot ask is in the snapshot');
+  const ch = await call(worker, env, '/changes');
+  assert.equal(ch.res.status, 200);
+  assert.ok(ch.text.includes('Surplus'), 'Surplus is on the page');
+  assert.ok(/<td class="left">Surplus<\/td>/.test(ch.text), 'a Surplus row in the changes table');
+  assert.ok(ch.text.includes('spot'), 'the Surplus spot change is flagged');
+  assert.ok(ch.text.includes('$5.00') && ch.text.includes('$4.00'), 'the spot ask old -> new is shown');
+  const bySrc = ch.text.slice(ch.text.indexOf('id="by-source"'), ch.text.indexOf('id="changes"'));
+  assert.ok(bySrc.includes('<td class="left">Surplus</td><td>2</td>'), 'two Surplus spot changes counted (input and output)');
+  assert.ok(!bySrc.includes('<td class="left">Surplus</td><td><span class="pill warn">unavailable</span>'), 'Surplus was compared, not unavailable');
+});
+
+await test('v8: /sitemap.xml lists /changes; the 404 list and llms.txt name it', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const { text } = await call(worker, env, '/sitemap.xml');
+  assert.ok(text.includes('<loc>https://app-price-board.example/changes</loc>'), 'sitemap lists /changes');
+  assert.ok(text.includes('<loc>https://app-price-board.example/stats</loc>'));
+});
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

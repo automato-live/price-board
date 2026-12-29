@@ -7,12 +7,14 @@ import {
   diemTrend, antseedTrend, historySparks, surplusStats, inferenceStats, cacheSavings, fmtNum, fmtUsd,
   gapHistogram, antseedConcentration, surplusSpotStats, GAP_BUCKETS,
   priceIndex, mergePriceIndex, indexDelta, biggestMovers,
+  priceChanges, sourcePresence, dayChanges, CHANGE_SOURCES,
 } from '../worker/stats.js';
 import {
   gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg, indexHistorySvg,
   badgeSvg, modelBadge, siteBadge, badgeSnippets, badgePrice, truncate,
 } from '../worker/charts.js';
 import { sitemapXml } from '../worker/lib.js';
+import { changesPageHtml } from '../worker/changes-page.js';
 import { statsPageHtml } from '../worker/stats-page.js';
 import { CARD_NAMES, statCardSvg, cardsIndexHtml } from '../worker/cards.js';
 
@@ -769,15 +771,15 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
   const xml = sitemapXml({ origin: 'https://board.example/', day: '2026-12-28', slugs: ['model-a', 'model-b', 'model-a', 'a&b'] });
   assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
   assert.ok(xml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">') && xml.trimEnd().endsWith('</urlset>'));
-  for (const loc of ['https://board.example/', 'https://board.example/stats', 'https://board.example/llms.txt', 'https://board.example/m/model-a', 'https://board.example/m/model-b', 'https://board.example/m/a%26b']) {
+  for (const loc of ['https://board.example/', 'https://board.example/stats', 'https://board.example/changes', 'https://board.example/llms.txt', 'https://board.example/m/model-a', 'https://board.example/m/model-b', 'https://board.example/m/a%26b']) {
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
   }
-  assert.equal((xml.match(/<loc>/g) || []).length, 6, 'duplicate slugs listed once');
-  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 6, 'every url lastmod today');
+  assert.equal((xml.match(/<loc>/g) || []).length, 7, 'duplicate slugs listed once');
+  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 7, 'every url lastmod today');
   assert.ok(!xml.includes('https://board.example//'), 'no double slash');
   // no slugs: still home, stats and llms.txt
   const bare = sitemapXml({ origin: 'https://board.example', day: '2026-12-28', slugs: [] });
-  assert.equal((bare.match(/<loc>/g) || []).length, 3);
+  assert.equal((bare.match(/<loc>/g) || []).length, 4);
   // default day is today's UTC date
   const today = new Date().toISOString().slice(0, 10);
   assert.ok(sitemapXml({ origin: 'https://board.example' }).includes(`<lastmod>${today}</lastmod>`));
@@ -862,6 +864,164 @@ test('v6 index card: source wins (a bar and the counts), the median cheapest ble
   const noWins = statCardSvg('index', { ...base, index: { today: { ...today, source_wins: null }, yesterday: null, delta: null, history: [] } }, { at: base.fetched_at });
   assert.ok(noWins.includes('not recorded in this index row'), 'missing source wins is said, not drawn as zeros');
   assert.ok(!/Surplus 0|AntSeed 0/.test(noWins));
+});
+
+// ── v8: the day diff for /changes (priceChanges, sourcePresence, dayChanges, changesPageHtml) ──
+
+/** A compact snapshot: rows keyed by compact key, v/o/a/x = [in, out] per source. */
+const snap = (day, rows, extra = {}) => ({
+  day, fetched_at: `${day}T00:05:00.000Z`, rows,
+  diem: { supply: 37694.51, staked: 29594.09, share_pct: 78.51 },
+  antseed: { sellers: 108, settled_24h_usd: 12323.8, models: 20 },
+  surplus: { markets: 549, reference_models: 277, spot_ok: true, spot_matched: 20 },
+  ...extra,
+});
+const r = (k, s, v, o, a, x, f = 0) => ({ k, s, v, o, a, x, f });
+
+test('priceChanges: every change, both fields, direction as up/down and rose/cut, sorted by USD move', () => {
+  const diff = {
+    against_day: '2026-12-28',
+    prices: [
+      { slug: 'gemini-4-carbon', source: 'venice', field: 'input', from: 5, to: 0.45, pct: -91, dir: 'down' },
+      { slug: 'gemini-4-carbon', source: 'venice', field: 'output', from: 25, to: 0.9, pct: -96.4, dir: 'down' },
+      { slug: 'z-ai-glm-5-3', source: 'openrouter', field: 'input', from: 0.2, to: 0.4, pct: 100, dir: 'up' },
+      { slug: 'z-ai-glm-5-3', source: 'surplus', field: 'input', from: 1, to: 0.5, pct: -50, dir: 'down', spot: true },
+      { slug: 'bad', source: 'venice', field: 'input', from: null, to: 1, pct: null, dir: 'up' },
+      { slug: 'same', source: 'venice', field: 'input', from: 2, to: 2, pct: 0, dir: 'up' },
+    ],
+  };
+  const rows = [{ slug: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }, { slug: 'z-ai-glm-5-3', name: 'GLM 5.3' }];
+  const out = priceChanges(diff, rows);
+  assert.equal(out.length, 4, 'null and unchanged entries are dropped');
+  assert.equal(out[0].slug, 'gemini-4-carbon');
+  assert.equal(out[0].field, 'output', 'largest USD move first (25 -> 0.9 = -24.1)');
+  assert.equal(out[0].delta_usd, -24.1);
+  assert.equal(out[0].dir, 'down');
+  assert.equal(out[0].move, 'cut', 'a lower price is a cut');
+  assert.equal(out[0].name, 'Gemini 4 Carbon', 'the row name is used when known');
+  assert.equal(out[0].url, '/m/gemini-4-carbon');
+  assert.equal(out[0].pct, -96.4);
+  assert.ok(out.some((c) => c.move === 'rose' && c.dir === 'up'), 'a higher price is rose/up');
+  const spot = out.find((c) => c.source === 'surplus');
+  assert.equal(spot.spot, true, 'a Surplus spot change is flagged');
+  assert.equal(spot.name, 'GLM 5.3');
+  assert.deepEqual(priceChanges(null), [], 'no diff -> no changes, never a throw');
+  assert.deepEqual(priceChanges({ prices: [] }), []);
+});
+
+test('sourcePresence: which sources a snapshot actually holds prices for', () => {
+  const full = snap('2026-12-29', [r('a', 'a', [1, 2], [1, 2], [1, 2], [1, 2])]);
+  assert.deepEqual(sourcePresence(full), { venice: true, openrouter: true, antseed: true, surplus: true });
+  const noAnt = snap('2026-12-29', [r('a', 'a', [1, 2], [1, 2], null, null)]);
+  assert.deepEqual(sourcePresence(noAnt), { venice: true, openrouter: true, antseed: false, surplus: false });
+  // a day whose Surplus live spot read failed holds no spot asks, so the spot column is not compared
+  const noSpot = snap('2026-12-29', [r('a', 'a', [1, 2], [1, 2], [1, 2], [1, 2])], { surplus: { markets: null, spot_ok: false } });
+  assert.equal(sourcePresence(noSpot).surplus, false, 'spot_ok:false means the spot column is absent');
+  assert.equal(sourcePresence(null), null);
+  // a row with a null price is not a price
+  const nulled = snap('2026-12-29', [r('a', 'a', [null, null], [1, 2], null, null)]);
+  assert.equal(sourcePresence(nulled).venice, false);
+});
+
+test('dayChanges: the day diff with per-source counts; a source not read on both days is null, never 0', () => {
+  const prev = snap('2026-12-28', [
+    r('carbon', 'gemini-4-carbon', [5, 25], [4, 20], [0.8, 2], [4, 20]),
+    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [1.75, 5.5], [0.2, 0.6], null),
+  ]);
+  const cur = snap('2026-12-29', [
+    r('carbon', 'gemini-4-carbon', [2.5, 12.5], [4, 20], [0.8, 2], [4, 20]),
+    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [0.875, 2.75], [0.2, 0.6], null),
+  ]);
+  const rows = [{ slug: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }, { slug: 'z-ai-glm-5-3', name: 'GLM 5.3' }];
+  const v = dayChanges({ day: '2026-12-29', prev, cur, rows });
+  assert.equal(v.day, '2026-12-29');
+  assert.equal(v.against_day, '2026-12-28');
+  assert.equal(v.compared, true);
+  // carbon venice input 5->2.5 and output 25->12.5; glm openrouter input 1.75->0.875 and output 5.5->2.75
+  assert.equal(v.counts.changes, 4);
+  assert.equal(v.counts.models, 2);
+  assert.equal(v.counts.cut, 4);
+  assert.equal(v.counts.rose, 0);
+  assert.equal(v.by_source.venice.changes, 2);
+  assert.equal(v.by_source.venice.compared, true);
+  assert.equal(v.by_source.openrouter.changes, 2);
+  assert.equal(v.by_source.antseed.changes, 0, 'a compared source with no change is a real 0');
+  assert.equal(v.by_source.antseed.compared, true);
+  assert.equal(v.by_source.surplus.changes, 0, 'both days hold carbon spot ask: compared, and no change');
+  assert.equal(v.by_source.surplus.compared, true);
+  assert.equal(v.by_source.surplus.unavailable, null);
+  assert.equal(v.note, null, 'there were changes, so no "no changes" note');
+  for (const c of v.changes) assert.ok(['rose', 'cut'].includes(c.move));
+  // a day with no change at all says so, and every compared source reads 0
+  const same = dayChanges({ day: '2026-12-29', prev, cur: prev, rows });
+  assert.equal(same.counts.changes, 0);
+  assert.equal(same.note, 'no changes');
+  assert.equal(same.by_source.venice.changes, 0);
+  // a source absent on the earlier day is not compared, never 0 changes
+  const prevNoAnt = snap('2026-12-28', [r('carbon', 'gemini-4-carbon', [5, 25], [4, 20], null, [4, 20])]);
+  const noAnt = dayChanges({ day: '2026-12-29', prev: prevNoAnt, cur, rows });
+  assert.equal(noAnt.by_source.antseed.compared, false);
+  assert.equal(noAnt.by_source.antseed.changes, null, 'AntSeed was not read on the earlier day: unavailable, not 0');
+  // a day with no earlier day has nothing to compare: no changes and the note says why
+  const first = dayChanges({ day: '2026-12-28', prev: null, cur: prev, rows });
+  assert.equal(first.counts.changes, 0);
+  assert.equal(first.compared, false);
+  assert.ok(first.note.includes('no earlier stored day'));
+  for (const src of CHANGE_SOURCES) assert.equal(first.by_source[src].compared, false);
+  // no snapshot at all
+  const none = dayChanges({ day: '2026-12-29', prev: null, cur: null, rows });
+  assert.equal(none.counts.changes, 0);
+  assert.equal(none.note, 'no snapshot is stored for this day');
+  assert.ok(!/NaN|undefined/.test(JSON.stringify(v)));
+});
+
+test('v8 changesPageHtml: date header, counts, rows with old -> new and direction, links, Atom, day selector', () => {
+  const prev = snap('2026-12-28', [
+    r('carbon', 'gemini-4-carbon', [5, 25], [4, 20], [0.8, 2], [4, 20]),
+    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [1.75, 5.5], [0.2, 0.6], null),
+  ]);
+  const cur = snap('2026-12-29', [
+    r('carbon', 'gemini-4-carbon', [2.5, 12.5], [4, 20], [0.8, 2], [4, 20]),
+    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [0.875, 2.75], [0.2, 0.6], null),
+  ]);
+  const rows = [{ slug: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }, { slug: 'z-ai-glm-5-3', name: 'GLM 5.3' }];
+  const view = dayChanges({ day: '2026-12-29', prev, cur, rows });
+  const html = changesPageHtml({ origin: 'https://board.example', fetchedAt: cur.fetched_at, day: '2026-12-29', days: ['2026-12-29', '2026-12-28'], view });
+  assert.ok(html.startsWith('<!doctype html>'));
+  assert.ok(html.includes('viewport') && html.includes('overflow-x:auto'), 'mobile-first with scrollable tables');
+  assert.ok(html.includes('Price changes — 2026-12-29'), 'the day is in the title');
+  assert.ok(html.includes('against 2026-12-28'));
+  for (const s of ['Every price change', 'Price changes', 'Models changed', 'Rose', 'Cut', 'Gemini 4 Carbon', 'GLM 5.3', 'Venice', 'OpenRouter', 'cut', '$5.00', '$2.50', '$25.00', '$12.50', '-50%', 'href="/m/gemini-4-carbon"', 'href="/feed.xml"', 'href="/stats"', 'href="/changes?date=2026-12-28"', 'Atom']) {
+    assert.ok(html.includes(s), `/changes has ${s}`);
+  }
+  assert.ok(html.includes('rel="alternate"') && html.includes('application/atom+xml'), 'Atom link in the head');
+  // every source was compared here: no unavailable pill, and AntSeed/Surplus read a real 0 changes
+  assert.ok(!html.includes('>unavailable<'), 'all four sources had prices on both days');
+  // a source absent on the earlier day says unavailable, never 0 changes
+  const prevNoAnt = snap('2026-12-28', [r('carbon', 'gemini-4-carbon', [5, 25], [4, 20], null, [4, 20])]);
+  const noAntView = dayChanges({ day: '2026-12-29', prev: prevNoAnt, cur, rows });
+  const noAntHtml = changesPageHtml({ origin: 'https://board.example', fetchedAt: cur.fetched_at, day: '2026-12-29', days: ['2026-12-29', '2026-12-28'], view: noAntView });
+  assert.ok(noAntHtml.includes('unavailable'), 'a source not read on both days says unavailable');
+  assert.ok(noAntHtml.includes('not compared: the source had no prices on both days'));
+  assert.ok(!/NaN|undefined/.test(html));
+  // a day with no change says "no changes"
+  const same = dayChanges({ day: '2026-12-29', prev, cur: prev, rows });
+  const noCh = changesPageHtml({ origin: 'https://board.example', fetchedAt: cur.fetched_at, day: '2026-12-29', days: ['2026-12-29', '2026-12-28'], view: same });
+  assert.ok(noCh.includes('no changes'));
+  assert.ok(noCh.includes('id="no-changes"'));
+  // no snapshot stored for the asked day
+  const missing = changesPageHtml({ origin: 'https://board.example', fetchedAt: cur.fetched_at, day: '2026-01-01', days: ['2026-12-29'], view: null, requested: '2026-01-01' });
+  assert.ok(missing.includes('No snapshot is stored for 2026-01-01'));
+  assert.ok(missing.includes('href="/changes?date=2026-12-29"'), 'the stored days are still offered');
+  // no snapshots at all is honest, not an empty table claiming 0 changes
+  const none = changesPageHtml({ origin: 'https://board.example', fetchedAt: null, day: '2026-12-29', days: [], view: null });
+  assert.ok(none.includes('No daily snapshot is stored yet'));
+  // tags balance
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'span', 'header', 'footer']) {
+    const open = (html.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (html.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `/changes ${t} tags balance`);
+  }
 });
 
 console.log(`\n${passed} stats tests passed${process.exitCode ? ' (with failures)' : ''}`);

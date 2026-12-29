@@ -4,7 +4,7 @@
 // served at /api/stats and the page. Pure functions, no network, no env.
 // Missing or failed reads are null (rendered as "—" or "unavailable"), never 0.
 
-import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS } from './lib.js';
+import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots } from './lib.js';
 
 const median = (arr) => {
   const a = (arr ?? []).filter((x) => typeof x === 'number' && Number.isFinite(x)).sort((p, q) => p - q);
@@ -767,10 +767,10 @@ export function indexDelta(today, yesterday) {
   };
 }
 
-/** Biggest movers since yesterday: the largest price change per 1M tokens on any source, from the
- *  day's diff (diffSnapshots against the last earlier stored snapshot). Ranked by |USD change| per
- *  1M tokens, ties by |% change|. Each mover carries both prices and its direction. */
-export function biggestMovers(diff, rows = [], n = 12) {
+/** Every price change in a day's diff, uncapped, one row per (model, source, field).
+ *  `dir` is 'up' | 'down' (the numeric direction); `move` is 'rose' | 'cut' (the plain word the
+ *  page prints). Sorted by |USD change| per 1M tokens, ties by |% change|, slug, source, field. */
+export function priceChanges(diff, rows = []) {
   const prices = Array.isArray(diff?.prices) ? diff.prices : [];
   const names = new Map();
   for (const r of rows ?? []) if (r && r.slug) names.set(r.slug, r.name ?? r.slug);
@@ -793,6 +793,7 @@ export function biggestMovers(diff, rows = [], n = 12) {
       abs_delta_usd: round(Math.abs(delta), 4),
       pct: p.pct === null || p.pct === undefined ? null : round(Number(p.pct), 1),
       dir: delta > 0 ? 'up' : 'down',
+      move: delta > 0 ? 'rose' : 'cut',
       spot: p.spot === true,
       url: `/m/${encodeURIComponent(p.slug)}`,
     });
@@ -802,6 +803,15 @@ export function biggestMovers(diff, rows = [], n = 12) {
     || String(a.slug).localeCompare(String(b.slug))
     || String(a.source).localeCompare(String(b.source))
     || String(a.field).localeCompare(String(b.field)));
+  return all;
+}
+
+/** Biggest movers since yesterday: the largest price change per 1M tokens on any source, from the
+ *  day's diff (diffSnapshots against the last earlier stored snapshot). Ranked by |USD change| per
+ *  1M tokens, ties by |% change|. Each mover carries both prices and its direction. */
+export function biggestMovers(diff, rows = [], n = 12) {
+  const prices = Array.isArray(diff?.prices) ? diff.prices : [];
+  const all = priceChanges(diff, rows);
   const cap = Math.max(1, Math.min(50, Number(n) || 12));
   const movers = all.slice(0, cap).map((m, i) => ({ rank: i + 1, ...m }));
   return {
@@ -813,5 +823,78 @@ export function biggestMovers(diff, rows = [], n = 12) {
     note: movers.length
       ? null
       : (diff?.against_day ? 'no comparable price change against the last stored day' : 'no earlier day snapshot is stored yet, so there is nothing to compare against'),
+  };
+}
+
+/** Which sources a snapshot actually holds prices for: true = it has priced rows from that source,
+ *  false = it does not (the source was not read / did not answer that day). null for no snapshot.
+ *  surplus_spot follows the snapshot's spot_ok flag: a day whose Surplus live spot read failed
+ *  holds no spot asks, so its spot column cannot be compared. */
+export function sourcePresence(snap) {
+  if (!snap) return null;
+  const has = (key) => (snap.rows ?? []).some((r) => Array.isArray(r[key]) && r[key].length === 2 && r[key][0] !== null && r[key][1] !== null);
+  return {
+    venice: has('v'),
+    openrouter: has('o'),
+    antseed: has('a'),
+    surplus: snap.surplus ? snap.surplus.spot_ok !== false && has('x') : false,
+  };
+}
+
+export const CHANGE_SOURCES = ['venice', 'openrouter', 'antseed', 'surplus'];
+
+/** One UTC day's full change list: the diff of that day's snapshot against the previous stored day
+ *  (diffSnapshots, the same function /api/changes, /api/movers and /feed.xml use), plus the counts
+ *  the /changes page prints. Per source: `compared` says whether both days held that source at all.
+ *  A source that was not read on both days is `compared:false` with its change count null — the
+ *  page prints "unavailable", never 0 changes. A compared source with no change is a real 0
+ *  ("no changes"). Returns { day, against_day, changes, counts, by_source, added, removed, note }. */
+export function dayChanges({ day = null, prev = null, cur = null, rows = [] } = {}) {
+  const diff = cur ? diffSnapshots(prev, cur) : { prices: [], added: [], removed: [], against_day: null };
+  const changes = priceChanges(diff, rows);
+  const curPres = sourcePresence(cur);
+  const prevPres = sourcePresence(prev);
+  const bySource = {};
+  for (const src of CHANGE_SOURCES) {
+    const list = changes.filter((c) => c.source === src);
+    // both days must hold the source for a count to mean anything
+    const compared = Boolean(prevPres && curPres && prevPres[src] === true && curPres[src] === true);
+    bySource[src] = {
+      changes: compared ? list.length : null,
+      compared,
+      unavailable: compared ? null : 'not compared: the source had no prices on both days',
+    };
+  }
+  const changedModels = new Set(changes.map((c) => c.slug));
+  const rose = changes.filter((c) => c.move === 'rose').length;
+  const cut = changes.filter((c) => c.move === 'cut').length;
+  const anyCompared = Object.values(bySource).some((s) => s.compared);
+  const note = !cur
+    ? 'no snapshot is stored for this day'
+    : (!prev
+      ? 'no earlier stored day to compare against: this is the first day'
+      : (!anyCompared
+        ? 'no source had prices on both days: nothing can be compared'
+        : (changes.length === 0 ? 'no changes' : null)));
+  return {
+    day,
+    against_day: prev?.day ?? null,
+    changes,
+    counts: {
+      changes: changes.length,
+      models: changedModels.size,
+      rose,
+      cut,
+      added: (diff.added ?? []).length,
+      removed: (diff.removed ?? []).length,
+    },
+    by_source: bySource,
+    added: diff.added ?? [],
+    removed: diff.removed ?? [],
+    diem: diff.diem ?? null,
+    antseed: diff.antseed ?? null,
+    surplus: diff.surplus ?? null,
+    compared: Boolean(prev),
+    note,
   };
 }

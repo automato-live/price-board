@@ -45,6 +45,7 @@ function fakeD1(opts = {}) {
   const index = new Map();
   let diemLast = null;
   let surplusLast = null;
+  const cronRuns = []; // v8: the scheduled job's rows
   const indexCols = new Set(opts.indexSchema === 'v6' ? IDX_V6_COLS : IDX_COLS);
   const sqlError = (msg) => { throw new Error(msg); };
   const listCols = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
@@ -64,6 +65,10 @@ function fakeD1(opts = {}) {
         }
         if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
         if (/SELECT json, markets, read_at FROM surplus_markets_last/.test(sql)) return surplusLast;
+        if (/SELECT ran_at, day, ok, note FROM cron_runs ORDER BY id DESC LIMIT 1/.test(sql)) {
+          const last = cronRuns[cronRuns.length - 1];
+          return last ? { ran_at: last.ran_at, day: last.day, ok: last.ok, note: last.note } : null;
+        }
         return null;
       },
       async all() {
@@ -88,6 +93,8 @@ function fakeD1(opts = {}) {
         const addCol = /^ALTER TABLE price_index ADD COLUMN (\w+)/.exec(sql);
         if (addCol) { if (opts.alterFails) sqlError('table price_index cannot be altered'); indexCols.add(addCol[1]); return { success: true }; }
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
+        if (/INSERT INTO cron_runs \(ran_at, day, ok, note\)/.test(sql)) { cronRuns.push({ ran_at: args[0], day: args[1], ok: args[2], note: args[3] }); return { success: true }; }
         const ins = /^INSERT OR IGNORE INTO price_index \((.+)\) VALUES \(/.exec(sql);
         if (ins) {
           const cols = listCols(ins[1]);
@@ -112,7 +119,7 @@ function fakeD1(opts = {}) {
     };
     return s;
   };
-  return { rows, index, indexCols, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; }, get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; } };
+  return { rows, index, indexCols, cronRuns, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; }, get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; } };
 }
 
 globalThis.fetch = async (url, init = {}) => {
@@ -156,7 +163,7 @@ const routes = [
   '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
   '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
   '/stats', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
-  '/api/movers', '/sitemap.xml',
+  '/api/movers', '/sitemap.xml', '/changes', '/changes?date=2020-01-01',
 ];
 let fails = 0;
 for (const r of routes) {
@@ -587,6 +594,62 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   assert.ok([...dbv4.index.values()].some((r) => r.day === today), 'a table that cannot be altered still stores the day, with the v6 columns');
   console.log('v7 price_index migration: 3 spot columns added on a pre-v7 table, and the v6-column fallback stores the day');
   globalThis.fetch = realFetch;
+}
+
+// ── v8: the /changes page, the cron daily job (scheduled) and the cron record in /api/health ──
+{
+  // 1) /changes is a server-rendered page of the day's changes, with the day selector and the Atom link
+  const ch = await call('/changes');
+  assert.equal(ch.res.status, 200);
+  assert.ok(ch.res.headers.get('content-type').includes('text/html'));
+  assert.ok(ch.text.startsWith('<!doctype html>'));
+  assert.ok(ch.text.includes(`Price changes — ${today}`), '/changes defaults to today');
+  assert.ok(ch.text.includes('against ' + yday), '/changes compares against the previous stored day');
+  assert.ok(ch.text.includes('Every price change') && ch.text.includes('Changes by source'));
+  assert.ok(ch.text.includes('href="/feed.xml"') && ch.text.includes('href="/stats"') && ch.text.includes('application/atom+xml'));
+  assert.ok(ch.text.includes(`href="/changes?date=${yday}"`), 'the day selector links to the stored days');
+  assert.ok(ch.text.includes('overflow-x:auto'), 'tables scroll on a phone');
+  assert.ok(ch.text.includes('href="/m/gemini-4-carbon"'), 'each model links to its page');
+  assert.ok(!/NaN|undefined/.test(ch.text), 'no NaN or undefined on /changes');
+  const chd = await call(`/changes?date=${yday}`);
+  assert.equal(chd.res.status, 200);
+  assert.ok(chd.text.includes(`Price changes — ${yday}`), '?date= picks a stored day');
+  const chNone = await call('/changes?date=2020-01-01');
+  assert.equal(chNone.res.status, 200);
+  assert.ok(chNone.text.includes('No snapshot is stored for 2020-01-01'), 'an unknown day is named, not silently today');
+  console.log(`v8 /changes: ${ch.text.length} bytes, ${today} vs ${yday}, day selector + Atom link + per-source counts; ?date= works`);
+
+  // 2) the cron daily job: a fresh day + DB, scheduled() writes the snapshot and index row with no visit
+  const wv8 = (await import('../worker/index.js?smoke=v8')).default;
+  const dbv8 = fakeD1();
+  const envv8 = { DB: dbv8 };
+  const h0 = await wv8.fetch(new Request('https://app-price-board.example/api/health'), envv8, {});
+  const h0b = JSON.parse(await h0.text());
+  assert.ok(h0b.cron, '/api/health has a cron block');
+  assert.equal(h0b.cron.last_run_at, null, 'no run yet: last_run_at null, never a fake time');
+  assert.equal(h0b.cron.ok, null, 'never true before a run');
+  assert.equal(h0b.cron.age_hours, null);
+  assert.equal(h0b.cron_schedule, '5 0 * * *');
+  const run = await wv8.scheduled({ cron: '5 0 * * *', scheduledTime: Date.now() }, envv8, { waitUntil: (p) => p });
+  assert.equal(run.ok, true, `the scheduled run succeeded: ${run.note}`);
+  assert.equal(run.cron, '5 0 * * *');
+  assert.equal(dbv8.rows.size, 1, 'the cron wrote the day snapshot with no request at all');
+  assert.equal(dbv8.index.size, 1, 'the cron wrote the day price_index row with no request at all');
+  assert.equal(dbv8.cronRuns.length, 1, 'the run is recorded in cron_runs');
+  assert.equal(dbv8.cronRuns[0].ok, 1);
+  const h1 = await wv8.fetch(new Request('https://app-price-board.example/api/health'), envv8, {});
+  const h1b = JSON.parse(await h1.text());
+  assert.equal(h1b.cron.ok, true, '/api/health shows the cron run as ok');
+  assert.equal(h1b.cron.last_day, today);
+  assert.ok(h1b.cron.last_run_at);
+  assert.ok(typeof h1b.cron.age_hours === 'number' && h1b.cron.age_hours < 1);
+  // a second run the same day writes nothing again but is still recorded ok
+  const run2 = await wv8.scheduled({ cron: '5 0 * * *' }, envv8, { waitUntil: (p) => p });
+  assert.equal(run2.ok, true);
+  assert.equal(dbv8.rows.size, 1, 'still one snapshot row for the day');
+  assert.equal(dbv8.index.size, 1, 'still one index row for the day');
+  assert.equal(dbv8.cronRuns.length, 2, 'both runs recorded');
+  console.log('v8 cron: scheduled() writes the day snapshot + index row with no visit, records the run in cron_runs, and /api/health.cron surfaces it (null before the first run)');
 }
 const page = await call('/');
 console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);

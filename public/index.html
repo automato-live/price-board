@@ -136,7 +136,7 @@
 <div class="topbar">
   <span class="brand"><i></i>inference price board</span>
   <nav class="topnav">
-    <a href="/stats">Statistics</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
+    <a href="/stats">Statistics</a><a href="/changes">Changes</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
   </nav>
 </div>
 <header class="hero">
@@ -285,7 +285,7 @@
     <li><span class="mono">GET /api/changes</span><span class="r muted tiny">what moved vs the last stored UTC day</span></li>
     <li><span class="mono">GET /api/alerts</span><span class="r muted tiny">the same diff as a flat alert list</span></li>
     <li><span class="mono">GET /feed.xml</span><span class="r muted tiny">Atom 1.0 feed of the day's changes</span></li>
-    <li><span class="mono">GET /sitemap.xml</span><span class="r muted tiny">home, /stats, /llms.txt and every /m/&lt;slug&gt; model page</span></li>
+    <li><span class="mono">GET /sitemap.xml</span><span class="r muted tiny">home, /stats, /changes, /llms.txt and every /m/&lt;slug&gt; model page</span></li>
     <li><span class="mono">GET /api/cheapest?n=20</span><span class="r muted tiny">matched, priced models, lowest blended price first</span></li>
     <li><span class="mono">GET /api/history?slug=gemini-4-carbon</span><span class="r muted tiny">price per source by day</span></li>
     <li><span class="mono">GET /api/watchlist?slugs=a,b,c</span><span class="r muted tiny">the rows for a watchlist</span></li>
@@ -298,9 +298,10 @@
     <li><span class="mono">GET /card/spread.png?slug=&lt;slug&gt;</span><span class="r muted tiny">one model as bars: blended price per source, with its in/out price</span></li>
     <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page</span></li>
     <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: daily price index with history chart and vs-yesterday delta, biggest movers, gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
+    <li><span class="mono">GET /changes</span><span class="r muted tiny">every price change per UTC day across the stored snapshots: model, source, old → new per 1M, % change, direction (rose / cut); <code>?date=YYYY-MM-DD</code> for one day</span></li>
     <li><span class="mono">GET /badge/&lt;slug&gt;.svg</span><span class="r muted tiny">embeddable SVG badge: "&lt;source&gt; cheapest $in/$out"; /badge/site.svg for the board</span></li>
     <li><span class="mono">GET /api/prices.csv</span><span class="r muted tiny">the table as CSV</span></li>
-    <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered</span></li>
+    <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered, plus <code>cron</code>: the daily job's last run (last_run_at, last_day, ok, age_hours) from D1</span></li>
   </ul>
 <pre>curl -s "$(location.origin)/api/model?slug=gemini-4-carbon"</pre>
 </div>

@@ -151,7 +151,7 @@ export function statsPageHtml(stats, { origin = '', fetchedAt = null, index = nu
   <h2>Biggest movers since yesterday</h2>
   <p class="tiny muted">The largest price change per 1M tokens on any source, input and output listed separately, against the last stored UTC day snapshot${mvDay ? ` (${xesc(mvDay)})` : ''}. Ranked by the size of the change in USD per 1M tokens.${mv?.count ? ` Top ${xesc(fmtNum(mv.count))} of ${xesc(fmtNum(mv.total_changes ?? 0))} changes.` : ''}</p>
   ${moversBody}
-  <p class="tiny muted">A Surplus spot ask is a live spot market that varies per offer. A failed read is "—", never 0. JSON: <a href="/api/movers" class="mono">/api/movers</a>.</p>
+  <p class="tiny muted">A Surplus spot ask is a live spot market that varies per offer. A failed read is "—", never 0. JSON: <a href="/api/movers" class="mono">/api/movers</a> · every change for the day: <a href="/changes">/changes</a>.</p>
 </section>`;
 
   const histSvg = hist ? gapHistogramSvg(hist) : '';
@@ -240,7 +240,7 @@ ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Li
 <style>${STATS_CSS}</style>
 </head>
 <body>
-<p class="tiny nav"><a href="/">← price board</a> · <a href="/cards">stat cards</a> · <a href="/feed.xml">changes</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/stats" class="mono">/api/stats</a></p>
+<p class="tiny nav"><a href="/">← price board</a> · <a href="/changes">changes by day</a> · <a href="/cards">stat cards</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/stats" class="mono">/api/stats</a></p>
 <header>
   <h1>Inference statistics</h1>
   <p class="sub">The same model priced on Venice, OpenRouter, AntSeed and Surplus Intelligence, and what the on-chain numbers say. Server-rendered from a live read at ${xesc(when(readAt))} UTC${st.day ? ` · day ${xesc(st.day)}` : ''}. No key, no client script.</p>
