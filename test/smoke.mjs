@@ -163,7 +163,7 @@ const routes = [
   '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
   '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
   '/stats', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
-  '/api/movers', '/sitemap.xml', '/changes', '/changes?date=2020-01-01',
+  '/api/movers', '/sitemap.xml', '/changes', '/changes?date=2020-01-01', '/calculator',
 ];
 let fails = 0;
 for (const r of routes) {
@@ -650,6 +650,125 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   assert.equal(dbv8.index.size, 1, 'still one index row for the day');
   assert.equal(dbv8.cronRuns.length, 2, 'both runs recorded');
   console.log('v8 cron: scheduled() writes the day snapshot + index row with no visit, records the run in cron_runs, and /api/health.cron surfaces it (null before the first run)');
+}
+// v9: per-row freshness on the live routes — the matched split, each source's own read time, and a
+// stale read flagged with its age (never hidden, never a bare "stale")
+{
+  const p = (await call('/api/prices')).body;
+  const m = p.rows.filter((r) => r.matched && r.cheapest);
+  assert.ok(m.length >= 1, 'v9: a matched priced row exists');
+  assert.ok(m[0].matched_at_by_source && m[0].matched_at_by_source.venice, 'v9: the row carries each source read time');
+  assert.ok(m[0].oldest_source && typeof m[0].oldest_source_age_at_match === 'number', 'v9: the row carries the oldest source and its age');
+  assert.ok(p.counts.matched_all_fresh + p.counts.matched_with_stale_flagged === p.counts.matched_total, 'v9: the matched split adds up');
+  const st = (await call('/api/stats')).body;
+  assert.ok(Array.isArray(st.matched_list) && st.matched_list.length === m.length, 'v9: /api/stats matched_list has one entry per matched row');
+  assert.equal(st.matched_total, p.counts.matched_total, 'v9: /api/stats agrees with /api/prices on matched_total');
+  assert.equal(st.matched_all_fresh + st.matched_with_stale_flagged, st.matched_total, 'v9: the stats split adds up');
+  const statsPage = await call('/stats');
+  assert.ok(statsPage.text.includes('id="freshness"'), 'v9: /stats has the matched freshness section');
+  assert.ok(statsPage.text.includes('matched_at_by_source'), 'v9: and names the JSON field');
+  const idxCard = await call('/card/index.svg');
+  assert.ok(idxCard.text.includes('matched_total'), 'v9: the index card prints the split');
+  // a stale Surplus spot read: flagged with its age, still counted in matched_total
+  const wv9 = (await import('../worker/index.js?smoke=v9')).default;
+  const dbv9 = fakeD1();
+  dbv9.surplusLast = { json: JSON.stringify(SURPLUS_MARKETS), markets: SURPLUS_MARKETS.markets.length, read_at: new Date(Date.now() - 3600 * 1000).toISOString() };
+  const envv9 = { DB: dbv9 };
+  const realFetch = globalThis.fetch;
+  const prevMarkets = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).startsWith('https://api.surplusintelligence.ai/api/markets')) return new Response('down', { status: 503 });
+    return prevMarkets(url, init);
+  };
+  const p9res = await wv9.fetch(new Request('https://app-price-board.example/api/prices'), envv9, {});
+  const p9 = JSON.parse(await p9res.text());
+  globalThis.fetch = realFetch;
+  assert.equal(p9.surplus.markets_stale, true, 'v9: the spot read is served stale');
+  const staleRow = p9.rows.find((r) => r.matched && Array.isArray(r.stale_sources) && r.stale_sources.includes('surplus'));
+  assert.ok(staleRow, 'v9: a matched row flags the stale source');
+  assert.equal(staleRow.matched_all_fresh, false);
+  assert.ok(/^stale, /.test(staleRow.stale_sources_detail[0].label), 'v9: the stale source prints its age, never a bare "stale"');
+  assert.ok(p9.counts.matched_with_stale_flagged >= 1 && p9.counts.matched_with_stale_flagged < p9.counts.matched_total, 'v9: stale-flagged is a subset of matched_total');
+  console.log(`v9 freshness: ${m.length} matched rows, split total ${p.counts.matched_total} / all_fresh ${p.counts.matched_all_fresh} / stale_flagged ${p.counts.matched_with_stale_flagged}; oldest source ${m[0].oldest_source} ${m[0].oldest_source_age_at_match}s; stale label "${staleRow.stale_sources_detail[0].label}"`);
+}
+// v10: the workload cost calculator at /calculator
+{
+  const calc = await call('/calculator');
+  assert.equal(calc.res.status, 200, '/calculator answers 200');
+  assert.ok(calc.text.includes('<title>Workload cost calculator'), 'calculator title');
+  for (const s of ['id="calc-model"', 'id="calc-model-list"', 'id="calc-in"', 'id="calc-out"', 'id="calc-result"', 'data-preset="chat"', 'data-preset="coding"', '2M in / 0.3M out per day', '20M in / 2M out per day', "fetch('/api/prices')", '/calculator?model=', '0.75 x input + 0.25 x output', 'never $0']) {
+    assert.ok(calc.text.includes(s), `calculator page has ${s}`);
+  }
+  assert.ok(!/NaN|undefined/.test(calc.text), 'no NaN or undefined on /calculator');
+  assert.ok(!/src="https?:/.test(calc.text), 'nothing loaded from outside');
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'ul', 'li', 'button', 'datalist', 'label', 'noscript', 'header', 'footer']) {
+    const open = (calc.text.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (calc.text.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `/calculator ${t} tags balance`);
+  }
+  const sm = await call('/sitemap.xml');
+  assert.ok(sm.text.includes('<loc>https://app-price-board.example/calculator</loc>'), 'sitemap lists /calculator');
+  const ll = await call('/llms.txt');
+  assert.ok(ll.text.includes('/calculator'), 'llms.txt names /calculator');
+  const nf = await call('/api/nope');
+  assert.ok(nf.body.endpoints.includes('/calculator'), 'the 404 endpoint list names /calculator');
+  const stp = await call('/stats');
+  assert.ok(stp.text.includes('href="/calculator"'), '/stats links to /calculator');
+  const chp = await call('/changes');
+  assert.ok(chp.text.includes('href="/calculator"'), '/changes links to /calculator');
+  console.log(`v10 calculator: /calculator ${calc.text.length} bytes, presets + datalist + /api/prices fetch; linked from /stats, /changes, sitemap and llms.txt`);
+}
+// v11: the MCP endpoint at POST /mcp (JSON-RPC 2.0) + /model/<slug>
+{
+  const post = async (body) => {
+    const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    }), env, {});
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch {}
+    return { res, text, json };
+  };
+  const init = await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } } });
+  assert.equal(init.res.status, 200, '/mcp initialize 200');
+  assert.equal(init.json.result.serverInfo.name, 'inference-price-board');
+  assert.deepEqual(init.json.result.capabilities, { tools: {} });
+  const notif = await post({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(notif.res.status, 202, 'notifications/initialized 202');
+  assert.equal(notif.text, '', 'no body on a notification');
+  const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  assert.equal(list.json.result.tools.length, 5, '5 tools');
+  const callRes = await post({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
+  const payload = JSON.parse(callRes.json.result.content[0].text);
+  assert.ok(['venice', 'openrouter', 'antseed', 'surplus'].includes(payload.model.cheapest.source), 'get_model_price names the cheapest venue');
+  assert.ok(payload.model.venice && payload.model.openrouter, 'get_model_price returns each source');
+  const cheapest = await post({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 3 } } });
+  const cp = JSON.parse(cheapest.json.result.content[0].text);
+  assert.ok(cp.models.length >= 1 && cp.models.length <= 3, 'cheapest_models ranked');
+  const unknown = await post({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'nope-nope' } } });
+  assert.equal(unknown.json.result.isError, true, 'unknown model is isError:true');
+  const badJson = await post('{oops');
+  assert.equal(badJson.json.error.code, -32700, 'bad JSON is -32700');
+  const badMethod = await post({ jsonrpc: '2.0', id: 6, method: 'nope/nope' });
+  assert.equal(badMethod.json.error.code, -32601, 'unknown method is -32601');
+  const batch = await post([
+    { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'diem', arguments: {} } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'price_index', arguments: {} } },
+  ]);
+  assert.ok(Array.isArray(batch.json) && batch.json.length === 2, 'batch answers 2 of 3 (notification dropped)');
+  const diemOut = JSON.parse(batch.json[0].result.content[0].text);
+  assert.ok(diemOut.staked > 0, 'diem tool returns staked count');
+  const desc = await call('/mcp');
+  assert.equal(desc.res.status, 200, 'GET /mcp 200');
+  assert.equal(desc.body.endpoint, 'https://app-price-board.example/mcp');
+  const mpModel = await call('/model/gemini-4-carbon');
+  assert.equal(mpModel.res.status, 200, '/model/<slug> 200');
+  assert.ok(mpModel.text.includes('Day (UTC)'), '/model page has the daily history table');
+  const llmsMcp = await call('/llms.txt');
+  assert.ok(llmsMcp.text.includes('/mcp') && llmsMcp.text.includes('get_model_price'), 'llms.txt names /mcp and its tools');
+  console.log(`v11 mcp: initialize + 202 notification + ${list.json.result.tools.length} tools + get_model_price (${payload.model.cheapest.source} cheapest) + batch + -32700/-32601; GET /mcp ${desc.text.length}b; /model/<slug> ${mpModel.text.length}b`);
 }
 const page = await call('/');
 console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);

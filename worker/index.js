@@ -12,10 +12,13 @@
 //                                  + history chart + index vs yesterday, biggest movers, inline SVG charts
 //   GET /changes                   server-rendered list of every price change per UTC day across the
 //                                  stored snapshots (all four sources); /changes?date=YYYY-MM-DD for one day
+//   GET /calculator                v10 interactive workload cost calculator: pick a model, tokens per
+//                                  day, get the 30-day bill per venue sorted cheapest first, the % vs
+//                                  the priciest, the cheapest model anywhere; ?model=&in=&out= shareable
 //   GET /badge/site.svg            embeddable shields-style site badge
 //   GET /badge/<slug>.svg          embeddable shields-style badge for one model
 //   GET /feed.xml                  Atom 1.0 feed of the day's changes
-//   GET /sitemap.xml               home, /stats, /llms.txt and every /m/<slug>, lastmod = today
+//   GET /sitemap.xml               home, /stats, /changes, /calculator, /llms.txt and every /m/<slug>, lastmod = today
 //   GET /llms.txt                  what this board is, its endpoints, units and sources
 //   GET /api/prices                every row: Venice, OpenRouter, AntSeed, Surplus, cheapest, % gap
 //   GET /api/model?slug=<id>       one model, with its history
@@ -37,9 +40,14 @@ import {
   URLS, DIEM, BLEND, BLEND_BASIS,
   parseVenice, parseOpenRouter, parseAntSeed, parseSurplusPrices, parseSurplusMarkets, marketsPayloadList, splitSpotRead,
   buildRows, cheapestList, freeRows, paidRows,
-  makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId,
+  makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId, compactKey,
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
+  annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
 } from './lib.js';
+import {
+  MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
+  mcpHandleBody, mcpDescription, mcpDescriptionHtml, toolContent, toolError,
+} from './mcp.js';
 import { changesPageHtml } from './changes-page.js';
 import {
   parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers,
@@ -49,6 +57,7 @@ import {
 import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
 import { statsPageHtml } from './stats-page.js';
+import { calculatorPageHtml } from './calculator.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -181,12 +190,12 @@ async function fetchSurplusMarkets() {
       const list = marketsPayloadList(raw);
       if (!list) { lastError = 'no markets list in the response'; continue; }
       if (list.length === 0) { lastError = 'empty markets list'; continue; }
-      return { list, attempts: attempt + 1, error: null };
+      return { list, attempts: attempt + 1, error: null, read_at: nowIso() };
     } catch (e) {
       lastError = String(e?.message ?? e).slice(0, 120);
     }
   }
-  return { list: null, attempts: SURPLUS_MARKETS_RETRIES + 1, error: lastError ?? 'no answer' };
+  return { list: null, attempts: SURPLUS_MARKETS_RETRIES + 1, error: lastError ?? 'no answer', read_at: null };
 }
 
 // ── D1: last good Surplus /api/markets read (table surplus_markets_last, one row) ──
@@ -234,9 +243,10 @@ async function storeSurplusMarketsLast(env, list, readAt) {
 async function readSurplus(env) {
   const out = { ok: false, fetched_at: nowIso(), source: 'Surplus Intelligence: api.surplusintelligence.ai/v1/prices and /api/markets' };
   const [pRes, mRead] = await Promise.all([
-    getJson(URLS.surplusPrices).then((v) => ({ ok: true, v }), (e) => ({ ok: false, e })),
+    getJson(URLS.surplusPrices).then((v) => ({ ok: true, v, read_at: nowIso() }), (e) => ({ ok: false, e, read_at: nowIso() })),
     fetchSurplusMarkets(),
   ]);
+  out.prices_read_at = pRes.read_at ?? null;
   let prices = [];
   if (pRes.ok) {
     prices = parseSurplusPrices(pRes.v);
@@ -250,12 +260,14 @@ async function readSurplus(env) {
   out.markets_attempts = mRead.attempts;
   if (Array.isArray(mRead.list)) {
     const markets = parseSurplusMarkets({ markets: mRead.list });
+    const marketsReadAt = mRead.read_at ?? nowIso();
     out.markets = markets;
     out.markets_ok = markets.length > 0;
     out.markets_stale = false;
-    out.markets_read_at = out.fetched_at;
+    out.markets_read_at = marketsReadAt;
+    out.markets_attempt_at = marketsReadAt;
     if (!out.markets_ok) out.markets_error = 'markets list had no readable row';
-    else await storeSurplusMarketsLast(env, mRead.list, out.fetched_at);
+    else await storeSurplusMarketsLast(env, mRead.list, marketsReadAt);
   } else {
     out.markets = null;
     out.markets_ok = false;
@@ -299,6 +311,7 @@ async function readAntSeed() {
     out.listings_read = listings.length;
     out.partial = listings.length < total;
     out.ok = listings.length > 0;
+    out.listings_read_at = nowIso();
     out.as_of_block = p1?.meta?.as_of_block ?? null;
     out.generated_at = p1?.meta?.generated_at ?? null;
     out.source = 'antseedstats.com/api/v1/prices?trusted=true (CC BY 4.0, antseedstats.com)';
@@ -340,9 +353,12 @@ async function getBoard(env, { fresh = false } = {}) {
   mem.inflight = (async () => {
     const fetched_at = nowIso();
     const errors = {};
+    // v9: each source's own read completion time (not one shared date for every source)
+    let veniceReadAt = null;
+    let openrouterReadAt = null;
     const [vRes, oRes, asRes, spRes, diemFresh] = await Promise.all([
-      getJson(URLS.venice).catch((e) => ((errors.venice = String(e?.message ?? e).slice(0, 120)), null)),
-      getJson(URLS.openrouter).catch((e) => ((errors.openrouter = String(e?.message ?? e).slice(0, 120)), null)),
+      getJson(URLS.venice).then((v) => { veniceReadAt = nowIso(); return v; }).catch((e) => ((errors.venice = String(e?.message ?? e).slice(0, 120)), null)),
+      getJson(URLS.openrouter).then((v) => { openrouterReadAt = nowIso(); return v; }).catch((e) => ((errors.openrouter = String(e?.message ?? e).slice(0, 120)), null)),
       readAntSeed(),
       readSurplus(env),
       readDiem(),
@@ -440,8 +456,41 @@ async function getBoard(env, { fresh = false } = {}) {
             ? 'the live spot market read did not answer; using the last good read from D1 (markets_read_at), marked stale'
             : 'the spot ask is a live spot market that varies per offer; the reference price is the listed one')),
     };
+    // v9: per-row freshness. Each source's own read timestamp (never one shared date), the age of
+    // the oldest read used in a match, and which sources were served stale (a last-good read kept
+    // from D1 after a failed fetch). Annotates every matched priced row before anything counts them.
+    const matched_at = nowIso();
+    const read_at_by_source = {
+      venice: veniceReadAt,
+      openrouter: openrouterReadAt,
+      antseed: asRes.listings_read_at ?? null,
+      surplus_prices: spRes.prices_read_at ?? null,
+      surplus_markets: spotOK ? (spRes.markets_read_at ?? null) : null,
+      diem: diem?.unavailable ? null : (diem?.read_at ?? diem?.fetched_at ?? null),
+    };
+    const stale_by_source = {
+      venice: false,
+      openrouter: false,
+      antseed: false,
+      surplus_markets: spotOK && spRes.markets_stale === true,
+      diem: diem?.stale === true,
+    };
+    annotateRowFreshness(rows, { matched_at, read_at: read_at_by_source, stale: stale_by_source });
+    // v9: a stale DIEM read carries its age on the board payload too ("stale, 24h"), never a bare "stale"
+    const diemStaleSecs = diem?.stale === true ? ageSeconds(diem.read_at ?? diem.fetched_at ?? null, matched_at) : null;
+    const diemOut = diem?.stale === true
+      ? { ...diem, stale_age_seconds: diemStaleSecs, stale_age_hours: diemStaleSecs === null ? null : Math.round((diemStaleSecs / 3600) * 100) / 100, stale_label: staleAgeLabel(diem.read_at ?? diem.fetched_at ?? null, matched_at) }
+      : diem;
+    const matchedPaid = paid.filter((r) => r && r.matched);
+    // the same set the headline matched count in /api/stats is counted on (matched_rows): a matched
+    // priced row with a cheapest blended price
+    const matchedCounted = matchedPaid.filter((r) => r.cheapest && r.cheapest.blend !== null && r.cheapest.blend !== undefined);
+    const matchedStaleFlagged = matchedCounted.filter((r) => Array.isArray(r.stale_sources) && r.stale_sources.length > 0).length;
     const board = {
       fetched_at,
+      matched_at,
+      read_at_by_source,
+      stale_by_source,
       cache_seconds: Math.round(CACHE_MS / 1000),
       blend_basis: BLEND_BASIS,
       blend_weights: BLEND,
@@ -455,11 +504,18 @@ async function getBoard(env, { fresh = false } = {}) {
         // null, never 0, when the live spot market was not read
         surplus_markets: spotOK ? (spRes.market_models ?? null) : null,
         matched_surplus: matchedSp,
-        matched_any: paid.filter((r) => r.matched).length,
+        matched_any: matchedPaid.length,
+        // v9: the headline matched count, split three ways. A row with a stale-but-flagged source
+        // (e.g. the Surplus live spot read kept from D1) counts in matched_total and
+        // matched_with_stale_flagged, never in matched_all_fresh.
+        matched_total: matchedCounted.length,
+        matched_all_fresh: matchedCounted.length - matchedStaleFlagged,
+        matched_with_stale_flagged: matchedStaleFlagged,
         free_rows: free.length,
         paid_rows: paid.length,
       },
-      diem,
+      // v9: a stale read prints its age ("stale, 24h") on the board payload too, never a bare "stale"
+      diem: diemOut,
       antseed,
       surplus,
       sources: SOURCES,
@@ -718,7 +774,19 @@ async function indexFor(env, board) {
   } else {
     history = [...stored, today];
   }
-  today = { ...today, gap_source: gapSource };
+  // v9: the matched count split three ways (all fresh / with a stale-but-flagged source) is a
+  // property of the read that wrote the day's numbers. It is carried on today's live row when the
+  // numbers are this read's (live, or a merged fill-in); a day served from its stored row keeps the
+  // stored total and leaves the split null (unknown for that read) — never a made-up 0.
+  const splitIsLive = live.spot_ok === true && Number(today.matched) === Number(live.matched);
+  today = {
+    ...today,
+    gap_source: gapSource,
+    matched_total: today.matched ?? null,
+    matched_all_fresh: splitIsLive ? live.matched_all_fresh : null,
+    matched_with_stale_flagged: splitIsLive ? live.matched_with_stale_flagged : null,
+    matched_split_from: splitIsLive ? 'live read' : 'stored row (split not stored per day)',
+  };
   history = history.map((r) => (r.day === day ? today : r)).slice(-60);
   const prev = history.filter((r) => r.day && r.day < day).slice(-1)[0] ?? null;
   const delta = indexDelta(today, prev);
@@ -988,6 +1056,275 @@ function alertsFrom(diff, day, againstDay) {
   return { day, against_day: againstDay ?? null, count: out.length, alerts: out };
 }
 
+// ── v11: the MCP tools (POST /mcp, JSON-RPC 2.0). Each returns the JSON payload a tools/call
+// content block carries. A bad tool name or bad args is an honest isError:true result, and an
+// unknown model says "not found" — never a zero. A failed source read stays null / unavailable.
+const MCP_TOOL_SET = new Set(MCP_TOOL_NAMES);
+const mcpNum = (v, fallback) => {
+  if (v === null || v === undefined || v === '') return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+/** Resolve a model argument: slug, Venice id, OpenRouter id, or a display name ("Gemini 4 Carbon"). */
+function mcpFindRow(rows, q) {
+  const raw = typeof q === 'string' ? q.trim() : '';
+  if (!raw) return null;
+  const direct = findRow(rows, raw);
+  if (direct) return direct;
+  const ql = raw.toLowerCase();
+  const key = compactKey(normalizeId(ql).slug || ql);
+  return (rows ?? []).find((r) => String(r.name ?? '').toLowerCase() === ql || compactKey(r.slug) === key || r.key === key) ?? null;
+}
+
+/** The freshness block for one row (v9 fields when the row is matched and priced; null otherwise). */
+function mcpFreshness(row, board) {
+  if (!row) return null;
+  return {
+    matched_at: row.matched_at ?? board.matched_at ?? null,
+    matched_at_by_source: row.matched_at_by_source ?? null,
+    oldest_source: row.oldest_source ?? null,
+    oldest_source_read_at: row.oldest_source_read_at ?? null,
+    oldest_source_age_at_match_seconds: row.oldest_source_age_at_match ?? null,
+    oldest_source_age_at_match_hours: row.oldest_source_age_at_match_hours ?? null,
+    stale_sources: Array.isArray(row.stale_sources) ? row.stale_sources : [],
+    stale_sources_detail: Array.isArray(row.stale_sources_detail) ? row.stale_sources_detail : [],
+    matched_all_fresh: row.matched_all_fresh ?? null,
+    freshness_label: row.freshness_label ?? null,
+    note: 'each source\'s own read time; a stale source is a last-good read kept from D1 after a failed fetch and always prints its age',
+  };
+}
+
+async function mcpToolGetModelPrice(args, env, board) {
+  const q = args.model ?? args.slug ?? args.name ?? args.id;
+  if (typeof q !== 'string' || !q.trim()) return { err: 'model is required: a slug or name, e.g. gemini-4-carbon' };
+  if (q.length > 160) return { err: 'model is too long (max 160 characters)' };
+  const row = mcpFindRow(board.rows, q);
+  if (!row) {
+    return { err: `no model found for "${q.trim()}" on the board`, extra: { found: false, query: q.trim(), hint: 'use cheapest_models for a list of slugs, or GET /api/prices for every slug; an unknown model is not a price of 0' } };
+  }
+  return {
+    ok: {
+      fetched_at: board.fetched_at,
+      found: true,
+      blend_basis: BLEND_BASIS,
+      model: {
+        slug: row.slug,
+        name: row.name,
+        matched: row.matched === true,
+        free: row.free === true,
+        venice: row.venice ?? null,
+        openrouter: row.openrouter ?? null,
+        antseed: row.antseed ?? null,
+        surplus: row.surplus ?? null,
+        cheapest: row.cheapest ?? null,
+        priciest: row.priciest ?? null,
+        gap_pct: row.gap_pct ?? null,
+        vs_openrouter: row.vs_openrouter ?? null,
+        context: row.context ?? null,
+        offline: row.offline === true,
+      },
+      freshness: mcpFreshness(row, board),
+      sources: board.sources,
+      errors: board.errors,
+      note: row.free === true
+        ? 'free listing: every listed price is $0, kept out of cheapest and gap'
+        : (row.cheapest ? null : 'no priced source lists this model, so there is no cheapest or gap'),
+    },
+  };
+}
+
+async function mcpToolCheapestModels(args, env, board) {
+  const modality = args.modality === undefined || args.modality === null ? 'text' : String(args.modality).trim().toLowerCase();
+  if (modality !== 'text') {
+    return { err: `modality "${modality}" is not supported: the board tracks text models only`, extra: { supported: ['text'] } };
+  }
+  const n = Math.max(1, Math.min(50, Math.round(mcpNum(args.n, 10))));
+  const maxPrice = args.max_price === undefined || args.max_price === null || args.max_price === '' ? null : Number(args.max_price);
+  if (maxPrice !== null && (!Number.isFinite(maxPrice) || maxPrice < 0)) {
+    return { err: 'max_price must be a number >= 0 (USD per 1M tokens, blended)' };
+  }
+  let list = cheapestList(board.rows, 50);
+  if (maxPrice !== null) list = list.filter((r) => r.blend !== null && r.blend !== undefined && r.blend <= maxPrice);
+  const total = list.length;
+  const models = list.slice(0, n).map((r, i) => ({ rank: i + 1, ...r }));
+  return {
+    ok: {
+      fetched_at: board.fetched_at,
+      blend_basis: BLEND_BASIS,
+      modality,
+      n,
+      max_price: maxPrice,
+      returned: models.length,
+      total_matching: total,
+      models,
+      note: models.length
+        ? 'matched, priced models ranked by the cheapest blended price any source offers; free ($0) listings are never ranked; a missing price is null, never 0'
+        : (board.errors && Object.keys(board.errors).length
+          ? 'no priced model matched: at least one source failed to answer on this read (see errors)'
+          : 'no priced model matched this filter'),
+      errors: board.errors,
+    },
+  };
+}
+
+async function mcpToolPriceChanges(args, env, board) {
+  const date = args.date;
+  if (date !== undefined && date !== null && date !== '') {
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
+      return { err: 'date must be YYYY-MM-DD (a UTC day)' };
+    }
+  }
+  const { day, days, view, requested } = await changesFor(env, board, typeof date === 'string' ? date.trim() : null);
+  if (!view) {
+    return {
+      ok: {
+        fetched_at: board.fetched_at,
+        day,
+        against_day: null,
+        unavailable: true,
+        reason: `no snapshot is stored for ${day}: nothing to diff`,
+        stored_days: days,
+        changes: [],
+        counts: null,
+        note: 'an un-stored day is unavailable, not "no changes" and not 0',
+      },
+    };
+  }
+  const changes = (view.changes ?? []).map((c) => ({
+    slug: c.slug, name: c.name, source: c.source, field: c.field,
+    from: c.from, to: c.to, delta_usd: c.delta_usd, pct: c.pct, dir: c.dir,
+    move: c.move, spot: c.spot === true, url: c.url,
+  }));
+  return {
+    ok: {
+      fetched_at: board.fetched_at,
+      day: view.day,
+      against_day: view.against_day,
+      compared: view.compared === true,
+      changes_count: changes.length,
+      changes,
+      counts: view.counts,
+      by_source: view.by_source,
+      added: view.added ?? [],
+      removed: view.removed ?? [],
+      diem: view.diem ?? null,
+      antseed: view.antseed ?? null,
+      surplus: view.surplus ?? null,
+      stored_days: days,
+      note: view.note ?? (changes.length ? 'each change is one (model, source, field) in USD per 1M tokens; dir is up/down, move is rose/cut; a Surplus spot ask is a live spot market that varies per offer' : 'no changes'),
+    },
+  };
+}
+
+async function mcpToolPriceIndex(args, env, board) {
+  const idx = await indexFor(env, board);
+  return {
+    ok: {
+      fetched_at: board.fetched_at,
+      day: idx.today?.day ?? utcDay(),
+      today: idx.today,
+      yesterday: idx.yesterday ?? null,
+      delta: idx.delta ?? null,
+      history: idx.history ?? [],
+      days: idx.days,
+      from_day: idx.from_day,
+      to_day: idx.to_day,
+      gap_source: idx.gap_source,
+      partial: idx.partial === true,
+      spot_ok: idx.spot_ok === true,
+      source: idx.source,
+      note: idx.note,
+    },
+  };
+}
+
+async function mcpToolDiem(args, env, board) {
+  const d = board.diem ?? { unavailable: true };
+  const at = board.matched_at ?? board.fetched_at ?? null;
+  const stale = d.stale === true;
+  const ageSecs = stale ? ageSeconds(d.read_at ?? d.fetched_at ?? null, at) : null;
+  const trend = diemTrend(await loadSnapshots(env, 60), board.diem);
+  if (d.unavailable) {
+    return {
+      ok: {
+        fetched_at: d.fetched_at ?? board.fetched_at,
+        unavailable: true,
+        reason: d.reason ?? 'all Base RPCs failed',
+        supply: null, staked: null, share_pct: null,
+        trend,
+        note: 'counts only: supply and staked DIEM on Base, never a price; an unavailable read is null, never 0',
+      },
+    };
+  }
+  return {
+    ok: {
+      fetched_at: d.fetched_at ?? board.fetched_at,
+      unavailable: false,
+      supply: d.supply ?? null,
+      staked: d.staked ?? null,
+      share_pct: d.share_pct ?? null,
+      stale,
+      read_at: d.read_at ?? d.fetched_at ?? null,
+      stale_age_seconds: ageSecs,
+      stale_age_hours: ageSecs === null ? null : Math.round((ageSecs / 3600) * 100) / 100,
+      stale_label: stale ? staleAgeLabel(d.read_at ?? d.fetched_at ?? null, at) : null,
+      rpc: d.rpc ?? null,
+      trend,
+      note: 'counts only: supply and staked DIEM on Base, never a price',
+    },
+  };
+}
+
+const MCP_RUNNERS = {
+  get_model_price: mcpToolGetModelPrice,
+  cheapest_models: mcpToolCheapestModels,
+  price_changes: mcpToolPriceChanges,
+  price_index: mcpToolPriceIndex,
+  diem: mcpToolDiem,
+};
+
+/** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
+ *  pages use (?fresh=1 on the URL bypasses it); the day's snapshot/index write runs first, like any
+ *  other route, so an MCP call on the first request of the day stores the day too. */
+async function handleMcpPost(request, env, url) {
+  const raw = await request.text();
+  const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+  await storeDailySnapshot(env, board);
+  const callTool = async (name, args) => {
+    if (!MCP_TOOL_SET.has(name)) {
+      return toolError(`unknown tool "${name}"`, { found: false, tools: MCP_TOOL_NAMES, hint: 'call tools/list for every tool and its input schema' });
+    }
+    const runner = MCP_RUNNERS[name];
+    let out;
+    try {
+      out = await runner(args ?? {}, env, board);
+    } catch (e) {
+      return toolError(`tool ${name} failed: ${String(e?.message ?? e).slice(0, 200)}`, { tool: name });
+    }
+    if (out && out.err) return toolError(out.err, { tool: name, ...(out.extra ?? {}) });
+    return toolContent(out?.ok ?? null);
+  };
+  const out = await mcpHandleBody(raw, { callTool, protocolVersion: MCP_PROTOCOL_VERSION });
+  if (out.status === 202 || out.body === null) {
+    return new Response(null, {
+      status: 202,
+      headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, mcp-protocol-version, accept', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'cache-control': 'no-store' },
+    });
+  }
+  return new Response(JSON.stringify(out.body, null, 1), {
+    status: out.status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'public, max-age=60',
+      'access-control-allow-origin': '*',
+      'access-control-allow-headers': 'content-type, mcp-protocol-version, accept',
+      'access-control-allow-methods': 'GET, POST, OPTIONS',
+      'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+    },
+  });
+}
+
 async function handleApi(req, env, url, boardIn) {
   const p = url.pathname.replace(/\/+$/, '') || '/';
   const fresh = url.searchParams.get('fresh') === '1';
@@ -997,6 +1334,10 @@ async function handleApi(req, env, url, boardIn) {
   if (p === '/api/prices') {
     return json({
       fetched_at,
+      // v9: each source's own read time and the time the rows were matched, plus the stale flags
+      matched_at: board.matched_at ?? fetched_at,
+      read_at_by_source: board.read_at_by_source ?? null,
+      stale_by_source: board.stale_by_source ?? null,
       source: SOURCES,
       blend_basis: BLEND_BASIS,
       counts: board.counts,
@@ -1124,12 +1465,18 @@ async function handleApi(req, env, url, boardIn) {
   }
   if (p === '/api/diem') {
     const trend = diemTrend(await loadSnapshots(env, 60), board.diem);
+    const at = board.matched_at ?? fetched_at;
+    const diemStaleAge = board.diem.stale === true ? ageSeconds(board.diem.read_at ?? board.diem.fetched_at ?? null, at) : null;
     return json({
       fetched_at: board.diem.fetched_at ?? fetched_at,
       source: board.diem.source,
       diem: board.diem,
       stale: board.diem.stale === true,
       read_at: board.diem.read_at ?? board.diem.fetched_at ?? null,
+      // v9: a stale read prints its age ("stale, 24h"), never a bare "stale"
+      stale_age_seconds: diemStaleAge,
+      stale_age_hours: diemStaleAge === null ? null : Math.round((diemStaleAge / 3600) * 100) / 100,
+      stale_label: board.diem.stale === true ? staleAgeLabel(board.diem.read_at ?? board.diem.fetched_at ?? null, at) : null,
       trend,
       note: 'counts only: supply and staked DIEM on Base, never a price',
     });
@@ -1138,12 +1485,32 @@ async function handleApi(req, env, url, boardIn) {
     return json({ fetched_at: board.antseed.fetched_at ?? fetched_at, source: board.antseed.source, antseed: board.antseed });
   }
   if (p === '/api/surplus') {
-    return json({ fetched_at: board.surplus.fetched_at ?? fetched_at, source: SOURCES.surplus, surplus: board.surplus });
+    const at = board.matched_at ?? fetched_at;
+    const spStaleAge = board.surplus.markets_stale === true ? ageSeconds(board.surplus.markets_read_at ?? null, at) : null;
+    return json({
+      fetched_at: board.surplus.fetched_at ?? fetched_at,
+      source: SOURCES.surplus,
+      surplus: board.surplus,
+      markets_stale: board.surplus.markets_stale === true,
+      markets_read_at: board.surplus.markets_read_at ?? null,
+      markets_stale_age_seconds: spStaleAge,
+      markets_stale_age_hours: spStaleAge === null ? null : Math.round((spStaleAge / 3600) * 100) / 100,
+      markets_stale_label: board.surplus.markets_stale === true ? staleAgeLabel(board.surplus.markets_read_at ?? null, at) : null,
+    });
   }
   if (p === '/api/health') {
     const cron = cronHealth(await loadLastCronRun(env));
+    // v9: a stale read prints its age (e.g. "stale, 24h") beside its read time, never a bare "stale"
+    const at = board.matched_at ?? fetched_at;
+    const spStaleAge = board.surplus.markets_stale === true ? ageSeconds(board.surplus.markets_read_at ?? null, at) : null;
+    const diemStaleAge = board.diem.stale === true ? ageSeconds(board.diem.read_at ?? board.diem.fetched_at ?? null, at) : null;
+    const spLabel = board.surplus.markets_ok && board.surplus.markets_stale ? staleAgeLabel(board.surplus.markets_read_at ?? null, at) : null;
+    const diemLabel = board.diem.stale ? staleAgeLabel(board.diem.read_at ?? board.diem.fetched_at ?? null, at) : null;
     return json({
       fetched_at,
+      matched_at: at,
+      read_at_by_source: board.read_at_by_source ?? null,
+      stale_by_source: board.stale_by_source ?? null,
       cron,
       cron_schedule: CRON_SCHEDULE,
       sources: SOURCES,
@@ -1151,14 +1518,21 @@ async function handleApi(req, env, url, boardIn) {
       counts: board.counts,
       venice: board.errors.venice ? 'unavailable' : 'ok',
       openrouter: board.errors.openrouter ? 'unavailable' : 'ok',
+      // the status word stays "stale (last good read)"; the age rides in the *_stale_label fields
+      // (e.g. "stale, 24h") and the read time in *_read_at — a bare "stale" is never the whole story
       diem: board.diem.unavailable ? 'unavailable' : board.diem.stale ? 'stale (last good read)' : 'ok',
+      diem_stale_label: diemLabel,
+      diem_stale_read_at: board.diem.stale ? (board.diem.read_at ?? board.diem.fetched_at ?? null) : null,
+      diem_stale_age_hours: diemStaleAge === null ? null : Math.round((diemStaleAge / 3600) * 100) / 100,
       antseed: board.antseed.ok ? 'ok' : 'unavailable',
       surplus: board.surplus.ok ? 'ok' : 'unavailable',
-      // the live spot market on its own: "ok" | "stale (last good read)" | "unavailable". Never a 0.
+      // the live spot market on its own: "ok" | "stale (last good read, <age>)" | "unavailable". Never a 0.
       surplus_markets: board.surplus.markets_ok ? (board.surplus.markets_stale ? 'stale (last good read)' : 'ok') : 'unavailable',
       surplus_markets_count: board.surplus.markets ?? null,
       surplus_markets_error: board.surplus.markets_ok ? null : (board.surplus.markets_error ?? null),
       surplus_markets_read_at: board.surplus.markets_read_at ?? null,
+      surplus_markets_stale_label: spLabel,
+      surplus_markets_stale_age_hours: spStaleAge === null ? null : Math.round((spStaleAge / 3600) * 100) / 100,
       surplus_spot_matched: board.surplus.spot_matched ?? null,
       spot_pricing: board.surplus.markets_ok ? 'with spot' : 'without spot (spot asks left out of cheapest and gap)',
       cache_seconds: board.cache_seconds,
@@ -1193,7 +1567,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/calculator', '/mcp', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -1221,6 +1595,30 @@ export default {
     const url = new URL(request.url);
     const p = url.pathname;
     try {
+      // v11: the MCP endpoint — POST a JSON-RPC 2.0 message (or batch), GET the description
+      if (p === '/mcp' || p === '/mcp/') {
+        if (request.method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type, mcp-protocol-version, accept' },
+          });
+        }
+        if (request.method === 'POST') return await handleMcpPost(request, env, url);
+        if (request.method === 'GET') {
+          const accept = String(request.headers.get('accept') ?? '');
+          if (/text\/html/i.test(accept) && !/application\/json/i.test(accept)) {
+            return html(mcpDescriptionHtml(url.origin));
+          }
+          return new Response(JSON.stringify(mcpDescription(url.origin), null, 1), {
+            status: 200,
+            headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' },
+          });
+        }
+        return new Response(JSON.stringify({ error: 'method not allowed: GET returns the description, POST takes JSON-RPC 2.0', allow: 'GET, POST, OPTIONS' }), {
+          status: 405,
+          headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, POST, OPTIONS', 'access-control-allow-origin': '*' },
+        });
+      }
       if (p === '/api/prices.csv') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
@@ -1313,6 +1711,12 @@ export default {
         return html(statsPageHtml(stats, { origin: url.origin, fetchedAt: board.fetched_at, index, movers, againstDay: prev?.day ?? null, day }));
       }
 
+      if (p === '/calculator' || p === '/calculator/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        return html(calculatorPageHtml({ origin: url.origin, fetchedAt: board.fetched_at, modelCount: paidRows(board.rows).length }));
+      }
+
       if (p === '/changes' || p === '/changes/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
@@ -1358,7 +1762,8 @@ export default {
         });
       }
 
-      const mPage = /^\/m\/([^/]+)\/?$/.exec(p);
+      // /m/<slug> is the model page; /model/<slug> is the same page under its long name (v11)
+      const mPage = /^\/(?:m|model)\/([^/]+)\/?$/.exec(p);
       if (mPage) {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);

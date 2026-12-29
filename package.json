@@ -1,13 +1,14 @@
 {
   "name": "price-board",
-  "version": "8.0.0",
+  "version": "11.0.0",
   "private": true,
   "type": "module",
-  "description": "Live inference price board: Venice vs OpenRouter vs AntSeed vs Surplus Intelligence in USD per 1M tokens, with a daily inference price index stored per UTC day (median gap, matched models, source wins, cheapest prices, DIEM staked, per-source counts) and an index-vs-yesterday delta, biggest movers since yesterday, on-chain inference stats (AntSeed sellers, concentrations and volumes, DIEM staked share and trend, biggest price gaps, gap histogram, cheapest to run), a server-rendered /stats page and /changes page (every price change per UTC day), a Cloudflare cron (scheduled()) that writes the daily snapshot and index row at 00:05 UTC and records each run in D1 (cron_runs, served at /api/health.cron) with inline SVG charts and a sitemap.xml, embeddable /badge/site.svg and /badge/<slug>.svg badges, daily snapshots, sparklines, stat cards at /card/<name>.svg and /card/<name>.png (pure-JS PNG rasterizer + encoder, no image model), a spread card per model, per-model pages with history charts, an Atom feed, a watchlist API and a JSON API for agents.",
+  "description": "Live inference price board: Venice vs OpenRouter vs AntSeed vs Surplus Intelligence in USD per 1M tokens, with per-row freshness on every matched row (matched_at_by_source: each source's own read time, oldest_source, oldest_source_age_at_match, stale_sources with their age — a stale read is flagged with its age, never hidden), the matched count split three ways (matched_total, matched_all_fresh, matched_with_stale_flagged) on every API payload, page and stat card, a daily inference price index stored per UTC day (median gap, matched models, source wins, cheapest prices, DIEM staked, per-source counts) and an index-vs-yesterday delta, biggest movers since yesterday, on-chain inference stats (AntSeed sellers, concentrations and volumes, DIEM staked share and trend, biggest price gaps, gap histogram, cheapest to run), a server-rendered /stats page (incl. the matched freshness list), a /changes page (every price change per UTC day) an interactive workload cost calculator at /calculator, an MCP endpoint at /mcp for AI agents (JSON-RPC 2.0: get_model_price, cheapest_models, price_changes, price_index, diem) (model + tokens per day -> 30-day bill per venue sorted cheapest first, % vs priciest, cheapest model anywhere, shareable ?model=&in=&out=), a Cloudflare cron (scheduled()) that writes the daily snapshot and index row at 00:05 UTC and records each run in D1 (cron_runs, served at /api/health.cron) with inline SVG charts and a sitemap.xml, embeddable /badge/site.svg and /badge/<slug>.svg badges, daily snapshots, sparklines, stat cards at /card/<name>.svg and /card/<name>.png (pure-JS PNG rasterizer + encoder, no image model), a spread card per model, per-model pages with history charts, an Atom feed, a watchlist API and a JSON API for agents.",
   "scripts": {
-    "test": "node test/lib.test.mjs && node test/stats.test.mjs && node test/draw.test.mjs && node test/worker.test.mjs && node test/page.test.mjs",
+    "test": "node test/lib.test.mjs && node test/stats.test.mjs && node test/draw.test.mjs && node test/worker.test.mjs && node test/page.test.mjs && node test/calculator.test.mjs && node test/mcp.test.mjs",
     "smoke": "node test/smoke.mjs",
     "card": "node tools/card.mjs",
-    "render-card": "node scripts/render-card.mjs"
+    "render-card": "node scripts/render-card.mjs",
+    "shape": "node scripts/shape.mjs"
   }
 }

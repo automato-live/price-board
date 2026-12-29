@@ -571,6 +571,14 @@ await test('DIEM: all 5 RPCs failing serves the last good read from D1 marked st
   assert.ok(h.body.diem.includes('stale'), 'health says the DIEM read is stale');
   const b = await call(worker, env, '/api/board');
   assert.equal(b.body.diem.stale, true);
+  // v9: a stale read prints its age, never a bare "stale" — on /api/diem, /api/health and /api/board
+  assert.ok(/^stale, /.test(body.stale_label), `/api/diem carries the stale age: ${body.stale_label}`);
+  assert.ok(typeof body.stale_age_seconds === 'number' && body.stale_age_seconds > 0, 'and the age in seconds');
+  assert.ok(typeof body.stale_age_hours === 'number' && body.stale_age_hours > 0, 'and in hours');
+  assert.ok(/^stale, /.test(h.body.diem_stale_label), `/api/health carries the stale age: ${h.body.diem_stale_label}`);
+  assert.ok(typeof h.body.diem_stale_age_hours === 'number' && h.body.diem_stale_age_hours > 0);
+  assert.ok(/^stale, /.test(b.body.diem.stale_label), `/api/board carries the stale age: ${b.body.diem.stale_label}`);
+  assert.ok(typeof b.body.diem.stale_age_seconds === 'number' && b.body.diem.stale_age_seconds > 0);
 });
 
 await test('DIEM: all 5 RPCs failing with no last good read is unavailable, never 0', async () => {
@@ -1428,7 +1436,7 @@ await test('v6: /sitemap.xml lists home, /stats, /llms.txt and every /m/<slug>, 
     assert.ok(text.includes(`<loc>https://app-price-board.example/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
   }
   const locs = text.match(/<loc>([^<]+)<\/loc>/g) || [];
-  assert.equal(locs.length, 4 + slugs.length, 'home, /stats, /changes, /llms.txt and one entry per model row');
+  assert.equal(locs.length, 6 + slugs.length, 'home, /stats, /changes, /calculator, /mcp, /llms.txt and one entry per model row');
   assert.equal(new Set(locs).size, locs.length, 'no duplicate loc');
   assert.equal((text.match(new RegExp(`<lastmod>${today}</lastmod>`, 'g')) || []).length, locs.length, 'every url lastmod today');
   assert.ok(!text.includes('NaN') && !text.includes('undefined'));
@@ -1838,6 +1846,157 @@ await test('v8: /sitemap.xml lists /changes; the 404 list and llms.txt name it',
   const { text } = await call(worker, env, '/sitemap.xml');
   assert.ok(text.includes('<loc>https://app-price-board.example/changes</loc>'), 'sitemap lists /changes');
   assert.ok(text.includes('<loc>https://app-price-board.example/stats</loc>'));
+});
+
+// ── v9: per-row freshness on /api/prices + /api/stats, the matched split, stale rows carry an age ──
+
+await test('v9: /api/prices rows carry each source read time, oldest source + age, and the matched split counts', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { body } = await call(worker, env, '/api/prices');
+  assert.ok(body.matched_at, 'the match time is on the payload');
+  assert.ok(body.read_at_by_source, 'each source read time is on the payload');
+  for (const k of ['venice', 'openrouter', 'antseed', 'surplus_prices', 'surplus_markets', 'diem']) {
+    assert.ok(body.read_at_by_source[k], `read_at_by_source.${k} is set`);
+  }
+  assert.equal(typeof body.stale_by_source.surplus_markets, 'boolean', 'stale flags are on the payload');
+  const matched = body.rows.filter((r) => r.matched && r.cheapest);
+  assert.ok(matched.length >= 1, 'there is a matched priced row');
+  const r = matched[0];
+  assert.ok(r.matched_at_by_source && typeof r.matched_at_by_source === 'object', 'the row has its own per-source read times');
+  assert.ok(r.matched_at_by_source.venice, 'venice read time on the row');
+  assert.ok(r.oldest_source, 'the oldest source is named');
+  assert.equal(typeof r.oldest_source_age_at_match, 'number', 'and its age in seconds');
+  assert.equal(typeof r.oldest_source_age_at_match_hours, 'number');
+  assert.ok(Array.isArray(r.stale_sources) && r.stale_sources.length === 0, 'a fresh read has no stale source');
+  assert.equal(r.matched_all_fresh, true);
+  assert.ok(typeof r.freshness_label === 'string' && r.freshness_label.startsWith('fresh, oldest read '), 'a fresh label says fresh + age');
+  // the split: all fresh + stale-flagged = total
+  const c = body.counts;
+  assert.equal(c.matched_total, c.matched_all_fresh + c.matched_with_stale_flagged, 'the split adds up');
+  assert.equal(c.matched_total, matched.length, 'matched_total is the matched priced rows');
+  assert.equal(c.matched_with_stale_flagged, 0, 'a fresh read flags nothing stale');
+  // an unmatched row is not annotated
+  const solo = body.rows.find((x) => x.matched === false);
+  if (solo) assert.equal(solo.matched_at_by_source, undefined, 'an unmatched row is left alone');
+  // /api/stats serves the same split and the per-row list
+  const s = (await call(worker, env, '/api/stats')).body;
+  assert.equal(s.matched_total, c.matched_total);
+  assert.equal(s.matched_all_fresh, c.matched_all_fresh);
+  assert.equal(s.matched_with_stale_flagged, c.matched_with_stale_flagged);
+  assert.equal(s.matched_freshness.matched_total, c.matched_total);
+  assert.ok(Array.isArray(s.matched_list) && s.matched_list.length === matched.length, 'matched_list has one entry per matched row');
+  const e = s.matched_list[0];
+  for (const k of ['slug', 'name', 'cheapest_source', 'cheapest_blend', 'gap_pct', 'matched_at', 'matched_at_by_source', 'oldest_source', 'oldest_source_read_at', 'oldest_source_age_at_match', 'oldest_source_age_at_match_hours', 'stale_sources', 'stale_sources_detail', 'matched_all_fresh', 'freshness_label']) {
+    assert.ok(k in e, `matched_list entry has ${k}`);
+  }
+  assert.equal(s.index.today.matched_total, c.matched_total, 'index.today carries the split');
+  assert.equal(s.index.today.matched_all_fresh, c.matched_all_fresh);
+  assert.equal(s.index.today.matched_split_from, 'live read');
+  // the /stats page renders the matched freshness section from the same list
+  const page = await call(worker, env, '/stats');
+  assert.ok(page.text.includes('id="freshness"'), '/stats has the matched freshness section');
+  assert.ok(page.text.includes('matched_at_by_source'), 'and names the JSON field');
+});
+
+await test('v9: a stale Surplus spot read flags the matched row with its age — never hidden, never a bare "stale"', async () => {
+  const db = fakeD1();
+  db.surplusLast = { json: JSON.stringify(SURPLUS_MARKETS), markets: SURPLUS_MARKETS.markets.length, read_at: new Date(Date.now() - 3600 * 1000).toISOString() };
+  stubFetch({ surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const env = { DB: db };
+  const p = await call(worker, env, '/api/prices');
+  assert.equal(p.body.surplus.markets_stale, true, 'the spot read is served stale');
+  assert.equal(p.body.stale_by_source.surplus_markets, true, 'and the payload flags it');
+  const matched = p.body.rows.filter((r) => r.matched && r.cheapest);
+  const spotRow = matched.find((r) => r.surplus && r.surplus.spot);
+  assert.ok(spotRow, 'a matched row carries the stale spot ask');
+  assert.deepEqual(spotRow.stale_sources, ['surplus'], 'the row flags the stale source');
+  assert.equal(spotRow.matched_all_fresh, false);
+  assert.equal(spotRow.oldest_source, 'surplus', 'the stale read is the oldest source on that row');
+  assert.ok(spotRow.oldest_source_age_at_match >= 3599, 'its age in seconds is carried');
+  assert.ok(spotRow.oldest_source_age_at_match_hours >= 1);
+  const d = spotRow.stale_sources_detail[0];
+  assert.equal(d.source, 'surplus');
+  assert.equal(d.age_hours, 1);
+  assert.equal(d.label, 'stale, 60m', 'a stale source prints its age, never a bare "stale"');
+  assert.equal(spotRow.freshness_label, 'surplus stale, 60m');
+  // a matched row with no spot ask is not flagged by the stale spot read
+  const other = matched.find((r) => !(r.surplus && r.surplus.spot));
+  if (other) assert.deepEqual(other.stale_sources, [], 'a row that did not use the stale read is not flagged');
+  const c = p.body.counts;
+  assert.equal(c.matched_total, c.matched_all_fresh + c.matched_with_stale_flagged, 'the split still adds up');
+  assert.equal(c.matched_with_stale_flagged, matched.filter((r) => r.stale_sources.length > 0).length, 'stale-flagged = the rows flagged stale');
+  assert.equal(c.matched_total, matched.length, 'a stale-but-flagged row still counts in matched_total');
+  const s = (await call(worker, env, '/api/stats')).body;
+  assert.equal(s.matched_with_stale_flagged, c.matched_with_stale_flagged);
+  assert.equal(s.matched_total, c.matched_total);
+  assert.equal(s.index.today.matched_with_stale_flagged, c.matched_with_stale_flagged);
+  assert.equal(s.index.today.matched_all_fresh, c.matched_all_fresh);
+  const e = s.matched_list.find((x) => x.slug === spotRow.slug);
+  assert.equal(e.matched_all_fresh, false);
+  assert.equal(e.freshness_label, 'surplus stale, 60m');
+  assert.equal(e.stale_sources_detail[0].age_seconds >= 3599, true);
+  // the /stats page shows the stale row's age and the stale-flagged tile
+  const page = await call(worker, env, '/stats');
+  assert.ok(page.text.includes('surplus stale, 60m'), 'the page prints the stale age');
+  assert.ok(page.text.includes('<div class="k">Stale-flagged matches</div>'), 'the stale-flagged tile is on the page');
+  // the cards carry the split too
+  const card = await call(worker, env, '/card/index.svg');
+  assert.ok(card.text.includes('matched_total'), 'the index card prints the split');
+  assert.ok(card.text.includes('matched_with_stale_flagged'), 'named on the card');
+});
+
+// ── v10: the interactive workload cost calculator at /calculator ──
+
+await test('v10: GET /calculator is a server-rendered calculator page that reads the same-origin /api/prices', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/calculator');
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get('content-type').includes('text/html'));
+  for (const s of ['Workload cost calculator', 'id="calc-model"', 'list="calc-model-list"', 'id="calc-model-list"', 'id="calc-in"', 'id="calc-out"', 'id="calc-result"', 'id="calc-anywhere-slot"', 'data-preset="chat"', 'data-preset="coding"', 'Chat agent', 'Coding agent', '2M in / 0.3M out per day', '20M in / 2M out per day', "fetch('/api/prices')", '/calculator?model=', '0.75 x input + 0.25 x output', 'unavailable', 'never $0', '/stats', '/changes', '/llms.txt']) {
+    assert.ok(text.includes(s), `/calculator has ${s}`);
+  }
+  // the page is read-only: it carries no hand-typed prices and never shows a 0 for a missing one
+  assert.ok(!/NaN|undefined/.test(text), 'no NaN or undefined on /calculator');
+  assert.ok(!/\$5\b|\$25\b|\$4\b|\$20\b/.test(text), 'no hand-typed prices in the page');
+  assert.ok(!/src="https?:/.test(text), 'nothing loaded from outside');
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'ul', 'li', 'button', 'datalist', 'label', 'noscript', 'header', 'footer']) {
+    const open = (text.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (text.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `/calculator ${t} tags balance`);
+  }
+  // the inline script parses and embeds the same arithmetic the tests call
+  const js = [...text.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join('\n');
+  assert.doesNotThrow(() => new Function(js), 'the calculator script parses');
+  assert.ok(js.includes('function venueOffers') && js.includes('function cheapestAnywhere') && js.includes('function monthlyBill'));
+});
+
+await test('v10: /calculator is linked from the board header, /stats, /changes, llms.txt, sitemap and the 404 list', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  // the board page itself is the static asset (public/index.html), served through the ASSETS binding
+  const { readFileSync } = await import('node:fs');
+  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  const envAssets = { DB: fakeD1(), ASSETS: { fetch: async () => new Response(boardHtml, { status: 200, headers: { 'content-type': 'text/html' } }) } };
+  const index = await call(worker, envAssets, '/');
+  assert.ok(index.text.includes('href="/calculator"'), 'the board header links to /calculator');
+  assert.ok(index.text.includes('GET /calculator'), 'the board API list names /calculator');
+  const stats = await call(worker, env, '/stats');
+  assert.ok(stats.text.includes('href="/calculator"'), '/stats links to /calculator');
+  const changes = await call(worker, env, '/changes');
+  assert.ok(changes.text.includes('href="/calculator"'), '/changes links to /calculator');
+  const llms = await call(worker, env, '/llms.txt');
+  assert.ok(llms.text.includes('/calculator'), 'llms.txt names /calculator');
+  assert.ok(llms.text.includes('?model=<slug>&in=2&out=0.3'), 'llms.txt documents the shareable params');
+  const sm = await call(worker, env, '/sitemap.xml');
+  assert.ok(sm.text.includes('<loc>https://app-price-board.example/calculator</loc>'), 'sitemap lists /calculator');
+  const nf = await call(worker, env, '/api/nope');
+  assert.ok(nf.body.endpoints.includes('/calculator'), 'the 404 endpoint list names /calculator');
 });
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

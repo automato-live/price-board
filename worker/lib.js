@@ -61,6 +61,96 @@ export const num = (v) => {
 export const round = (n, d = 4) => (n === null || n === undefined || !Number.isFinite(n) ? null : Math.round(n * 10 ** d) / 10 ** d);
 const positive = (n) => (n !== null && n > 0 ? n : null);
 
+/** Age in seconds between two ISO timestamps (older -> newer). null when either is unreadable; never negative. */
+export function ageSeconds(olderIso, newerIso) {
+  const a = Date.parse(olderIso ?? '');
+  const b = Date.parse(newerIso ?? '');
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return Math.max(0, Math.round((b - a) / 1000));
+}
+
+/** Human age of a read: '45s', '12m', '24h', '3d'. null when unknown (never a fake 0). */
+export function formatAge(seconds) {
+  const s = num(seconds);
+  if (s === null) return null;
+  const n = Math.max(0, Math.round(s));
+  if (n < 120) return `${n}s`;
+  if (n < 7200) return `${Math.round(n / 60)}m`;
+  if (n < 48 * 3600) return `${Math.round(n / 3600)}h`;
+  return `${Math.round(n / 86400)}d`;
+}
+
+/** "stale, 24h" — a stale read is printed with its age (and its read date where there is room),
+ *  never as a bare "stale". */
+export function staleAgeLabel(readAtIso, atIso) {
+  const a = formatAge(ageSeconds(readAtIso, atIso));
+  if (!a) return 'stale, age unknown';
+  return `stale, ${a}`;
+}
+
+/** Per-row freshness (v9) for matched priced rows: the read timestamp of each source used in the
+ *  match (each source's own read time, not one shared date), the age of the oldest source read used
+ *  in that match (seconds + hours, measured at `meta.matched_at`), and which sources were served
+ *  stale (a last-good read kept from D1 after a failed fetch, flagged with its own read time).
+ *
+ *  meta = { matched_at: iso, read_at: { venice, openrouter, antseed, surplus_prices, surplus_markets },
+ *           stale: { venice?, openrouter?, antseed?, surplus_markets? } }
+ *  Returns the same rows, annotated. Rows that are not matched priced rows are left alone. */
+export function annotateRowFreshness(rows, meta = null) {
+  const m = meta ?? {};
+  const at = m.matched_at ?? null;
+  const readAt = m.read_at ?? {};
+  const stale = m.stale ?? {};
+  for (const r of rows ?? []) {
+    if (!r || r.free === true || r.matched !== true) continue;
+    const bySource = {};
+    if (r.venice) bySource.venice = readAt.venice ?? null;
+    if (r.openrouter) bySource.openrouter = readAt.openrouter ?? null;
+    if (r.antseed) bySource.antseed = readAt.antseed ?? null;
+    if (r.surplus) {
+      // the row's Surplus price is the live spot ask when it has one (the /api/markets read),
+      // otherwise the reference/lowest price from /v1/prices
+      const spot = Boolean(r.surplus.spot);
+      bySource.surplus = spot ? (readAt.surplus_markets ?? null) : (readAt.surplus_prices ?? null);
+    }
+    const staleSources = [];
+    if (r.venice && stale.venice === true) staleSources.push('venice');
+    if (r.openrouter && stale.openrouter === true) staleSources.push('openrouter');
+    if (r.antseed && stale.antseed === true) staleSources.push('antseed');
+    if (r.surplus && r.surplus.spot && stale.surplus_markets === true) staleSources.push('surplus');
+    let oldest = null;
+    for (const [src, ts] of Object.entries(bySource)) {
+      const ms = Date.parse(ts ?? '');
+      if (!Number.isFinite(ms)) continue;
+      if (oldest === null || ms < oldest.ms) oldest = { source: src, read_at: ts, ms };
+    }
+    const age = oldest && at ? ageSeconds(oldest.read_at, at) : null;
+    // v9: a stale source on this row prints its read date and age ("stale, 24h"), never a bare "stale"
+    const staleDetail = staleSources.map((src) => {
+      const ts = bySource[src] ?? null;
+      const secs = ts && at ? ageSeconds(ts, at) : null;
+      return {
+        source: src,
+        read_at: ts,
+        age_seconds: secs,
+        age_hours: secs === null ? null : round(secs / 3600, 2),
+        label: staleAgeLabel(ts, at),
+      };
+    });
+    r.matched_at = at;
+    r.matched_at_by_source = bySource;
+    r.oldest_source = oldest ? oldest.source : null;
+    r.oldest_source_read_at = oldest ? oldest.read_at : null;
+    r.oldest_source_age_at_match = age;
+    r.oldest_source_age_at_match_hours = age === null ? null : round(age / 3600, 2);
+    r.stale_sources = staleSources;
+    r.stale_sources_detail = staleDetail;
+    r.matched_all_fresh = staleSources.length === 0;
+    r.freshness_label = staleDetail.length ? staleDetail.map((d) => `${d.source} ${d.label}`).join(', ') : (age === null ? null : `fresh, oldest read ${formatAge(age)} old`);
+  }
+  return rows;
+}
+
 /** Strip a vendor prefix (before the last '/'), lowercase, split off a ':variant' suffix,
  *  turn dots/underscores/spaces into dashes. Returns { slug, variant }. */
 export function normalizeId(id) {
@@ -655,6 +745,17 @@ export function cheapestList(rows, n = 20) {
         lowest: r.surplus.lowest ? { input: r.surplus.lowest.input, output: r.surplus.lowest.output, provider: r.surplus.lowest.provider } : null,
         spot: r.surplus.spot ? { input: r.surplus.spot.input, output: r.surplus.spot.output, sellers: r.surplus.spot.sellers, live_discount_pct: r.surplus.spot.live_discount_pct } : null,
       } : null,
+      // v9: per-row freshness — each source's own read timestamp and the age of the oldest read used
+      matched_at: r.matched_at ?? null,
+      matched_at_by_source: r.matched_at_by_source ?? null,
+      oldest_source: r.oldest_source ?? null,
+      oldest_source_read_at: r.oldest_source_read_at ?? null,
+      oldest_source_age_at_match: r.oldest_source_age_at_match ?? null,
+      oldest_source_age_at_match_hours: r.oldest_source_age_at_match_hours ?? null,
+      stale_sources: Array.isArray(r.stale_sources) ? r.stale_sources : [],
+      stale_sources_detail: Array.isArray(r.stale_sources_detail) ? r.stale_sources_detail : [],
+      matched_all_fresh: r.matched_all_fresh !== false,
+      freshness_label: r.freshness_label ?? null,
     }));
 }
 
@@ -984,8 +1085,17 @@ export function modelPageHtml(row, history, { fetchedAt, blendBasis = BLEND_BASI
         : '<p class="tiny muted">Only one priced source lists this model, so there is no gap to show.</p>')
     : `<p class="muted">${row.free ? 'Free listing: no priced offer to compare.' : 'No priced source lists this model.'}</p>`;
   const chart = chartSvg(days);
+  // v11: the daily history as a table too (blended price per source by UTC day), so a model page
+  // shows its own price per venue and day from the stored snapshots, not only a line
+  const histCell = (e) => (e && e.blend !== null && e.blend !== undefined ? xesc(pfmt(e.blend)) : '—');
+  const histTable = days.length
+    ? `<div style="overflow-x:auto"><table>
+    <thead><tr><th class="left">Day (UTC)</th><th>Venice</th><th>OpenRouter</th><th>AntSeed</th><th>Surplus spot</th></tr></thead>
+    <tbody>${days.map((d) => `<tr><td class="left mono">${xesc(d.day)}</td><td>${histCell(d.venice)}</td><td>${histCell(d.openrouter)}</td><td>${histCell(d.antseed)}</td><td>${histCell(d.surplus)}</td></tr>`).join('')}</tbody>
+  </table></div><p class="tiny muted">Blended price per 1M tokens by UTC day, from the stored daily snapshots. "—" is no price on that source that day, never 0.</p>`
+    : '';
   const histHtml = chart
-    ? `${chart}${days.length === 1 ? `<p class="tiny muted">History starts ${xesc(days[0].day)}: one snapshot a day, stored on the first request of each UTC day.</p>` : ''}<p class="tiny muted">Days stored: ${xesc(days.map((d) => d.day).join(', '))}</p>`
+    ? `${chart}${histTable}${days.length === 1 ? `<p class="tiny muted">History starts ${xesc(days[0].day)}: one snapshot a day, stored on the first request of each UTC day.</p>` : ''}<p class="tiny muted">Days stored: ${xesc(days.map((d) => d.day).join(', '))}</p>`
     : '<p class="muted">No stored snapshot holds this model yet: history starts the first UTC day the board is requested.</p>';
   const changeRows = days.length >= 2
     ? ''
@@ -1142,7 +1252,7 @@ export function llmsTxt({ origin, fetchedAt, counts }) {
 
 > What the same AI model costs per 1 million tokens on Venice, OpenRouter, AntSeed and Surplus Intelligence, read live from each public list, with daily snapshots, price history and a JSON API. No key, CORS *.
 
-Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} priced Venice text models, ${c.matched_any ?? '?'} matched to another source.
+Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} priced Venice text models, ${c.matched_total ?? c.matched_any ?? '?'} matched to another source — matched_total ${c.matched_total ?? c.matched_any ?? '?'} · matched_all_fresh ${c.matched_all_fresh ?? '?'} · matched_with_stale_flagged ${c.matched_with_stale_flagged ?? '?'}.
 
 ## Units
 
@@ -1159,11 +1269,19 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ?fresh=1 on any GET bypasses the 10-minute cache. Snapshots are one row per UTC day, written on the first request of the day.
 - v8 — the day's snapshot and price index row are also written by a Cloudflare cron trigger at 00:05 UTC (\`scheduled()\`), through the same storeDailySnapshot() the first request of the day runs, so the two never disagree and a missed cron is filled in by the first request. Every scheduled run is recorded in D1 table \`cron_runs\` (ran_at, day, ok, note) and served at /api/health as \`cron: { last_run_at, last_day, ok, age_hours, note }\` (null fields when it has never run).
 - v8 — \`/changes\` lists every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): model, source, field, old → new USD per 1M, % change and direction (rose / cut), each model linking to /m/<slug>. \`/changes?date=YYYY-MM-DD\` shows one stored day. The day diff is diffSnapshots() against the previous stored day, the same diff /api/changes, /api/movers and /feed.xml serve. A day with no price change says "no changes"; a source that was not read on both days is "unavailable", never 0 changes.
+- v9 — per-row freshness. Every matched row in /api/prices (and every entry of /api/stats \`matched_list\`, and the cheapest/gap rows there) carries:
+  - \`matched_at_by_source\`: each source's OWN read timestamp (ISO), keyed venice / openrouter / antseed / surplus — the read that supplied that source's price on that row (surplus = the live spot market read when the row carries a spot ask, else the reference /v1/prices read), not one shared date for every source;
+  - \`matched_at\`: the board read time the match was made at; \`oldest_source\`: the source whose read is oldest on that row; \`oldest_source_read_at\`: its timestamp;
+  - \`oldest_source_age_at_match\` (seconds) and \`oldest_source_age_at_match_hours\` (hours, 2dp): the age of the oldest source read used in that match, at the match time;
+  - \`stale_sources\`: sources whose data on that row came from a stale last-good read (kept from D1 after a failed fetch, e.g. \`["surplus"]\` when the Surplus live spot read is stale and the row carries a spot ask), and \`matched_all_fresh\` (true when \`stale_sources\` is empty).
+- v9 — the headline matched count splits three ways everywhere it is printed (the header line above, /api/stats, counts, the /stats page, /card/index and /card/<name> cards, README): \`matched_total\`, \`matched_all_fresh\`, \`matched_with_stale_flagged\`. A row with a stale-but-flagged source counts in \`matched_total\` and \`matched_with_stale_flagged\`, never in \`matched_all_fresh\`; \`matched_all_fresh + matched_with_stale_flagged = matched_total\`. The stored daily index row keeps the total in its \`matched\` column; the split it was written with is served on index.today (in memory, not stored per day).
+- v9 — a stale read is printed with its read date and age ("stale, 24h"), never a bare "stale": /api/health \`surplus_markets_stale_age_hours\` + \`surplus_markets_stale_label\`, \`diem_stale_age_hours\` + \`diem_stale_label\`; /api/diem \`stale_age_seconds\`, \`stale_age_hours\`, \`stale_label\`; /api/surplus (and the board) \`markets_stale_age_seconds\`, \`markets_stale_age_hours\`, \`markets_stale_label\`; the /stats page, the board page and the cards print \`stale, Nh\` with the last-good read time. A stale read with no readable timestamp says "stale, age unknown" — never 0.
+- v9 — \`read_at_by_source\` on /api/prices, /api/board and /api/stats: each source's own read time (\`venice\`, \`openrouter\`, \`antseed\`, \`surplus_prices\`, \`surplus_markets\`, \`diem\`), with \`stale_by_source\` flags (\`surplus_markets\`, \`diem\`) and \`matched_at\` (the time the rows were assembled).
 
 ## Endpoints
 
 - ${base}/ — the board (HTML, mobile-first)
-- ${base}/api/prices — every row: venice, openrouter, antseed, surplus (reference, lowest, spot ask), cheapest, priciest, gap_pct, vs_openrouter
+- ${base}/api/prices — every row: venice, openrouter, antseed, surplus (reference, lowest, spot ask), cheapest, priciest, gap_pct, vs_openrouter; every matched priced row also carries its per-row freshness (matched_at, matched_at_by_source, oldest_source, oldest_source_read_at, oldest_source_age_at_match, oldest_source_age_at_match_hours, stale_sources, stale_sources_detail, matched_all_fresh, freshness_label), and the payload carries matched_at, read_at_by_source, stale_by_source and counts.matched_total / counts.matched_all_fresh / counts.matched_with_stale_flagged
 - ${base}/api/model?slug=<slug> — one model (Venice id, OpenRouter id or slug) + its history
 - ${base}/api/changes — what changed vs the last stored UTC day snapshot (prices, added, removed, diem, antseed)
 - ${base}/api/alerts — the same diff as JSON, for alerts
@@ -1174,7 +1292,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/api/antseed — AntSeed network summary
 - ${base}/api/surplus — Surplus Intelligence read status (reference models, markets, matched)
 - ${base}/api/board — everything the page shows, in one call (rows incl. free flagged, free_rows, cheapest, changes, diem_series, antseed_series, sparks)
-- ${base}/api/stats — on-chain inference stats: biggest price gaps (and avg/median gap), gap_histogram (matched priced models by gap bucket: >=99%, 90-99%, 75-90%, 50-75%, <50%), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend (diem.trend.days), AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list), top sellers by revenue with their share, antseed.concentration (top-1/top-3/top-10 share of 24h settled volume, organic and TEE seller counts, sellers read), Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers), surplus.spot_stats (median live_discount_pct across matched models, median sellers per spot market, markets count, top discounts), and index: the daily inference price index stored once per UTC day in D1 table price_index — index.today (the live read merged with the stored row), index.yesterday (the last earlier stored day, or null), index.delta (signed change vs yesterday, null when either side is missing: against_day, median_gap_pct, avg_gap_pct, matched, free_rows, cheapest_blend_usd, median_cheapest_usd, diem_staked, source_wins), index.history (up to 60 stored days, oldest first), index.days, index.from_day, index.to_day, index.stored_today, index.gap_source (live | merged | stored: where today's numbers came from). Each index row: day, median_gap_pct, avg_gap_pct (cheapest vs priciest source across matched models), matched (matched priced models), free_rows (free listings kept apart), source_wins = { venice, openrouter, antseed, surplus, total } (how often each source was cheapest for a matched model), cheapest_blend_usd (lowest blended price on the board), median_cheapest_usd (median of each matched model's cheapest blend), diem_staked (counts only), total_models = { venice, openrouter, antseed, surplus, surplus_markets, free_rows } (models priced per source), spot_ok (true when the Surplus live spot market was included in this row), surplus_markets (spot markets read, null when the spot read failed), surplus_spot_matched (matched board rows with a spot ask), partial (true when the spot read failed and the row was written from a spot-less read). index.today and index.delta carry spot_ok, surplus_markets, surplus_spot_matched and partial; index.delta.spread_ok is false when the two days did not both include the spot market, in which case the gap/matched/cheapest deltas are null rather than a false price move
+- ${base}/api/stats — on-chain inference stats: matched_rows, matched_total, matched_all_fresh, matched_with_stale_flagged, matched_freshness, matched_list (one entry per matched priced row: slug, name, cheapest_source, cheapest_blend, gap_pct, matched_at, matched_at_by_source, oldest_source, oldest_source_read_at, oldest_source_age_at_match, oldest_source_age_at_match_hours, stale_sources, stale_sources_detail, matched_all_fresh, freshness_label), matched_at, read_at_by_source, stale_by_source, biggest price gaps (and avg/median gap), gap_histogram (matched priced models by gap bucket: >=99%, 90-99%, 75-90%, 50-75%, <50%), cheapest to run, which source is cheapest how often (source_wins), median gap per model, cache_savings (prompt-cache read vs fresh input: pairs, models, median/max % saved, per-source Venice and OpenRouter, deepest discounts; a cache price of null or 0 is not listed), DIEM supply/staked/staked share with its daily trend (diem.trend.days), AntSeed network totals (sellers, buyers, settled 24h/7d/30d/lifetime, settles, tokens, saved vs OpenRouter list), top sellers by revenue with their share, antseed.concentration (top-1/top-3/top-10 share of 24h settled volume, organic and TEE seller counts, sellers read), Surplus Intelligence live-market aggregates (markets, ask coverage, live discounts, median sellers), surplus.spot_stats (median live_discount_pct across matched models, median sellers per spot market, markets count, top discounts), and index: the daily inference price index stored once per UTC day in D1 table price_index — index.today (the live read merged with the stored row), index.yesterday (the last earlier stored day, or null), index.delta (signed change vs yesterday, null when either side is missing: against_day, median_gap_pct, avg_gap_pct, matched, free_rows, cheapest_blend_usd, median_cheapest_usd, diem_staked, source_wins), index.history (up to 60 stored days, oldest first), index.days, index.from_day, index.to_day, index.stored_today, index.gap_source (live | merged | stored: where today's numbers came from). Each index row: day, median_gap_pct, avg_gap_pct (cheapest vs priciest source across matched models), matched (matched priced models), free_rows (free listings kept apart), source_wins = { venice, openrouter, antseed, surplus, total } (how often each source was cheapest for a matched model), cheapest_blend_usd (lowest blended price on the board), median_cheapest_usd (median of each matched model's cheapest blend), diem_staked (counts only), total_models = { venice, openrouter, antseed, surplus, surplus_markets, free_rows } (models priced per source), spot_ok (true when the Surplus live spot market was included in this row), surplus_markets (spot markets read, null when the spot read failed), surplus_spot_matched (matched board rows with a spot ask), partial (true when the spot read failed and the row was written from a spot-less read). index.today and index.delta carry spot_ok, surplus_markets, surplus_spot_matched and partial; index.delta.spread_ok is false when the two days did not both include the spot market, in which case the gap/matched/cheapest deltas are null rather than a false price move
 - ${base}/api/sellers?n=10 — AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume
 - ${base}/api/gaps?n=8 — biggest % gaps between the cheapest and priciest priced source, with avg/median gap
 - ${base}/api/movers?n=12 — biggest movers since yesterday: the largest price change per 1M tokens on any source (input and output separately) against the last stored UTC day snapshot, with from, to, delta_usd, pct and dir (up/down)
@@ -1187,11 +1305,19 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/cards — every stat card on one gallery page
 - ${base}/stats — server-rendered inference-statistics page (no client script): today's snapshot, the daily price index with a history chart and an index-vs-yesterday delta line, biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked with a staked-over-time line from daily snapshots, Surplus spot discounts, a "what this is and isn't" note and copy-paste badge snippets
 - ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none.
+- ${base}/calculator — interactive workload cost calculator: pick a model, enter input and output tokens per day (millions), get the monthly bill (30 days) on every venue that prices it (Venice, OpenRouter, AntSeed, Surplus reference and live spot), sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload. Shareable URL params: ?model=<slug>&in=2&out=0.3 (tokens in millions per day); reads the same-origin /api/prices, no hand-typed prices, unavailable never 0
+- ${base}/mcp — an MCP (Model Context Protocol) endpoint for AI agents, JSON-RPC 2.0 over Streamable HTTP with JSON responses only (no SSE). POST one JSON-RPC message or a batch array; GET returns the endpoint description as JSON (HTML when a browser asks for text/html). No key, CORS *. Methods: initialize (returns protocolVersion 2025-06-18 — the client's own version if this server speaks it — serverInfo {name:"inference-price-board", version}, capabilities {tools:{}}), notifications/initialized (HTTP 202, no body), ping, tools/list, tools/call. Tools (tools/list carries each JSON Schema inputSchema):
+  - get_model_price {model} (alias slug) — one model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) input/output/blended prices, cheapest, priciest, % gap, prompt-cache price, per-row freshness (each source read time, oldest source + age, stale sources). A slug, name, Venice id or OpenRouter id resolves; an unknown model says "not found", never a zero
+  - cheapest_models {n?, max_price?, modality?} — matched priced models ranked by cheapest blended price (n 1-50, default 10; max_price caps the blended price; modality is 'text', the only one the board tracks)
+  - price_changes {date?} — one UTC day's price changes vs the previous stored day: slug, name, source, field, from, to, delta_usd, pct, dir (up/down), move (rose/cut), spot; added/removed, DIEM counts, per-source compared status. A day with nothing changed says "no changes"; an un-stored day is unavailable with the stored days listed
+  - price_index {} — today's daily index row, the last earlier stored day, the delta vs yesterday, up to 60 stored rows
+  - diem {} — DIEM supply, staked and share_pct on Base (counts only, never a price), stale read with its age, staked trend
+  A tools/call answer is MCP content [{type:"text", text:"<JSON>"}]. A bad tool name, bad args or an unknown model is a tools/call result with isError:true and an honest message (not a protocol error). JSON-RPC errors: -32700 parse, -32600 invalid request, -32601 unknown method, -32602 bad params, -32603 internal. Reads the same 10-minute board cache as every other route; ?fresh=1 bypasses it. A failed source read is null (unavailable), never 0
 - ${base}/badge/site.svg — embeddable shields-style SVG badge: "inference prices" + matched models and median gap; links back to ${base}/
 - ${base}/badge/<slug>.svg — embeddable shields-style SVG badge for one model: "<source> cheapest $in/$out" per 1M tokens; links to /m/<slug>
-- ${base}/m/<slug> — server-rendered page for one model: every source, cheapest, gap, inline SVG history chart, watchlist toggle, badge and copy-paste snippets
+- ${base}/m/<slug> — server-rendered page for one model: every source, cheapest, gap, inline SVG history chart, the same history as a table (blended price per source per UTC day from the stored snapshots), watchlist toggle, badge and copy-paste snippets. Also answers at /model/<slug>
 - ${base}/feed.xml — Atom 1.0 feed of the day's changes, entries link to /m/<slug>
-- ${base}/sitemap.xml — sitemap: home, /stats, /changes, /llms.txt and every /m/<slug> model page, lastmod = today
+- ${base}/sitemap.xml — sitemap: home, /stats, /changes, /calculator, /mcp, /llms.txt and every /m/<slug> model page, lastmod = today
 - ${base}/llms.txt — this file
 
 ## Matching
@@ -1220,6 +1346,8 @@ export function sitemapXml({ origin, day = null, slugs = [] } = {}) {
   add('/', 'hourly', '1.0');
   add('/stats', 'daily', '0.9');
   add('/changes', 'daily', '0.8');
+  add('/calculator', 'daily', '0.8');
+  add('/mcp', 'weekly', '0.5');
   add('/llms.txt', 'daily', '0.5');
   const seen = new Set();
   for (const raw of Array.isArray(slugs) ? slugs : []) {

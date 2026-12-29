@@ -16,7 +16,10 @@
       "matched_surplus": 124,
       "matched_any": 141,
       "free_rows": 50,
-      "paid_rows": 148
+      "paid_rows": 148,
+      "matched_total": 141,
+      "matched_all_fresh": 141,
+      "matched_with_stale_flagged": 0
     },
     "pricing": {
       "biggest_gaps": [
@@ -26,8 +29,20 @@
           "name": "Google Gemma 4 26B A4B Instruct",
           "gap_pct": 99.7,
           "times": 329.2,
-          "cheapest": { "source": "surplus", "input": 0.000378, "output": 0.00126, "blend": 0.0006, "spot": true },
-          "priciest": { "source": "venice", "input": 0.13, "output": 0.4, "blend": 0.1975, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.000378,
+            "output": 0.00126,
+            "blend": 0.0006,
+            "spot": true
+          },
+          "priciest": {
+            "source": "venice",
+            "input": 0.13,
+            "output": 0.4,
+            "blend": 0.1975,
+            "spot": false
+          }
         },
         {
           "rank": 2,
@@ -35,8 +50,20 @@
           "name": "Gemini 3 Flash Preview",
           "gap_pct": 99.6,
           "times": 261.2,
-          "cheapest": { "source": "surplus", "input": 0.0025, "output": 0.015, "blend": 0.0056, "spot": true },
-          "priciest": { "source": "venice", "input": 0.7, "output": 3.75, "blend": 1.4625, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.0025,
+            "output": 0.015,
+            "blend": 0.0056,
+            "spot": true
+          },
+          "priciest": {
+            "source": "venice",
+            "input": 0.7,
+            "output": 3.75,
+            "blend": 1.4625,
+            "spot": false
+          }
         },
         {
           "rank": 3,
@@ -44,8 +71,20 @@
           "name": "Google Gemma 3 27B Instruct",
           "gap_pct": 99.4,
           "times": 172.5,
-          "cheapest": { "source": "surplus", "input": 0.00072, "output": 0.0018, "blend": 0.001, "spot": true },
-          "priciest": { "source": "openrouter", "input": 0.08, "output": 0.45, "blend": 0.1725, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.00072,
+            "output": 0.0018,
+            "blend": 0.001,
+            "spot": true
+          },
+          "priciest": {
+            "source": "openrouter",
+            "input": 0.08,
+            "output": 0.45,
+            "blend": 0.1725,
+            "spot": false
+          }
         },
         {
           "rank": 4,
@@ -53,8 +92,20 @@
           "name": "Qwen 3.8 27B",
           "gap_pct": 99.4,
           "times": 177.7,
-          "cheapest": { "source": "surplus", "input": 0.001875, "output": 0.0199, "blend": 0.0064, "spot": true },
-          "priciest": { "source": "venice", "input": 0.45, "output": 3.2, "blend": 1.1375, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.001875,
+            "output": 0.0199,
+            "blend": 0.0064,
+            "spot": true
+          },
+          "priciest": {
+            "source": "venice",
+            "input": 0.45,
+            "output": 3.2,
+            "blend": 1.1375,
+            "spot": false
+          }
         },
         {
           "rank": 5,
@@ -62,8 +113,20 @@
           "name": "OpenAI GPT OSS 120B",
           "gap_pct": 99.3,
           "times": 143.2,
-          "cheapest": { "source": "surplus", "input": 0.00063, "output": 0.0027, "blend": 0.0011, "spot": true },
-          "priciest": { "source": "openrouter", "input": 0.09, "output": 0.36, "blend": 0.1575, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.00063,
+            "output": 0.0027,
+            "blend": 0.0011,
+            "spot": true
+          },
+          "priciest": {
+            "source": "openrouter",
+            "input": 0.09,
+            "output": 0.36,
+            "blend": 0.1575,
+            "spot": false
+          }
         },
         {
           "rank": 6,
@@ -71,8 +134,20 @@
           "name": "Gemini 3.5 Flash-Lite",
           "gap_pct": 99.2,
           "times": 131.2,
-          "cheapest": { "source": "surplus", "input": 0.002851, "output": 0.02376, "blend": 0.0081, "spot": true },
-          "priciest": { "source": "venice", "input": 0.375, "output": 3.125, "blend": 1.0625, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.002851,
+            "output": 0.02376,
+            "blend": 0.0081,
+            "spot": true
+          },
+          "priciest": {
+            "source": "venice",
+            "input": 0.375,
+            "output": 3.125,
+            "blend": 1.0625,
+            "spot": false
+          }
         },
         {
           "rank": 7,
@@ -80,8 +155,20 @@
           "name": "Gemini 3.6 Flash",
           "gap_pct": 99.2,
           "times": 125.8,
-          "cheapest": { "source": "surplus", "input": 0.007425, "output": 0.037125, "blend": 0.0149, "spot": true },
-          "priciest": { "source": "venice", "input": 0.9375, "output": 4.6875, "blend": 1.875, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.007425,
+            "output": 0.037125,
+            "blend": 0.0149,
+            "spot": true
+          },
+          "priciest": {
+            "source": "venice",
+            "input": 0.9375,
+            "output": 4.6875,
+            "blend": 1.875,
+            "spot": false
+          }
         },
         {
           "rank": 8,
@@ -89,8 +176,20 @@
           "name": "GLM 4.6",
           "gap_pct": 99.2,
           "times": 128.7,
-          "cheapest": { "source": "surplus", "input": 0.00387, "output": 0.01575, "blend": 0.0068, "spot": true },
-          "priciest": { "source": "openrouter", "input": 0.5, "output": 2, "blend": 0.875, "spot": false }
+          "cheapest": {
+            "source": "surplus",
+            "input": 0.00387,
+            "output": 0.01575,
+            "blend": 0.0068,
+            "spot": true
+          },
+          "priciest": {
+            "source": "openrouter",
+            "input": 0.5,
+            "output": 2,
+            "blend": 0.875,
+            "spot": false
+          }
         }
       ],
       "avg_gap_pct": 71.1,
@@ -106,13 +205,35 @@
           "output": 0.00126,
           "blend": 0.0006,
           "spot": true,
-          "venice": { "input": 0.13, "output": 0.4 },
-          "openrouter": { "input": 0.075, "output": 0.225 },
-          "antseed": { "input": 0.058, "output": 0.205, "seller": "HallPass" },
+          "venice": {
+            "input": 0.13,
+            "output": 0.4
+          },
+          "openrouter": {
+            "input": 0.075,
+            "output": 0.225
+          },
+          "antseed": {
+            "input": 0.058,
+            "output": 0.205,
+            "seller": "HallPass"
+          },
           "surplus": {
-            "reference": { "input": 0.13, "output": 0.4 },
-            "lowest": { "input": 0.075, "output": 0.28, "provider": "openrouter" },
-            "spot": { "input": 0.000378, "output": 0.00126, "sellers": 89, "live_discount_pct": 99.5 }
+            "reference": {
+              "input": 0.13,
+              "output": 0.4
+            },
+            "lowest": {
+              "input": 0.075,
+              "output": 0.28,
+              "provider": "openrouter"
+            },
+            "spot": {
+              "input": 0.000378,
+              "output": 0.00126,
+              "sellers": 89,
+              "live_discount_pct": 99.5
+            }
           }
         },
         {
@@ -124,13 +245,35 @@
           "output": 0.0018,
           "blend": 0.001,
           "spot": true,
-          "venice": { "input": 0.12, "output": 0.2 },
-          "openrouter": { "input": 0.08, "output": 0.45 },
-          "antseed": { "input": 0.0264, "output": 0.066, "seller": "HallPass" },
+          "venice": {
+            "input": 0.12,
+            "output": 0.2
+          },
+          "openrouter": {
+            "input": 0.08,
+            "output": 0.45
+          },
+          "antseed": {
+            "input": 0.0264,
+            "output": 0.066,
+            "seller": "HallPass"
+          },
           "surplus": {
-            "reference": { "input": 0.12, "output": 0.2 },
-            "lowest": { "input": 0.08, "output": 0.2, "provider": "openrouter" },
-            "spot": { "input": 0.00072, "output": 0.0018, "sellers": 53, "live_discount_pct": 99.1 }
+            "reference": {
+              "input": 0.12,
+              "output": 0.2
+            },
+            "lowest": {
+              "input": 0.08,
+              "output": 0.2,
+              "provider": "openrouter"
+            },
+            "spot": {
+              "input": 0.00072,
+              "output": 0.0018,
+              "sellers": 53,
+              "live_discount_pct": 99.1
+            }
           }
         },
         {
@@ -142,13 +285,35 @@
           "output": 0.0027,
           "blend": 0.0011,
           "spot": true,
-          "venice": { "input": 0.07, "output": 0.3 },
-          "openrouter": { "input": 0.09, "output": 0.36 },
-          "antseed": { "input": 0.024, "output": 0.096, "seller": "HallPass" },
+          "venice": {
+            "input": 0.07,
+            "output": 0.3
+          },
+          "openrouter": {
+            "input": 0.09,
+            "output": 0.36
+          },
+          "antseed": {
+            "input": 0.024,
+            "output": 0.096,
+            "seller": "HallPass"
+          },
           "surplus": {
-            "reference": { "input": 0.07, "output": 0.3 },
-            "lowest": { "input": 0.07, "output": 0.3, "provider": "fireworks" },
-            "spot": { "input": 0.00063, "output": 0.0027, "sellers": 102, "live_discount_pct": 99.1 }
+            "reference": {
+              "input": 0.07,
+              "output": 0.3
+            },
+            "lowest": {
+              "input": 0.07,
+              "output": 0.3,
+              "provider": "fireworks"
+            },
+            "spot": {
+              "input": 0.00063,
+              "output": 0.0027,
+              "sellers": 102,
+              "live_discount_pct": 99.1
+            }
           }
         },
         {
@@ -160,13 +325,35 @@
           "output": 0.015,
           "blend": 0.0056,
           "spot": true,
-          "venice": { "input": 0.7, "output": 3.75 },
-          "openrouter": { "input": 0.5, "output": 3 },
-          "antseed": { "input": 0.0627, "output": 0.3766, "seller": "Edith AI" },
+          "venice": {
+            "input": 0.7,
+            "output": 3.75
+          },
+          "openrouter": {
+            "input": 0.5,
+            "output": 3
+          },
+          "antseed": {
+            "input": 0.0627,
+            "output": 0.3766,
+            "seller": "Edith AI"
+          },
           "surplus": {
-            "reference": { "input": 0.7, "output": 3.75 },
-            "lowest": { "input": 0.5, "output": 3, "provider": "bankr" },
-            "spot": { "input": 0.0025, "output": 0.015, "sellers": 93, "live_discount_pct": 99.5 }
+            "reference": {
+              "input": 0.7,
+              "output": 3.75
+            },
+            "lowest": {
+              "input": 0.5,
+              "output": 3,
+              "provider": "bankr"
+            },
+            "spot": {
+              "input": 0.0025,
+              "output": 0.015,
+              "sellers": 93,
+              "live_discount_pct": 99.5
+            }
           }
         },
         {
@@ -178,13 +365,35 @@
           "output": 0.0199,
           "blend": 0.0064,
           "spot": true,
-          "venice": { "input": 0.45, "output": 3.2 },
-          "openrouter": { "input": 0.06, "output": 1.96 },
-          "antseed": { "input": 0.1125, "output": 0.8, "seller": "▲ Apex Ant" },
+          "venice": {
+            "input": 0.45,
+            "output": 3.2
+          },
+          "openrouter": {
+            "input": 0.06,
+            "output": 1.96
+          },
+          "antseed": {
+            "input": 0.1125,
+            "output": 0.8,
+            "seller": "▲ Apex Ant"
+          },
           "surplus": {
-            "reference": { "input": 0.45, "output": 3.2 },
-            "lowest": { "input": 0.2, "output": 1.95, "provider": "openrouter" },
-            "spot": { "input": 0.001875, "output": 0.0199, "sellers": 79, "live_discount_pct": 99.05 }
+            "reference": {
+              "input": 0.45,
+              "output": 3.2
+            },
+            "lowest": {
+              "input": 0.2,
+              "output": 1.95,
+              "provider": "openrouter"
+            },
+            "spot": {
+              "input": 0.001875,
+              "output": 0.0199,
+              "sellers": 79,
+              "live_discount_pct": 99.05
+            }
           }
         },
         {
@@ -196,9 +405,19 @@
           "output": 0.01575,
           "blend": 0.0068,
           "spot": true,
-          "venice": { "input": 0.43, "output": 1.75 },
-          "openrouter": { "input": 0.5, "output": 2 },
-          "antseed": { "input": 0.1418, "output": 0.5769, "seller": "HallPass" }
+          "venice": {
+            "input": 0.43,
+            "output": 1.75
+          },
+          "openrouter": {
+            "input": 0.5,
+            "output": 2
+          },
+          "antseed": {
+            "input": 0.1418,
+            "output": 0.5769,
+            "seller": "HallPass"
+          }
         }
       ]
     },
@@ -211,7 +430,14 @@
       "read_at": "2026-12-28T08:31:02.824Z",
       "reason": null,
       "trend": {
-        "days": [{ "day": "2026-12-28", "supply": 37694.51, "staked": 29594.35, "share_pct": 78.51 }],
+        "days": [
+          {
+            "day": "2026-12-28",
+            "supply": 37694.51,
+            "staked": 29594.35,
+            "share_pct": 78.51
+          }
+        ],
         "points": 1,
         "from_day": "2026-12-28",
         "to_day": "2026-12-28",
@@ -245,14 +471,67 @@
       "listings_read": 1413,
       "listings_total": 1413,
       "top_sellers": [
-        { "name": "GesundAI", "revenue_24h_usd": 6497.85, "revenue_7d_usd": 87872.95, "revenue_usd": 227867.17, "models": 7, "reputation": 100, "share_24h_pct": 56.0 },
-        { "name": "Inspectant", "revenue_24h_usd": 2309.37, "revenue_7d_usd": 21435.43, "revenue_usd": 64485.8, "models": 47, "reputation": 87.94, "share_24h_pct": 19.9 },
-        { "name": "💬 Banter", "revenue_24h_usd": 564.57, "revenue_7d_usd": 2630.08, "revenue_usd": 26361.55, "models": 50, "reputation": 72.05, "share_24h_pct": 4.9 },
-        { "name": "Open Forge", "revenue_24h_usd": 494.65, "revenue_7d_usd": 3218.29, "revenue_usd": 48103.16, "models": 80, "reputation": 76.9, "share_24h_pct": 4.3 },
-        { "name": "Venice.ai Proxy", "revenue_24h_usd": 246.3, "revenue_7d_usd": 1673.15, "revenue_usd": 22984.64, "models": 285, "reputation": 70.67, "share_24h_pct": 2.1 },
-        { "name": "Malibu (malibu.tech)", "revenue_24h_usd": 188.07, "revenue_7d_usd": 352.76, "revenue_usd": 838.8, "models": 133, "reputation": 54.24, "share_24h_pct": 1.6 }
+        {
+          "name": "GesundAI",
+          "revenue_24h_usd": 6497.85,
+          "revenue_7d_usd": 87872.95,
+          "revenue_usd": 227867.17,
+          "models": 7,
+          "reputation": 100,
+          "share_24h_pct": 56
+        },
+        {
+          "name": "Inspectant",
+          "revenue_24h_usd": 2309.37,
+          "revenue_7d_usd": 21435.43,
+          "revenue_usd": 64485.8,
+          "models": 47,
+          "reputation": 87.94,
+          "share_24h_pct": 19.9
+        },
+        {
+          "name": "💬 Banter",
+          "revenue_24h_usd": 564.57,
+          "revenue_7d_usd": 2630.08,
+          "revenue_usd": 26361.55,
+          "models": 50,
+          "reputation": 72.05,
+          "share_24h_pct": 4.9
+        },
+        {
+          "name": "Open Forge",
+          "revenue_24h_usd": 494.65,
+          "revenue_7d_usd": 3218.29,
+          "revenue_usd": 48103.16,
+          "models": 80,
+          "reputation": 76.9,
+          "share_24h_pct": 4.3
+        },
+        {
+          "name": "Venice.ai Proxy",
+          "revenue_24h_usd": 246.3,
+          "revenue_7d_usd": 1673.15,
+          "revenue_usd": 22984.64,
+          "models": 285,
+          "reputation": 70.67,
+          "share_24h_pct": 2.1
+        },
+        {
+          "name": "Malibu (malibu.tech)",
+          "revenue_24h_usd": 188.07,
+          "revenue_7d_usd": 352.76,
+          "revenue_usd": 838.8,
+          "models": 133,
+          "reputation": 54.24,
+          "share_24h_pct": 1.6
+        }
       ],
-      "trend": { "days": [], "points": 0, "sellers_delta": null, "settled_delta": null }
+      "trend": {
+        "days": [],
+        "points": 0,
+        "sellers_delta": null,
+        "settled_delta": null
+      }
     },
     "surplus": {
       "ok": true,
@@ -270,11 +549,61 @@
         "volume_24h_sum": 16604546454,
         "requests_24h_sum": 28879755,
         "top_discount": [
-          { "slug": "openai-gpt-oss-safeguard-20b", "live_discount_pct": 99.94, "sellers": 84, "ask": { "input": 0.000072, "output": 0.000168, "blend": 0.0001, "source_side": "trusted" } },
-          { "slug": "venice-gpt-image-2-6-sunburst", "live_discount_pct": 99.9, "sellers": 85, "ask": { "input": 0, "output": 0, "blend": 0, "source_side": "trusted" } },
-          { "slug": "gemini-3-1-flash-lite", "live_discount_pct": 99.5, "sellers": 63, "ask": { "input": 0.00125, "output": 0.0075, "blend": 0.0028, "source_side": "trusted" } },
-          { "slug": "gemma-4-26b-a4b-it", "live_discount_pct": 99.5, "sellers": 89, "ask": { "input": 0.000378, "output": 0.00126, "blend": 0.0006, "source_side": "trusted" } },
-          { "slug": "gemini-3-flash-preview", "live_discount_pct": 99.5, "sellers": 93, "ask": { "input": 0.0025, "output": 0.015, "blend": 0.0056, "source_side": "trusted" } }
+          {
+            "slug": "openai-gpt-oss-safeguard-20b",
+            "live_discount_pct": 99.94,
+            "sellers": 84,
+            "ask": {
+              "input": 0.000072,
+              "output": 0.000168,
+              "blend": 0.0001,
+              "source_side": "trusted"
+            }
+          },
+          {
+            "slug": "venice-gpt-image-2-6-sunburst",
+            "live_discount_pct": 99.9,
+            "sellers": 85,
+            "ask": {
+              "input": 0,
+              "output": 0,
+              "blend": 0,
+              "source_side": "trusted"
+            }
+          },
+          {
+            "slug": "gemini-3-1-flash-lite",
+            "live_discount_pct": 99.5,
+            "sellers": 63,
+            "ask": {
+              "input": 0.00125,
+              "output": 0.0075,
+              "blend": 0.0028,
+              "source_side": "trusted"
+            }
+          },
+          {
+            "slug": "gemma-4-26b-a4b-it",
+            "live_discount_pct": 99.5,
+            "sellers": 89,
+            "ask": {
+              "input": 0.000378,
+              "output": 0.00126,
+              "blend": 0.0006,
+              "source_side": "trusted"
+            }
+          },
+          {
+            "slug": "gemini-3-flash-preview",
+            "live_discount_pct": 99.5,
+            "sellers": 93,
+            "ask": {
+              "input": 0.0025,
+              "output": 0.015,
+              "blend": 0.0056,
+              "source_side": "trusted"
+            }
+          }
         ]
       }
     }
@@ -285,16 +614,58 @@
       "name": "Gemini 3 Flash Preview",
       "matched": true,
       "free": false,
-      "venice": { "input": 0.7, "output": 3.75, "blend": 1.4625 },
-      "openrouter": { "input": 0.5, "output": 3, "blend": 1.125 },
-      "antseed": { "input": 0.0627, "output": 0.3766, "blend": 0.1412, "seller": "Edith AI" },
-      "surplus": {
-        "reference": { "input": 0.7, "output": 3.75, "blend": 1.4625, "provider": "venice" },
-        "lowest": { "input": 0.5, "output": 3, "blend": 1.125, "provider": "bankr" },
-        "spot": { "input": 0.0025, "output": 0.015, "blend": 0.0056, "sellers": 93, "live_discount_pct": 99.5, "spot_market": true }
+      "venice": {
+        "input": 0.7,
+        "output": 3.75,
+        "blend": 1.4625
       },
-      "cheapest": { "source": "surplus", "input": 0.0025, "output": 0.015, "blend": 0.0056, "spot": true },
-      "priciest": { "source": "venice", "input": 0.7, "output": 3.75, "blend": 1.4625, "spot": false },
+      "openrouter": {
+        "input": 0.5,
+        "output": 3,
+        "blend": 1.125
+      },
+      "antseed": {
+        "input": 0.0627,
+        "output": 0.3766,
+        "blend": 0.1412,
+        "seller": "Edith AI"
+      },
+      "surplus": {
+        "reference": {
+          "input": 0.7,
+          "output": 3.75,
+          "blend": 1.4625,
+          "provider": "venice"
+        },
+        "lowest": {
+          "input": 0.5,
+          "output": 3,
+          "blend": 1.125,
+          "provider": "bankr"
+        },
+        "spot": {
+          "input": 0.0025,
+          "output": 0.015,
+          "blend": 0.0056,
+          "sellers": 93,
+          "live_discount_pct": 99.5,
+          "spot_market": true
+        }
+      },
+      "cheapest": {
+        "source": "surplus",
+        "input": 0.0025,
+        "output": 0.015,
+        "blend": 0.0056,
+        "spot": true
+      },
+      "priciest": {
+        "source": "venice",
+        "input": 0.7,
+        "output": 3.75,
+        "blend": 1.4625,
+        "spot": false
+      },
       "gap_pct": 99.6
     },
     "google-gemma-4-26b-a4b-it": {
@@ -302,16 +673,58 @@
       "name": "Google Gemma 4 26B A4B Instruct",
       "matched": true,
       "free": false,
-      "venice": { "input": 0.13, "output": 0.4, "blend": 0.1975 },
-      "openrouter": { "input": 0.075, "output": 0.225, "blend": 0.1125 },
-      "antseed": { "input": 0.058, "output": 0.205, "blend": 0.0948, "seller": "HallPass" },
-      "surplus": {
-        "reference": { "input": 0.13, "output": 0.4, "blend": 0.1975, "provider": "venice" },
-        "lowest": { "input": 0.075, "output": 0.28, "blend": 0.1263, "provider": "openrouter" },
-        "spot": { "input": 0.000378, "output": 0.00126, "blend": 0.0006, "sellers": 89, "live_discount_pct": 99.5, "spot_market": true }
+      "venice": {
+        "input": 0.13,
+        "output": 0.4,
+        "blend": 0.1975
       },
-      "cheapest": { "source": "surplus", "input": 0.000378, "output": 0.00126, "blend": 0.0006, "spot": true },
-      "priciest": { "source": "venice", "input": 0.13, "output": 0.4, "blend": 0.1975, "spot": false },
+      "openrouter": {
+        "input": 0.075,
+        "output": 0.225,
+        "blend": 0.1125
+      },
+      "antseed": {
+        "input": 0.058,
+        "output": 0.205,
+        "blend": 0.0948,
+        "seller": "HallPass"
+      },
+      "surplus": {
+        "reference": {
+          "input": 0.13,
+          "output": 0.4,
+          "blend": 0.1975,
+          "provider": "venice"
+        },
+        "lowest": {
+          "input": 0.075,
+          "output": 0.28,
+          "blend": 0.1263,
+          "provider": "openrouter"
+        },
+        "spot": {
+          "input": 0.000378,
+          "output": 0.00126,
+          "blend": 0.0006,
+          "sellers": 89,
+          "live_discount_pct": 99.5,
+          "spot_market": true
+        }
+      },
+      "cheapest": {
+        "source": "surplus",
+        "input": 0.000378,
+        "output": 0.00126,
+        "blend": 0.0006,
+        "spot": true
+      },
+      "priciest": {
+        "source": "venice",
+        "input": 0.13,
+        "output": 0.4,
+        "blend": 0.1975,
+        "spot": false
+      },
       "gap_pct": 99.7
     }
   }

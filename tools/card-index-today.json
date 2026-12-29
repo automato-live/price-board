@@ -16,7 +16,10 @@
       "surplus_markets": 551,
       "matched_any": 141,
       "free_rows": 50,
-      "paid_rows": 148
+      "paid_rows": 148,
+      "matched_total": 141,
+      "matched_all_fresh": 141,
+      "matched_with_stale_flagged": 0
     },
     "index": {
       "today": {
@@ -25,11 +28,27 @@
         "avg_gap_pct": 71.1,
         "matched": 141,
         "free_rows": 50,
-        "source_wins": { "venice": 0, "openrouter": 1, "antseed": 58, "surplus": 82, "total": 141 },
+        "source_wins": {
+          "venice": 0,
+          "openrouter": 1,
+          "antseed": 58,
+          "surplus": 82,
+          "total": 141
+        },
         "cheapest_blend_usd": 0.0004,
         "median_cheapest_usd": 0.4423,
         "diem_staked": 29594.36,
-        "total_models": { "venice": 198, "openrouter": 496, "antseed": 416, "surplus": 277, "surplus_markets": 551, "free_rows": 50 }
+        "total_models": {
+          "venice": 198,
+          "openrouter": 496,
+          "antseed": 416,
+          "surplus": 277,
+          "surplus_markets": 551,
+          "free_rows": 50
+        },
+        "matched_total": 141,
+        "matched_all_fresh": 141,
+        "matched_with_stale_flagged": 0
       },
       "yesterday": null,
       "delta": null,
@@ -40,11 +59,27 @@
           "avg_gap_pct": 71.1,
           "matched": 141,
           "free_rows": 50,
-          "source_wins": { "venice": 0, "openrouter": 1, "antseed": 58, "surplus": 82, "total": 141 },
+          "source_wins": {
+            "venice": 0,
+            "openrouter": 1,
+            "antseed": 58,
+            "surplus": 82,
+            "total": 141
+          },
           "cheapest_blend_usd": 0.0004,
           "median_cheapest_usd": 0.4423,
           "diem_staked": 29594.36,
-          "total_models": { "venice": 198, "openrouter": 496, "antseed": 416, "surplus": 277, "surplus_markets": 551, "free_rows": 50 }
+          "total_models": {
+            "venice": 198,
+            "openrouter": 496,
+            "antseed": 416,
+            "surplus": 277,
+            "surplus_markets": 551,
+            "free_rows": 50
+          },
+          "matched_total": 141,
+          "matched_all_fresh": 141,
+          "matched_with_stale_flagged": 0
         }
       ],
       "days": 1,

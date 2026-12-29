@@ -4,7 +4,53 @@
 // served at /api/stats and the page. Pure functions, no network, no env.
 // Missing or failed reads are null (rendered as "—" or "unavailable"), never 0.
 
-import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots } from './lib.js';
+import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots, ageSeconds, formatAge, staleAgeLabel } from './lib.js';
+
+export { ageSeconds, formatAge, staleAgeLabel };
+
+/** The headline matched count, split three ways (v9): matched_total (every matched priced row),
+ *  matched_all_fresh (no source read used in the match is stale-flagged) and matched_with_stale_flagged
+ *  (at least one source read used in the match was a stale last-good read, e.g. the Surplus live spot
+ *  read kept from D1). A row with a stale-but-flagged source counts in matched_total and in
+ *  matched_with_stale_flagged, never in matched_all_fresh; all_fresh + with_stale_flagged = total.
+ *  `matchedRows` is the array of matched priced rows (paid, matched, cheapest blend not null). */
+export function matchedFreshness(matchedRows) {
+  const list = Array.isArray(matchedRows) ? matchedRows : [];
+  const total = list.length;
+  const stale = list.filter((r) => Array.isArray(r?.stale_sources) && r.stale_sources.length > 0).length;
+  return {
+    matched_total: total,
+    matched_all_fresh: total - stale,
+    matched_with_stale_flagged: stale,
+    note: 'a row with a stale-but-flagged source (a last-good read kept from D1 after a failed fetch, e.g. the Surplus live spot read) counts in matched_total and matched_with_stale_flagged, never in matched_all_fresh',
+  };
+}
+
+/** Per-row freshness list for /api/stats `matched_list`: one compact entry per matched priced row. */
+export function matchedFreshnessList(matchedRows) {
+  return (Array.isArray(matchedRows) ? matchedRows : []).map((r) => {
+    const staleSources = Array.isArray(r.stale_sources) ? r.stale_sources : [];
+    // a row that only carries stale_sources (not annotated matched_all_fresh) is still not all-fresh
+    const allFresh = r.matched_all_fresh === undefined ? staleSources.length === 0 : r.matched_all_fresh !== false;
+    return {
+    slug: r.slug,
+    name: r.name ?? r.slug,
+    cheapest_source: r.cheapest?.source ?? null,
+    cheapest_blend: r.cheapest?.blend ?? null,
+    gap_pct: r.gap_pct ?? null,
+    matched_at: r.matched_at ?? null,
+    matched_at_by_source: r.matched_at_by_source ?? null,
+    oldest_source: r.oldest_source ?? null,
+    oldest_source_read_at: r.oldest_source_read_at ?? null,
+    oldest_source_age_at_match: r.oldest_source_age_at_match ?? null,
+    oldest_source_age_at_match_hours: r.oldest_source_age_at_match_hours ?? null,
+    stale_sources: staleSources,
+    stale_sources_detail: Array.isArray(r.stale_sources_detail) ? r.stale_sources_detail : [],
+    matched_all_fresh: allFresh,
+    freshness_label: r.freshness_label ?? null,
+    };
+  });
+}
 
 const median = (arr) => {
   const a = (arr ?? []).filter((x) => typeof x === 'number' && Number.isFinite(x)).sort((p, q) => p - q);
@@ -140,6 +186,13 @@ export function biggestGaps(rows, n = 8) {
       times: r.cheapest.blend > 0 ? round(r.priciest.blend / r.cheapest.blend, 1) : null,
       cheapest: { source: r.cheapest.source, input: r.cheapest.input, output: r.cheapest.output, blend: r.cheapest.blend, spot: r.cheapest.spot === true },
       priciest: { source: r.priciest.source, input: r.priciest.input, output: r.priciest.output, blend: r.priciest.blend, spot: r.priciest.spot === true },
+      matched_at: r.matched_at ?? null,
+      matched_at_by_source: r.matched_at_by_source ?? null,
+      oldest_source: r.oldest_source ?? null,
+      oldest_source_age_at_match: r.oldest_source_age_at_match ?? null,
+      oldest_source_age_at_match_hours: r.oldest_source_age_at_match_hours ?? null,
+      stale_sources: Array.isArray(r.stale_sources) ? r.stale_sources : [],
+      matched_all_fresh: r.matched_all_fresh !== false,
     }));
   const all = paidRows(rows)
     .filter((r) => r && r.free !== true && r.matched && r.gap_pct !== null && r.gap_pct !== undefined)
@@ -515,9 +568,16 @@ export function inferenceStats(board, { snaps = null } = {}) {
     spot.spot_models = null;
     spot.models_with_discount = null;
   }
+  const split = matchedFreshness(matched);
+  const matchedAt = board?.matched_at ?? board?.fetched_at ?? null;
+  const diemStaleAge = diem.stale === true ? ageSeconds(diem.read_at ?? diem.fetched_at ?? null, matchedAt) : null;
+  const spStaleAge = sp.markets_stale === true ? ageSeconds(sp.markets_read_at ?? null, matchedAt) : null;
   return {
     fetched_at: board?.fetched_at ?? null,
     day: board?.fetched_at ? String(board.fetched_at).slice(0, 10) : null,
+    matched_at: matchedAt,
+    read_at_by_source: board?.read_at_by_source ?? null,
+    stale_by_source: board?.stale_by_source ?? null,
     blend_basis: BLEND_BASIS,
     counts: board?.counts ?? null,
     gap_histogram: hist,
@@ -535,6 +595,11 @@ export function inferenceStats(board, { snaps = null } = {}) {
     },
     free_rows: freeRows(rows).length,
     matched_rows: matched.length,
+    matched_total: split.matched_total,
+    matched_all_fresh: split.matched_all_fresh,
+    matched_with_stale_flagged: split.matched_with_stale_flagged,
+    matched_freshness: split,
+    matched_list: matchedFreshnessList(matched),
     cache_savings: cacheSavings(rows),
     diem: {
       unavailable: diem.unavailable === true,
@@ -543,6 +608,9 @@ export function inferenceStats(board, { snaps = null } = {}) {
       staked: diem.unavailable ? null : diem.staked ?? null,
       share_pct: diem.unavailable ? null : diem.share_pct ?? null,
       read_at: diem.read_at ?? diem.fetched_at ?? null,
+      stale_age_seconds: diemStaleAge,
+      stale_age_hours: diemStaleAge === null ? null : round(diemStaleAge / 3600, 2),
+      stale_label: diem.stale === true ? staleAgeLabel(diem.read_at ?? diem.fetched_at ?? null, matchedAt) : null,
       reason: diem.reason ?? null,
       trend: dTrend,
     },
@@ -569,6 +637,9 @@ export function inferenceStats(board, { snaps = null } = {}) {
       markets_error: sp.markets_ok === true ? null : sp.markets_error ?? 'no spot market was read',
       markets_stale: sp.markets_stale === true,
       markets_read_at: sp.markets_read_at ?? null,
+      markets_stale_age_seconds: spStaleAge,
+      markets_stale_age_hours: spStaleAge === null ? null : round(spStaleAge / 3600, 2),
+      markets_stale_label: sp.markets_stale === true ? staleAgeLabel(sp.markets_read_at ?? null, matchedAt) : null,
       pricing_ok: sp.pricing_ok === true,
       models_matched: sp.ok ? sp.models_matched ?? null : null,
       spot_matched: sp.ok ? sp.spot_matched ?? null : null,
@@ -614,11 +685,18 @@ export function priceIndex(board, day = null) {
   const sp = board?.surplus ?? {};
   const spotOk = sp.markets_ok === true;
   const spotMatched = rows.filter((r) => r && r.surplus && r.surplus.spot).length;
+  // v9: the matched count split three ways (all fresh / with a stale-but-flagged source). These
+  // three fields are served on the live row and carried on index.today; the stored price_index
+  // row keeps the total in its `matched` column (no new D1 columns).
+  const mSplit = matchedFreshness(matched);
   return {
     day: d,
     median_gap_pct: medGap === null ? null : round(medGap, 1),
     avg_gap_pct: avgGap === null ? null : round(avgGap, 1),
     matched: matched.length,
+    matched_total: mSplit.matched_total,
+    matched_all_fresh: mSplit.matched_all_fresh,
+    matched_with_stale_flagged: mSplit.matched_with_stale_flagged,
     free_rows: free,
     source_wins: {
       venice: wins.venice ?? 0,

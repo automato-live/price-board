@@ -431,4 +431,20 @@ await test('search and sort run without throwing on the sample rows', async () =
   assert.ok(get('tbody').innerHTML.includes('GLM 5.3'));
 });
 
+await test('v9: the board page matched card shows the split (all fresh / stale-flagged) when the read carries it', async () => {
+  const b = JSON.parse(JSON.stringify(BOARD));
+  b.counts.matched_total = 80;
+  b.counts.matched_all_fresh = 78;
+  b.counts.matched_with_stale_flagged = 2;
+  const model = { fetched_at: b.fetched_at, model: b.rows[0], history: [] };
+  const { get } = await run(b, model);
+  assert.equal(get('c-models').textContent, 80, 'the matched total');
+  assert.ok(get('c-models-n').textContent.includes('all fresh 78'), 'the all-fresh count is printed: ' + get('c-models-n').textContent);
+  assert.ok(get('c-models-n').textContent.includes('stale-flagged 2'), 'and the stale-flagged count');
+  // a read with no split (an older payload): no split text, never a 0
+  const { get: get2 } = await run(BOARD, model);
+  assert.ok(!get2('c-models-n').textContent.includes('all fresh'), 'no split text when the read carries none');
+  assert.equal(get2('c-models').textContent, 80, 'falls back to matched_any');
+});
+
 console.log(`\n${passed} page tests passed${process.exitCode ? ' (with failures)' : ''}`);

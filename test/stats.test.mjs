@@ -8,6 +8,7 @@ import {
   gapHistogram, antseedConcentration, surplusSpotStats, GAP_BUCKETS,
   priceIndex, mergePriceIndex, indexDelta, biggestMovers,
   priceChanges, sourcePresence, dayChanges, CHANGE_SOURCES,
+  matchedFreshness, matchedFreshnessList,
 } from '../worker/stats.js';
 import {
   gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg, indexHistorySvg,
@@ -16,7 +17,7 @@ import {
 import { sitemapXml } from '../worker/lib.js';
 import { changesPageHtml } from '../worker/changes-page.js';
 import { statsPageHtml } from '../worker/stats-page.js';
-import { CARD_NAMES, statCardSvg, cardsIndexHtml } from '../worker/cards.js';
+import { CARD_NAMES, statCardSvg, cardsIndexHtml, matchedSplit, matchedSplitLine } from '../worker/cards.js';
 
 let passed = 0;
 const test = (name, fn) => {
@@ -771,15 +772,15 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
   const xml = sitemapXml({ origin: 'https://board.example/', day: '2026-12-28', slugs: ['model-a', 'model-b', 'model-a', 'a&b'] });
   assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
   assert.ok(xml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">') && xml.trimEnd().endsWith('</urlset>'));
-  for (const loc of ['https://board.example/', 'https://board.example/stats', 'https://board.example/changes', 'https://board.example/llms.txt', 'https://board.example/m/model-a', 'https://board.example/m/model-b', 'https://board.example/m/a%26b']) {
+  for (const loc of ['https://board.example/', 'https://board.example/stats', 'https://board.example/changes', 'https://board.example/calculator', 'https://board.example/mcp', 'https://board.example/llms.txt', 'https://board.example/m/model-a', 'https://board.example/m/model-b', 'https://board.example/m/a%26b']) {
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
   }
-  assert.equal((xml.match(/<loc>/g) || []).length, 7, 'duplicate slugs listed once');
-  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 7, 'every url lastmod today');
+  assert.equal((xml.match(/<loc>/g) || []).length, 9, 'duplicate slugs listed once');
+  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 9, 'every url lastmod today');
   assert.ok(!xml.includes('https://board.example//'), 'no double slash');
-  // no slugs: still home, stats and llms.txt
+  // no slugs: still home, stats, changes, calculator and llms.txt
   const bare = sitemapXml({ origin: 'https://board.example', day: '2026-12-28', slugs: [] });
-  assert.equal((bare.match(/<loc>/g) || []).length, 4);
+  assert.equal((bare.match(/<loc>/g) || []).length, 6);
   // default day is today's UTC date
   const today = new Date().toISOString().slice(0, 10);
   assert.ok(sitemapXml({ origin: 'https://board.example' }).includes(`<lastmod>${today}</lastmod>`));
@@ -1023,5 +1024,153 @@ test('v8 changesPageHtml: date header, counts, rows with old -> new and directio
     assert.equal(open, close, `/changes ${t} tags balance`);
   }
 });
+
+// ── v9: the matched count split three ways, per-row freshness in stats, and the /stats matched list ──
+
+test('v9 matchedFreshness: matched_total = matched_all_fresh + matched_with_stale_flagged; a stale row is never all-fresh', () => {
+  const rows = [
+    { slug: 'a', matched: true, cheapest: { source: 'venice', blend: 1 }, stale_sources: [] },
+    { slug: 'b', matched: true, cheapest: { source: 'antseed', blend: 2 }, stale_sources: ['surplus'] },
+    { slug: 'c', matched: true, cheapest: { source: 'venice', blend: 3 } },
+  ];
+  const f = matchedFreshness(rows);
+  assert.equal(f.matched_total, 3);
+  assert.equal(f.matched_with_stale_flagged, 1);
+  assert.equal(f.matched_all_fresh, 2);
+  assert.equal(f.matched_all_fresh + f.matched_with_stale_flagged, f.matched_total);
+  assert.ok(f.note.includes('never in matched_all_fresh'));
+  const empty = matchedFreshness([]);
+  assert.equal(empty.matched_total, 0);
+  assert.equal(empty.matched_all_fresh, 0);
+  assert.equal(empty.matched_with_stale_flagged, 0);
+  const none = matchedFreshness(null);
+  assert.equal(none.matched_total, 0);
+});
+
+test('v9 matchedFreshnessList: one compact entry per matched row with its per-source read times, oldest age and stale flag', () => {
+  const rows = [
+    {
+      slug: 'a', name: 'A', cheapest: { source: 'venice', blend: 1 }, gap_pct: 10,
+      matched_at: '2026-12-28T10:00:00.000Z',
+      matched_at_by_source: { venice: '2026-12-28T10:00:00.000Z', openrouter: '2026-12-28T09:00:00.000Z' },
+      oldest_source: 'openrouter', oldest_source_read_at: '2026-12-28T09:00:00.000Z',
+      oldest_source_age_at_match: 3600, oldest_source_age_at_match_hours: 1,
+      stale_sources: [], stale_sources_detail: [], matched_all_fresh: true,
+      freshness_label: 'fresh, oldest read 60m old',
+    },
+    {
+      slug: 'b', name: 'B', cheapest: { source: 'surplus', blend: 0.1 }, gap_pct: 90,
+      matched_at: '2026-12-28T10:00:00.000Z',
+      matched_at_by_source: { venice: '2026-12-28T10:00:00.000Z', surplus: '2026-12-27T10:00:00.000Z' },
+      oldest_source: 'surplus', oldest_source_read_at: '2026-12-27T10:00:00.000Z',
+      oldest_source_age_at_match: 86400, oldest_source_age_at_match_hours: 24,
+      stale_sources: ['surplus'],
+      stale_sources_detail: [{ source: 'surplus', read_at: '2026-12-27T10:00:00.000Z', age_seconds: 86400, age_hours: 24, label: 'stale, 24h' }],
+      matched_all_fresh: false, freshness_label: 'surplus stale, 24h',
+    },
+  ];
+  const l = matchedFreshnessList(rows);
+  assert.equal(l.length, 2);
+  assert.equal(l[0].slug, 'a');
+  assert.equal(l[0].cheapest_source, 'venice');
+  assert.equal(l[0].cheapest_blend, 1);
+  assert.equal(l[0].gap_pct, 10);
+  assert.equal(l[0].oldest_source, 'openrouter');
+  assert.equal(l[0].oldest_source_age_at_match, 3600);
+  assert.equal(l[0].oldest_source_age_at_match_hours, 1);
+  assert.deepEqual(l[0].stale_sources, []);
+  assert.equal(l[0].matched_all_fresh, true);
+  assert.equal(l[1].matched_all_fresh, false);
+  assert.equal(l[1].stale_sources_detail[0].label, 'stale, 24h');
+  assert.equal(l[1].freshness_label, 'surplus stale, 24h');
+  // a row with nothing annotated: nulls and an empty stale list, never a 0 age
+  const bare = matchedFreshnessList([{ slug: 'z', matched: true, cheapest: { source: 'venice', blend: 1 } }]);
+  assert.equal(bare[0].oldest_source_age_at_match, null);
+  assert.equal(bare[0].matched_at_by_source, null);
+  assert.deepEqual(bare[0].stale_sources, []);
+  assert.equal(bare[0].matched_all_fresh, true);
+  assert.deepEqual(matchedFreshnessList(null), []);
+});
+
+test('v9 inferenceStats: matched_total/all_fresh/with_stale_flagged + matched_list on the stats object', () => {
+  const rows = [
+    { slug: 'a', matched: true, free: false, cheapest: { source: 'venice', blend: 1 }, gap_pct: 10, stale_sources: [] },
+    { slug: 'b', matched: true, free: false, cheapest: { source: 'antseed', blend: 2 }, gap_pct: 50, stale_sources: ['surplus'], freshness_label: 'surplus stale, 24h' },
+  ];
+  const s = inferenceStats({ fetched_at: '2026-12-28T10:00:00.000Z', rows, counts: null, diem: {}, antseed: {}, surplus: {} }, { snaps: [] });
+  assert.equal(s.matched_rows, 2);
+  assert.equal(s.matched_total, 2);
+  assert.equal(s.matched_all_fresh, 1);
+  assert.equal(s.matched_with_stale_flagged, 1);
+  assert.equal(s.matched_freshness.matched_total, 2);
+  assert.equal(s.matched_list.length, 2);
+  assert.equal(s.matched_list[1].matched_all_fresh, false);
+  assert.equal(s.matched_list[1].freshness_label, 'surplus stale, 24h');
+});
+
+test('v9 matchedSplit: board counts -> stats top level -> index row, and never a made-up 0', () => {
+  const board = { counts: { matched_total: 141, matched_all_fresh: 139, matched_with_stale_flagged: 2 } };
+  assert.deepEqual(matchedSplit(board), { total: 141, fresh: 139, stale: 2 });
+  assert.equal(matchedSplitLine(board), 'matched_total 141 - matched_all_fresh 139 - matched_with_stale_flagged 2');
+  // stats top level (no counts) is read too
+  assert.deepEqual(matchedSplit({ matched_total: 10, matched_all_fresh: 9, matched_with_stale_flagged: 1 }), { total: 10, fresh: 9, stale: 1 });
+  // a read with no board counts and no index row: all null, never 0
+  assert.deepEqual(matchedSplit({ counts: null }), { total: null, fresh: null, stale: null });
+  assert.deepEqual(matchedSplit({}), { total: null, fresh: null, stale: null });
+  assert.ok(matchedSplitLine({}).includes('—'), 'unknown prints an em dash, never 0');
+  // preferRow: an index row's own split is used, and the board split only stands in when it counts the same total
+  const idx = { counts: { matched_total: 141, matched_all_fresh: 139, matched_with_stale_flagged: 2 }, index: { today: { matched: 141, matched_all_fresh: 141, matched_with_stale_flagged: 0 } } };
+  assert.deepEqual(matchedSplit(idx, null, { preferRow: true }), { total: 141, fresh: 141, stale: 0 }, 'the row split wins');
+  const idxNoSplit = { counts: { matched_total: 141, matched_all_fresh: 139, matched_with_stale_flagged: 2 }, index: { today: { matched: 141, matched_all_fresh: null, matched_with_stale_flagged: null } } };
+  assert.deepEqual(matchedSplit(idxNoSplit, null, { preferRow: true }), { total: 141, fresh: 139, stale: 2 }, 'a null row split falls back to the board split when the total matches');
+  const idxOther = { counts: { matched_total: 140, matched_all_fresh: 140, matched_with_stale_flagged: 0 }, index: { today: { matched: 141 } } };
+  assert.deepEqual(matchedSplit(idxOther, null, { preferRow: true }), { total: 141, fresh: null, stale: null }, 'a board split on a different total is not passed off as the row split');
+});
+
+test('v9 stat cards: every card prints the matched split line (all fresh + stale-flagged = total), and a stale-flagged read shows it', () => {
+  const s = JSON.parse(JSON.stringify(GOOD_STATS));
+  s.counts = { matched_total: 141, matched_all_fresh: 139, matched_with_stale_flagged: 2 };
+  for (const n of CARD_NAMES) {
+    const svg = statCardSvg(n, s, { at: '2026-12-28T06:00:00.000Z', row: n === 'spread' ? s.pricing.cheapest[0] : null });
+    assert.ok(svg.includes('matched_total 141 - matched_all_fresh 139 - matched_with_stale_flagged 2'), `${n} carries the split line`);
+    assert.ok(!/NaN|undefined/.test(svg), `${n} has no NaN/undefined`);
+  }
+  // a failed read (no counts, no index): the split line is absent, never a made-up 0
+  const failed = statCardSvg('diem', { fetched_at: '2026-12-28T06:00:00.000Z', counts: null, diem: { unavailable: true } });
+  assert.ok(!failed.includes('matched_total'), 'no matched count to print: no line, never 0');
+  assert.ok(failed.includes('unavailable'), 'and the failed read still says unavailable');
+});
+
+test('v9 statsPageHtml: the matched-freshness section lists rows with the oldest source read and its age, and a stale row carries its age', () => {
+  const s = JSON.parse(JSON.stringify(GOOD_STATS));
+  s.matched_total = 2;
+  s.matched_all_fresh = 1;
+  s.matched_with_stale_flagged = 1;
+  s.matched_list = [
+    { slug: 'glm-5-3', name: 'GLM 5.3', cheapest_source: 'antseed', cheapest_blend: 0.3, gap_pct: 88.8, oldest_source: 'venice', oldest_source_age_at_match: 3600, oldest_source_age_at_match_hours: 1, stale_sources: [], matched_all_fresh: true, freshness_label: 'fresh, oldest read 60m old' },
+    { slug: 'carbon', name: 'CARBON', cheapest_source: 'openrouter', cheapest_blend: 8, gap_pct: 20, oldest_source: 'surplus', oldest_source_age_at_match: 86400, oldest_source_age_at_match_hours: 24, stale_sources: ['surplus'], matched_all_fresh: false, freshness_label: 'surplus stale, 24h' },
+  ];
+  const page = statsPageHtml(s, { origin: 'https://board.example', fetchedAt: '2026-12-28T06:00:00.000Z' });
+  assert.ok(page.includes('id="freshness"'), 'the matched freshness section is on the page');
+  assert.ok(page.includes('Matched models: how fresh each source read is'));
+  assert.ok(page.includes('glm-5-3') && page.includes('GLM 5.3'), 'the row links to its model page');
+  assert.ok(page.includes('venice 60m'), 'the oldest source read and its age');
+  assert.ok(page.includes('surplus 24h'), 'a stale row prints its age');
+  assert.ok(page.includes('surplus stale, 24h'), 'the stale label is printed, never a bare "stale"');
+  assert.ok(page.includes('<div class="k">Matched models</div><div class="v">2</div>'), 'matched_total tile');
+  assert.ok(page.includes('<div class="k">Matched all fresh</div><div class="v">1</div>'), 'matched_all_fresh tile');
+  assert.ok(page.includes('<div class="k">Stale-flagged matches</div><div class="v">1</div>'), 'matched_with_stale_flagged tile');
+  assert.ok(!/NaN|undefined/.test(page));
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'pre', 'span', 'header', 'footer']) {
+    const open = (page.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (page.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `${t} balances`);
+  }
+  // no matched list at all: says so, never a 0-row table claiming nothing matched
+  const none = statsPageHtml({ ...s, matched_list: [] }, { origin: 'https://board.example' });
+  assert.ok(none.includes('No matched priced model in this read'), 'an empty matched list is explained');
+  assert.ok(!/0 of 0 matched/.test(none));
+});
+
 
 console.log(`\n${passed} stats tests passed${process.exitCode ? ' (with failures)' : ''}`);

@@ -136,7 +136,7 @@
 <div class="topbar">
   <span class="brand"><i></i>inference price board</span>
   <nav class="topnav">
-    <a href="/stats">Statistics</a><a href="/changes">Changes</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
+    <a href="/stats">Statistics</a><a href="/changes">Changes</a><a href="/calculator">Calculator</a><a href="/mcp">MCP for agents</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
   </nav>
 </div>
 <header class="hero">
@@ -299,6 +299,8 @@
     <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page</span></li>
     <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: daily price index with history chart and vs-yesterday delta, biggest movers, gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
     <li><span class="mono">GET /changes</span><span class="r muted tiny">every price change per UTC day across the stored snapshots: model, source, old → new per 1M, % change, direction (rose / cut); <code>?date=YYYY-MM-DD</code> for one day</span></li>
+    <li><span class="mono">GET /calculator</span><span class="r muted tiny">interactive workload cost calculator: pick a model, enter input/output tokens per day (millions), get the monthly bill (30 days) on each venue, cheapest first, plus the cheapest model anywhere; shareable <code>?model=&amp;in=&amp;out=</code></span></li>
+    <li><span class="mono">POST /mcp</span><span class="r muted tiny">MCP endpoint for AI agents (JSON-RPC 2.0, no key): <code>tools/list</code> and <code>tools/call</code> for get_model_price, cheapest_models, price_changes, price_index and diem; GET <a href="/mcp">/mcp</a> describes it</span></li>
     <li><span class="mono">GET /badge/&lt;slug&gt;.svg</span><span class="r muted tiny">embeddable SVG badge: "&lt;source&gt; cheapest $in/$out"; /badge/site.svg for the board</span></li>
     <li><span class="mono">GET /api/prices.csv</span><span class="r muted tiny">the table as CSV</span></li>
     <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered, plus <code>cron</code>: the daily job's last run (last_run_at, last_day, ok, age_hours) from D1</span></li>
@@ -420,8 +422,9 @@
 
   function renderCards(b){
     var c = b.counts || {};
-    $('c-models').textContent = (c.matched_any != null ? c.matched_any : '—');
-    $('c-models-n').textContent = (c.matched_openrouter != null ? c.matched_openrouter : '—') + ' on OpenRouter, ' + (c.matched_antseed != null ? c.matched_antseed : '—') + ' on AntSeed, ' + (c.matched_surplus != null ? c.matched_surplus : '—') + ' on Surplus, of ' + (c.venice_text_priced != null ? c.venice_text_priced : '—') + ' priced rows' + (c.free_rows ? ' (' + c.free_rows + ' free)' : '');
+    $('c-models').textContent = (c.matched_total != null ? c.matched_total : (c.matched_any != null ? c.matched_any : '—'));
+    $('c-models-n').textContent = (c.matched_openrouter != null ? c.matched_openrouter : '—') + ' on OpenRouter, ' + (c.matched_antseed != null ? c.matched_antseed : '—') + ' on AntSeed, ' + (c.matched_surplus != null ? c.matched_surplus : '—') + ' on Surplus, of ' + (c.venice_text_priced != null ? c.venice_text_priced : '—') + ' priced rows' + (c.free_rows ? ' (' + c.free_rows + ' free)' : '')
+      + (c.matched_total != null && c.matched_all_fresh != null ? ' · all fresh ' + c.matched_all_fresh + ', stale-flagged ' + (c.matched_with_stale_flagged != null ? c.matched_with_stale_flagged : '—') : '');
 
     var rows = (b.rows || []).filter(function(r){ return r.gap_pct != null && r.priciest && r.cheapest && r.priciest.blend > 0; });
     rows.sort(function(x, y){ return (y.gap_pct - x.gap_pct); });
@@ -444,7 +447,7 @@
     } else if (d.stale) {
       $('c-diem').textContent = fmt(d.staked, 0) + ' / ' + fmt(d.supply, 0);
       $('c-diem').className = 'v small';
-      $('c-diem-n').innerHTML = '<span class="pill warn">stale</span> last good read ' + esc(when(d.read_at || d.fetched_at)) + ' · ' + fmt(d.share_pct, 1) + '% staked';
+      $('c-diem-n').innerHTML = '<span class="pill warn">' + esc(d.stale_label || 'stale') + '</span> last good read ' + esc(when(d.read_at || d.fetched_at)) + ' · ' + fmt(d.share_pct, 1) + '% staked';
       $('c-diem-spark').innerHTML = sparkSvg(diemSeries().map(function(x){ return x.staked; }), { w: 240, h: 36, color: '#c9a3ff' });
     } else {
       $('c-diem').textContent = fmt(d.staked, 0) + ' / ' + fmt(d.supply, 0);
@@ -786,7 +789,7 @@
     if (d.unavailable) {
       html = '<h3>DIEM staked · Base</h3><p><span class="pill bad">unavailable</span></p><p class="tiny muted">The Base read failed at ' + esc(when(d.fetched_at)) + ' (' + esc(d.reason || 'no detail') + '). Shown as unavailable, never zero.</p>';
     } else if (d.stale) {
-      html = '<h3>DIEM staked · Base</h3><p><span class="pill warn">stale</span> <span class="tiny muted">all 5 Base RPCs failed; this is the last good read, taken ' + esc(when(d.read_at || d.fetched_at)) + '. Never zero.</span></p>' +
+      html = '<h3>DIEM staked · Base</h3><p><span class="pill warn">' + esc(d.stale_label || 'stale') + '</span> <span class="tiny muted">all 5 Base RPCs failed; this is the last good read, taken ' + esc(when(d.read_at || d.fetched_at)) + '. Never zero.</span></p>' +
         '<ul class="list">' +
         '<li><span>Supply</span><span class="r">' + fmt(d.supply, 2) + ' DIEM</span></li>' +
         '<li><span>Staked</span><span class="r">' + fmt(d.staked, 2) + ' DIEM</span></li>' +

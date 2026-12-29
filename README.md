@@ -1,4 +1,204 @@
-# price-board v8 — live inference prices, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page and embeddable badges
+# price-board v11 — live inference prices, an MCP endpoint at /mcp for AI agents, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v11 — `POST /mcp`: the board as an MCP server for AI agents
+
+`worker/mcp.js` (new) is the protocol envelope and tool catalogue; the tool bodies live in
+`worker/index.js` (`handleMcpPost`, `MCP_RUNNERS`) so they reuse the same board data functions and
+the same 10-minute cache as every page (`?fresh=1` on the URL bypasses it, as elsewhere).
+
+- **Transport**: MCP Streamable HTTP, **JSON responses only** (no SSE). `POST /mcp` takes one
+  JSON-RPC 2.0 message or a batch array; a request returns one JSON object (a batch returns an array
+  in order); a notification (`notifications/initialized`, anything under `notifications/*`, or a
+  message with no `id`) returns **HTTP 202 with no body**. `GET /mcp` returns a JSON description of
+  the endpoint and its tools (a small self-contained HTML page when the request asks for
+  `text/html`). `OPTIONS /mcp` is CORS preflight; every response carries
+  `access-control-allow-origin: *`.
+- **Methods**: `initialize` → `{ protocolVersion, serverInfo: { name: "inference-price-board",
+  version: "1.0.0" }, capabilities: { tools: {} }, instructions }` — the client's own
+  `protocolVersion` if this server speaks it (`2025-11-25`, `2025-06-18`, `2025-03-26`,
+  `2024-11-05`), else `2025-06-18`; `notifications/initialized` → 202; `ping` → `{}`; `tools/list`
+  → 5 tools with a JSON Schema `inputSchema` each; `tools/call`.
+- **Tools** (each answer is MCP content `[{ type: "text", text: "<JSON>" }]`):
+
+  | tool | arguments | what it answers |
+  |---|---|---|
+  | `get_model_price` | `model` (alias `slug`) — a slug, display name, Venice id or OpenRouter id | that model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) with input/output/blended per source, cheapest, priciest, `gap_pct`, prompt-cache price, and the per-row freshness block (`matched_at_by_source`, `oldest_source`, its age, `stale_sources` with ages). An unknown model is `isError:true` with "no model found", **never a zero** |
+  | `cheapest_models` | `n` (1-50, default 10), `max_price`, `modality` (`text`, the only one the board tracks) | matched, priced models ranked by cheapest blended price, with the winning source, every venue price and freshness; free ($0) listings are never ranked |
+  | `price_changes` | `date` (`YYYY-MM-DD`, default today) | that day's diff against the previous stored day: `slug, name, source, field, from, to, delta_usd, pct, dir (up/down), move (rose/cut), spot`, plus added/removed, DIEM counts and the per-source compared/unavailable status. "no changes" on a quiet day; an un-stored day is `unavailable:true` with the stored days listed |
+  | `price_index` | none | today's daily index row, the last earlier stored day, the delta vs yesterday, and up to 60 stored rows |
+  | `diem` | none | DIEM supply, staked and `share_pct` on Base (counts only, never a price), stale flag with its age, and the staked trend |
+
+- **Errors**: a bad tool name, bad arguments, an unknown model or an unsupported `modality` is a
+  `tools/call` **result** with `isError: true` and an honest JSON message (not a protocol error);
+  protocol errors are JSON-RPC `-32700` parse (HTTP 400), `-32600` invalid request (HTTP 400),
+  `-32601` unknown method, `-32602` bad params (e.g. `tools/call` with no tool name, `max_price`
+  negative, a malformed `date`), `-32603` internal. A batch's ids are answered in order; a
+  notification inside a batch produces no entry.
+- **Honest reads**: a failed source read stays `null` / `unavailable: true` in every tool's JSON
+  (with the board's `errors` map where relevant) — never 0; DIEM is counts only.
+- **Linked from**: the board header and API list (`public/index.html`, "MCP for agents"), the
+  `/stats` nav, `llms.txt`, `sitemap.xml`, the 404 endpoint list, and `GET /mcp` itself.
+- **Per-model history**: `/m/<slug>` also answers at `/model/<slug>`, and the page now prints the
+  daily history as a table (blended price per source per UTC day, from the stored snapshots) under
+  the chart, so a model's price per venue and day is readable without the chart.
+
+Tests: `test/mcp.test.mjs` (protocol envelope + every tool through the worker: initialize,
+notifications/initialized 202, tools/list schemas, tools/call for each tool incl. unknown slug and
+bad args, batch arrays, bad JSON, unknown method, bad params, GET /mcp JSON and HTML, CORS);
+`test/worker.test.mjs` v11 route + link checks; `test/smoke.mjs` MCP round trip.
+
+## What was new in v10 — `GET /calculator`, an interactive workload cost calculator
+
+`worker/calculator.js` (new): a server-rendered page plus one inline script. The page is
+`GET /calculator`; the script fetches the same-origin **`/api/prices`** on load (no hand-typed
+prices anywhere in the file) and prices a workload on every venue that lists the chosen model.
+
+- **Inputs**: a searchable model field (`<input list>` backed by a `<datalist>` filled from the
+  priced rows of `/api/prices`; a free row is not offered), input and output tokens **per day in
+  millions**, and a quick-preset row — *Chat agent 2M in / 0.3M out per day*, *Coding agent 20M in /
+  2M out per day*, *Support bot 0.5M / 0.1M*, *Batch research 5M / 1M*.
+- **The answer**: the monthly bill (30 days) = `(input $/1M × input M/day + output $/1M × output
+  M/day) × 30` on each venue that prices the model — **Venice, OpenRouter, AntSeed, Surplus
+  reference and Surplus live spot ask** — sorted cheapest first, with the **% difference vs the
+  priciest** venue on the same model (the priciest reads `0%`, the cheapest reads e.g. `-20.0%`).
+  The Surplus spot ask is marked `spot`; a venue with no listing is simply absent, and a venue with
+  a partial price (one side null) is listed as **unavailable**, never `$0`.
+- **The second question**: *what this workload costs on the cheapest model anywhere* — the lowest
+  bill across every priced model the board serves for the same `in`/`out`, with its venue, how many
+  models were compared, and the % below the chosen model's cheapest venue. Free ($0) listings are
+  not priced offers and are never counted.
+- **Blend**: the board's stated assumption (`0.75 × input + 0.25 × output`, USD per 1M tokens) is
+  printed on the result; the workload bill uses the actual in/out mix the user entered.
+- **Shareable URL**: `?model=<slug>&in=2&out=0.3` (tokens in millions per day) is read on load and
+  written back with `history.replaceState` on every change, so a link restores the same result.
+  Missing or bad values parse to `null` (never a made-up `0`); an unknown model slug is named.
+- **Same arithmetic in tests and page**: the pure helpers (`monthlyBill`, `blendedPer1m`,
+  `blendedPer1mForWorkload`, `venueOffers`, `cheapestAnywhere`, `parseCalcParams`,
+  `calcParamsString`) are exported from `worker/calculator.js` and embedded into the page script
+  with `.toString()`, so `test/calculator.test.mjs` runs the same functions the browser runs.
+- **Linked from**: the board header (`public/index.html`), `/stats` nav, `/changes` nav, `llms.txt`,
+  `sitemap.xml` and the 404 endpoint list. `README.md` and the API list on the board name it too.
+
+Tests: `test/calculator.test.mjs` (pure arithmetic, the page's structure and its inline script in a
+DOM shim against a sample `/api/prices` payload — load from params, sort cheapest first, % vs
+priciest, unavailable never 0, cheapest-model-anywhere, presets, URL write-back, unknown slug, a
+failed read); `/calculator` route + link checks in `test/worker.test.mjs` and `test/smoke.mjs`.
+
+## What's new in v9 — per-row freshness and the matched count split three ways
+
+### 1. Every matched row carries its own sources' read times, not one shared date
+
+A matched row on the board is one model priced on two or more sources (Venice, OpenRouter,
+AntSeed, Surplus Intelligence). Those sources are read separately, so they can be seconds or hours
+apart — and after a failed fetch one of them can be a stale last-good read kept from D1. v9 puts
+that on the row instead of hiding it:
+
+| field on a matched row | what it is |
+|---|---|
+| `matched_at` | the board read time the match was made at (ISO) |
+| `matched_at_by_source` | each source's **own** read timestamp, keyed `venice` / `openrouter` / `antseed` / `surplus` — the read that supplied that source's price on that row. A Surplus spot ask uses the live `/api/markets` read; a Surplus reference price uses the `/v1/prices` read |
+| `oldest_source` | the source whose read is oldest on that row |
+| `oldest_source_read_at` | that source's timestamp |
+| `oldest_source_age_at_match` | its age in **seconds** at match time (null when no timestamp is readable — never 0) |
+| `oldest_source_age_at_match_hours` | the same age in hours, 2 dp |
+| `stale_sources` | sources whose data on that row came from a stale last-good read (kept from D1 after a failed fetch), e.g. `["surplus"]` when the Surplus live spot read is stale and the row carries a spot ask |
+| `stale_sources_detail` | per stale source: `{ source, read_at, age_seconds, age_hours, label }`, where `label` is `"stale, 24h"` — a stale read **always carries its age**, never a bare "stale" (and `"stale, age unknown"` when its timestamp is unreadable) |
+| `matched_all_fresh` | `true` when `stale_sources` is empty |
+| `freshness_label` | one line for the row: `"surplus stale, 24h"`, or `"fresh, oldest read 60m old"`, or `null` |
+
+A row whose source was served stale is **not hidden and not dropped**: it still counts in
+`matched_total`, and it is flagged so a reader can see the age of the data behind it.
+
+The payloads carry the same read times at the top level: `/api/prices`, `/api/board`, `/api/health`
+and `/api/stats` serve `matched_at`, `read_at_by_source` (`venice`, `openrouter`, `antseed`,
+`surplus_prices`, `surplus_markets`, `diem`) and `stale_by_source` (`surplus_markets`, `diem`).
+
+`/api/stats` serves the same per-row list as `matched_list` (one entry per matched priced row:
+`slug`, `name`, `cheapest_source`, `cheapest_blend`, `gap_pct`, `matched_at`, `matched_at_by_source`,
+`oldest_source`, `oldest_source_read_at`, `oldest_source_age_at_match`,
+`oldest_source_age_at_match_hours`, `stale_sources`, `stale_sources_detail`, `matched_all_fresh`,
+`freshness_label`), and the `/stats` page renders it as the **"Matched models: how fresh each source
+read is"** section: model, cheapest source, blend, gap, oldest source read + its age, and a
+`fresh` / `stale, 60m` pill.
+
+### 2. The headline matched count is split three ways — everywhere it is printed
+
+`matched_total`, `matched_all_fresh`, `matched_with_stale_flagged`, with the invariant
+
+```
+matched_all_fresh + matched_with_stale_flagged = matched_total
+```
+
+- on `/api/prices` → `counts.matched_total`, `counts.matched_all_fresh`, `counts.matched_with_stale_flagged`
+- on `/api/stats` → `matched_total`, `matched_all_fresh`, `matched_with_stale_flagged`,
+  `matched_freshness` (the split + its note), `matched_list`
+- on the daily index → `index.today.matched_total`, `.matched_all_fresh`,
+  `.matched_with_stale_flagged`, `.matched_split_from` (`"live read"`, or
+  `"stored row (split not stored per day)"` when the day is served from its stored row — the split is
+  a property of the read that wrote the day, and the stored row keeps only the total, so a day served
+  from storage leaves the split `null` rather than inventing a 0)
+- on the `/stats` page → the **Matched models / Matched all fresh / Stale-flagged matches** tiles
+- on the board page → the matched card's sub-line (`all fresh N, stale-flagged N`)
+- on **every** stat card → the line `matched_total N - matched_all_fresh N - matched_with_stale_flagged N`
+  under the subtitle (all 10 cards: overview, index, gaps, diem, cheapest, antseed, surplus, sources,
+  cache, spread); a read with no matched count at all prints no line, never a 0
+
+### 3. Honest rules that still hold
+
+- A failed source read is **unavailable** (`null`), never 0 — including the matched split of a read
+  that never happened.
+- A stale read is printed with its read date and age (`stale, 24h`), never as a bare "stale":
+  `/api/health` (`surplus_markets_stale_age_hours`, `surplus_markets_stale_label`,
+  `diem_stale_age_hours`, `diem_stale_label`), `/api/diem` (`stale_age_seconds`, `stale_age_hours`,
+  `stale_label`), `/api/surplus` (`markets_stale_age_seconds`, `markets_stale_age_hours`,
+  `markets_stale_label`), the `/stats` page, the board page and the cards.
+- A row with no readable timestamp prints `—` for its age, never 0.
+- `/api/stats`'s `matched_list` on an empty read is `[]` and the page says "No matched priced model in
+  this read", never a 0-row table claiming nothing matched.
+
+**JSON shape, printed from the fixture run** (`node scripts/shape.mjs`, stubbed upstreams + in-memory
+D1, no network):
+
+```json
+// /api/prices → a matched row (freshness fields)
+{
+  "slug": "gemini-4-carbon",
+  "matched_at": "2026-12-29T07:07:39.732Z",
+  "matched_at_by_source": {
+    "venice": "2026-12-29T07:07:39.692Z",
+    "openrouter": "2026-12-29T07:07:39.692Z",
+    "antseed": "2026-12-29T07:07:39.692Z",
+    "surplus": "2026-12-29T07:07:39.694Z"
+  },
+  "oldest_source": "venice",
+  "oldest_source_read_at": "2026-12-29T07:07:39.692Z",
+  "oldest_source_age_at_match": 0,
+  "oldest_source_age_at_match_hours": 0,
+  "stale_sources": [],
+  "stale_sources_detail": [],
+  "matched_all_fresh": true,
+  "freshness_label": "fresh, oldest read 0s old"
+}
+// /api/prices → counts
+{ "matched_total": 2, "matched_all_fresh": 2, "matched_with_stale_flagged": 0 }
+// /api/stats → the same read
+{ "matched_total": 2, "matched_all_fresh": 2, "matched_with_stale_flagged": 0,
+  "matched_freshness": { "matched_total": 2, "matched_all_fresh": 2, "matched_with_stale_flagged": 0, "note": "…" },
+  "matched_list": [ { "slug": "gemini-4-carbon", "cheapest_source": "antseed", "cheapest_blend": 1.0975,
+    "gap_pct": 89, "oldest_source": "venice", "oldest_source_age_at_match": 0, "matched_all_fresh": true,
+    "freshness_label": "fresh, oldest read 0s old", "…": "…" } ] }
+// and with the Surplus live spot read failing (a last-good read from D1 served stale, 1h old):
+{ "matched_total": 2, "matched_all_fresh": 1, "matched_with_stale_flagged": 1,
+  "matched_list": [ { "slug": "gemini-4-carbon",
+    "matched_at_by_source": { "venice": "2026-12-29T07:08:14.197Z", "surplus": "2026-12-29T06:08:14.007Z" },
+    "oldest_source": "surplus", "oldest_source_age_at_match": 3601, "oldest_source_age_at_match_hours": 1,
+    "stale_sources": ["surplus"],
+    "stale_sources_detail": [ { "source": "surplus", "age_seconds": 3601, "age_hours": 1, "label": "stale, 60m" } ],
+    "matched_all_fresh": false, "freshness_label": "surplus stale, 60m" } ] }
+```
+
+`node scripts/shape.mjs` (fresh) and `node scripts/shape.mjs stale` print exactly these from the
+stubbed worker, with assertions that the split adds up and that a stale row carries its age.
 
 ## What's new in v8 — a daily cron snapshot and `/changes`
 
@@ -306,7 +506,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | Route | Returns |
 | - | - |
 | `GET /` | the board (HTML, mobile-first cards, sparklines, stats, cards gallery, API list) |
-| `GET /api/prices` | every priced row: venice, openrouter, antseed, surplus (reference, lowest, spot), cheapest, priciest, gap_pct, vs_openrouter; plus `free_rows`, counts, diem, antseed, surplus, errors |
+| `GET /api/prices` | every priced row: venice, openrouter, antseed, surplus (reference, lowest, spot), cheapest, priciest, gap_pct, vs_openrouter, and per-row freshness (v9: `matched_at`, `matched_at_by_source`, `oldest_source`, `oldest_source_read_at`, `oldest_source_age_at_match`, `oldest_source_age_at_match_hours`, `stale_sources`, `stale_sources_detail`, `matched_all_fresh`, `freshness_label`); top level `matched_at`, `read_at_by_source`, `stale_by_source`, `counts` (`matched_total`, `matched_all_fresh`, `matched_with_stale_flagged`), `free_rows`, diem, antseed, surplus, errors |
 | `GET /api/model?slug=gemini-4-carbon` | one model (accepts venice id, openrouter id, or slug) + its history |
 | `GET /m/<slug>` | the same model as a server-rendered page: every source, cheapest, gap, inline SVG chart, watchlist toggle |
 | `GET /api/changes` | diff against the last earlier UTC-day snapshot: prices, added, removed, diem, antseed |
@@ -315,7 +515,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/cheapest?n=20` | matched, priced models ranked by cheapest blended price |
 | `GET /api/history?slug=gemini-4-carbon` | price per source per UTC day from snapshots (incl. the surplus spot ask) |
 | `GET /api/watchlist?slugs=a,b,c` | the board rows for a comma-separated slug list, plus `missing` |
-| `GET /api/stats` | on-chain inference stats: `gap_histogram` (5 buckets: `>=99%`, `90-99%`, `75-90%`, `50-75%`, `<50%`, counts add up to `total`), `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, `concentration` = top-1/top-3/top-10 share of 24h settled, organic and TEE counts, sellers read, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats, `spot_stats` = median `live_discount_pct` across matched models, median sellers per spot market, markets count, top discounts), `index` (v6: `today`, `yesterday`, `delta`, `history` = up to 60 stored days, `days`, `from_day`, `to_day`, `stored_today`; each row: `day`, `median_gap_pct`, `avg_gap_pct`, `matched`, `free_rows`, `source_wins` = `{ venice, openrouter, antseed, surplus, total }`, `cheapest_blend_usd`, `median_cheapest_usd`, `diem_staked`, `total_models` = `{ venice, openrouter, antseed, surplus, surplus_markets, free_rows }`), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png`, `cards_page`, `stats_page` and `badges` |
+| `GET /api/stats` | on-chain inference stats: `matched_rows`, `matched_total`, `matched_all_fresh`, `matched_with_stale_flagged`, `matched_freshness` (the split + its note), `matched_list` (v9: one entry per matched priced row with `matched_at_by_source`, `oldest_source`, `oldest_source_age_at_match`, `stale_sources`, `stale_sources_detail`, `matched_all_fresh`, `freshness_label`), `matched_at`, `read_at_by_source`, `stale_by_source`, `gap_histogram` (5 buckets: `>=99%`, `90-99%`, `75-90%`, `50-75%`, `<50%`, counts add up to `total`), `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, `concentration` = top-1/top-3/top-10 share of 24h settled, organic and TEE counts, sellers read, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats, `spot_stats` = median `live_discount_pct` across matched models, median sellers per spot market, markets count, top discounts), `index` (v6: `today`, `yesterday`, `delta`, `history` = up to 60 stored days, `days`, `from_day`, `to_day`, `stored_today`; each row: `day`, `median_gap_pct`, `avg_gap_pct`, `matched`, `free_rows`, `source_wins` = `{ venice, openrouter, antseed, surplus, total }`, `cheapest_blend_usd`, `median_cheapest_usd`, `diem_staked`, `total_models` = `{ venice, openrouter, antseed, surplus, surplus_markets, free_rows }`), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png`, `cards_page`, `stats_page` and `badges` |
 | `GET /api/gaps?n=8` | biggest % gaps between the cheapest and priciest priced source, with avg/median gap |
 | `GET /api/sellers?n=10` | AntSeed sellers by 24h settled revenue, with 7d and lifetime revenue, models, reputation and share of the network's 24h settled volume |
 | `GET /api/diem` | DIEM supply, staked, share_pct (counts only); `stale: true` + `read_at` when served from the last good read |
@@ -329,11 +529,15 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /card/<name>.png` | the same card as a PNG (`image/png`, 1200×630, `Cache-Control: public, max-age=600`), rendered from the same draw list — for posting without an image model |
 | `GET /card/spread.png?slug=<slug>` | one model as four bars: the blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price, cheapest marked. No `slug` uses the biggest-gap model; an unknown slug → 404 |
 | `GET /cards` | gallery page with every stat card (SVG + PNG links, spread by slug) |
-| `GET /stats` | server-rendered inference-statistics page (no client script): today's snapshot, the daily price index (history chart + index-vs-yesterday delta line), biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked + staked-over-time line from daily snapshots, Surplus spot discounts, the "what this is and isn't" note, copy-paste badge snippets |
+| `GET /stats` | server-rendered inference-statistics page (no client script): today's snapshot (incl. the v9 matched split tiles: Matched models / Matched all fresh / Stale-flagged matches), the daily price index (history chart + index-vs-yesterday delta line), biggest movers since yesterday, the v9 "Matched models: how fresh each source read is" table (cheapest source, blend, gap, oldest source read + age, fresh / `stale, 60m` pill), inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked + staked-over-time line from daily snapshots, Surplus spot discounts, the "what this is and isn't" note, copy-paste badge snippets |
 | `GET /badge/site.svg` | shields-style SVG badge: "inference prices" + matched models and median gap (`image/svg+xml`, 10-min cache, CORS `*`) |
 | `GET /badge/<slug>.svg` | shields-style SVG badge for one model: "`<source> cheapest $in/$out`" per 1M tokens; unknown slug → 404 JSON with the site badge hint |
 | `GET /changes` | server-rendered page of every price change per UTC day across the stored snapshots (all four sources): date + count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut), link to /m/<slug>, day selector over the stored days, Atom link, per-source counts (a source not read on both days is unavailable, never 0). `?date=YYYY-MM-DD` shows one day (v8) |
-| `GET /sitemap.xml` | sitemap: home, /stats, /changes, /llms.txt and every /m/<slug>, absolute URLs from the request origin, lastmod = today (v6/v8) |
+| `GET /calculator` | v10 interactive workload cost calculator: pick a model (searchable datalist from the same priced set `/api/prices` serves), enter input/output tokens per day in millions (or tap a preset: Chat agent 2M/0.3M, Coding agent 20M/2M, Support bot 0.5M/0.1M, Batch research 5M/1M), get the 30-day monthly bill on every venue that prices it — Venice, OpenRouter, AntSeed, Surplus reference and live spot — sorted cheapest first, the % difference vs the priciest, and the cheapest model anywhere for the same workload. Reads the same-origin `/api/prices` (no hand-typed prices); a null price reads "unavailable", never $0. Shareable `?model=<slug>&in=2&out=0.3` (tokens in millions per day) restored on load and written back on change |
+| `POST /mcp` | v11 MCP (Model Context Protocol) endpoint for AI agents: JSON-RPC 2.0 over Streamable HTTP, JSON responses only (no SSE). `initialize`, `notifications/initialized` (202, no body), `ping`, `tools/list`, `tools/call`; a single message or a batch array; JSON-RPC errors -32700 / -32600 / -32601 / -32602 / -32603; a bad tool or bad args is a `tools/call` result with `isError:true`. Tools: `get_model_price`, `cheapest_models`, `price_changes`, `price_index`, `diem`. CORS `*`, same 10-min cache (`?fresh=1` bypasses). `GET /mcp` returns the description (JSON, or HTML for a browser) |
+| `GET /mcp` | v11 the MCP endpoint's description: server name, protocol versions, every tool with its JSON Schema `inputSchema`, the HTTP rules and copy-paste examples |
+| `GET /model/<slug>` | v11 alias of `/m/<slug>`: one model's price per venue and its daily history (chart + table from the stored snapshots) |
+| `GET /sitemap.xml` | sitemap: home, /stats, /changes, /calculator, /mcp, /llms.txt and every /m/<slug>, absolute URLs from the request origin, lastmod = today (v6/v8/v10/v11) |
 | `GET /llms.txt` | plain-text description of the board, all endpoints, units, the blend and attribution |
 
 ### Scheduled job (v8)
@@ -439,7 +643,12 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
 
 - `worker/lib.js` — pure logic: parsing (incl. Surplus reference + markets, cache prices), matching,
   gaps, free-row separation, cheapest list, snapshots, diffs, DIEM parsing + last-good fallback, the
-  model page renderer, the Atom feed, the CSV and `llms.txt`.
+  model page renderer, the Atom feed, the CSV and `llms.txt`, and v9 per-row freshness
+  (`annotateRowFreshness`, `ageSeconds`, `formatAge`, `staleAgeLabel`).
+- `scripts/shape.mjs` — prints the live JSON shape of a matched row in `/api/prices` and the
+  `matched_list` entry in `/api/stats` from the stubbed worker (`node scripts/shape.mjs`,
+  `node scripts/shape.mjs stale`), asserting that the matched split adds up and a stale row carries
+  its age. No network.
 - `worker/stats.js` — the on-chain inference statistics layer (pure): AntSeed summary + seller
   parsing and shares, `antseedConcentration`, biggest gaps, `gapHistogram`, source wins, DIEM and
   AntSeed trend by stored day, per-model sparkline series, Surplus market aggregates,
@@ -466,21 +675,26 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   `card-index-today.png` is the index card from the live read at 2026-12-28 10:03 UTC (median gap
   74.5%, 141 matched, source wins Surplus 82 / AntSeed 58 / OpenRouter 1 / Venice 0, median cheapest
   $0.4423, lowest $0.0004, DIEM staked 29,594.36, one index day stored).
+- `worker/mcp.js` — v11 the MCP endpoint: the JSON-RPC 2.0 envelope (single message and batch,
+  notifications, -32700/-32600/-32601/-32602/-32603 errors), the 5-tool catalogue with JSON Schema
+  `inputSchema` each, `mcpDescription` (GET /mcp JSON) and `mcpDescriptionHtml` (browser page).
 - `worker/index.js` — fetch handlers, upstream reads (5 RPC DIEM chain), D1 (`snapshots` +
   `price_index` + `diem_last` + `cron_runs`), routes (the card route hands `{ ...stats, index }` from one
   `statsFor` read to `statCardSvg`/`statCardPng`, so `/card/index.*` and `/api/stats` show the same
-  index row), the `scheduled()` daily cron job (v8), the `model_price` tool.
+  index row), the `scheduled()` daily cron job (v8), the `model_price` tool, and v11: `handleMcpPost`
+  and the `MCP_RUNNERS` tool bodies (`get_model_price`, `cheapest_models`, `price_changes`,
+  `price_index`, `diem`) plus the `/model/<slug>` alias of `/m/<slug>`.
 - `wrangler.toml` — the configuration of record: `name = "app-runway"`, `main = "worker/index.js"`,
   `[triggers] crons = ["5 0 * * *"]`. **Not what ships**: the guard deploys through the Script Upload
   API, which has no `triggers` field, so the schedule is registered once with
   `PUT /accounts/{account_id}/workers/scripts/app-runway/schedules` (see *What's new in v8*).
 - `public/index.html` — the page (one inline script, nothing loaded from outside).
-- `test/lib.test.mjs` — matching, Surplus parsing, free filter, DIEM fallback, page/feed/llms (27).
+- `test/lib.test.mjs` — matching, Surplus parsing, free filter, DIEM fallback, page/feed/llms, and v9 `annotateRowFreshness` (per-source read times, oldest source + age, a stale source flagged with its age, no readable timestamp is null, never 0) (29).
 - `test/stats.test.mjs` — stats layer, charts, badges and stat cards: AntSeed, gaps, histogram,
   concentration, spot stats, wins, trends, sparks, cache savings, every chart/badge, the `/stats`
   page renderer, failed reads stay null/unavailable, the v6 index card (median gap, matched,
   source wins bar + counts, median cheapest, delta vs yesterday with the source whose wins moved
-  most, an honest missing-wins state) (35), plus v8: priceChanges, sourcePresence, dayChanges and the /changes page renderer (no changes / unavailable / unknown day).
+  most, an honest missing-wins state), v8: priceChanges, sourcePresence, dayChanges and the /changes page renderer (no changes / unavailable / unknown day), and v9: matchedFreshness (the split adds up), matchedFreshnessList, inferenceStats matched split + matched_list, matchedSplit (board counts → stats → index row, never a made-up 0), every card printing the split line, and the /stats matched-freshness section (41).
 - `test/draw.test.mjs` — the draw list, SVG serializer, bitmap font, PNG signature + IHDR
   (1200×630, 8-bit RGB) + chunk CRCs + Node zlib decode of IDAT + painted pixels, the zlib override
   and stored-block fallback, the spread card, `tools/card.mjs` (incl. `public/card.png`), the SVG/bitmap
@@ -492,8 +706,9 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   every PNG inflated with Node's zlib, plus `/stats`, both badge routes, the extended `/api/stats`
   fields, the model-page badge snippets, the daily DIEM snapshot fill-in and honest failed reads,
   the v6 daily index, movers, sitemap, and the index card rendering today's row instead of its
-  empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (56), plus v8: /api/health.cron, scheduled() writing the day snapshot + index row and recording cron_runs, a failed run recorded ok:0, /changes and ?date=, the no-change and unavailable cases, and the spot_ok regression.
-- `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states (11).
+  empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (56), plus v8: /api/health.cron, scheduled() writing the day snapshot + index row and recording cron_runs, a failed run recorded ok:0, /changes and ?date=, the no-change and unavailable cases, and the spot_ok regression, plus v9: the per-row freshness fields on /api/prices and /api/stats, the matched split counts, and a stale Surplus spot read flagging its row with its age (never hidden, never a bare "stale") (58).
+- `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states, and v9: the matched card showing the split when the read carries it (12).
+- `test/mcp.test.mjs` — v11 the MCP endpoint end to end through the worker: initialize (negotiated version, serverInfo, capabilities {tools:{}}), notifications/initialized 202 with no body, tools/list (5 tools, JSON Schema inputSchema), tools/call for each tool (get_model_price incl. slug/name/id resolution and an unknown model as isError:true "no model found", cheapest_models n/max_price/modality, price_changes with today/yesterday/no-changes/un-stored-day/bad date, price_index, diem counts-only + a failed DIEM read as unavailable null), an unknown tool, -32601 unknown method, -32602 bad params, -32700 bad JSON, -32600 empty batch, a batch answering ids in order with notifications dropped, GET /mcp JSON and HTML, OPTIONS CORS, and the links from the board header, /stats nav, llms.txt, sitemap and the 404 list; plus /model/<slug> with its daily history table (17).
 - `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
   route answers 200 and the v2/v3/v4/v5 markers are in the bodies (SVG chart, Atom entries, alerts,
   DIEM last-good on RPC failure, free rows split, stats, every stat card, a failed card never 0,
@@ -504,7 +719,7 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   + `/sitemap.xml`, and the 404 endpoint list naming both). `npm run smoke`.
 
 ```
-npm test        # lib + stats + draw + worker + page
+npm test        # lib + stats + draw + worker + page + calculator + mcp
 npm run smoke   # every route end to end (SVG and PNG cards, zlib decode)
 npm run card -- gaps public/card.png   # offline PNG card from tools/fixture.json
 ```

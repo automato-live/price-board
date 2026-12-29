@@ -6,7 +6,7 @@
 // Every number comes from the live board read in stats (worker/stats.js); a failed read is drawn as
 // "unavailable", never as 0. Pure functions: no network, no env, no external assets.
 
-import { round } from './lib.js';
+import { round, ageSeconds, formatAge, staleAgeLabel } from './lib.js';
 import { fmtNum, fmtUsd } from './stats.js';
 import {
   drawListToSvg, pngFromDrawList, fitText, wrapText, measureWidth, asciiText,
@@ -63,6 +63,55 @@ const pair = (side) => (side && side.input !== null && side.input !== undefined 
   : money(side?.blend));
 const sideLabel = (side) => `${side?.source ?? '—'}${side?.spot ? ' spot' : ''}`;
 
+/** v9: the headline matched count, split three ways (matched_total, matched_all_fresh,
+ *  matched_with_stale_flagged). Reads the board counts first, then the stats top level, then an
+ *  index row; a value that is not there prints as '—' (never a made-up 0). */
+export function matchedSplit(stats, row = null, { preferRow = false } = {}) {
+  const pick = (...vals) => {
+    for (const v of vals) {
+      if (v !== null && v !== undefined && Number.isFinite(Number(v))) return Number(v);
+    }
+    return null;
+  };
+  const c = stats?.counts && typeof stats.counts === 'object' ? stats.counts : null;
+  const r = row ?? stats?.index?.today ?? null;
+  // a read with no board counts, no index row and no matched rows at all (every source failed:
+  // rows: [], counts: null) has no matched count to print — null, not a 0 that would read like
+  // "0 matched models". A stats object that carries a non-zero matched_total (a hand-built read with
+  // no counts block) is still printed; a zero one is not, because it cannot be told apart from a
+  // read that never happened.
+  const topTotal = pick(stats?.matched_total, stats?.matched_rows);
+  if (!c && !r && (topTotal === null || topTotal === 0)) return { total: null, fresh: null, stale: null };
+  const boardTotal = pick(c?.matched_total, stats?.matched_total, c?.matched_any, stats?.matched_rows);
+  const boardFresh = pick(c?.matched_all_fresh, stats?.matched_all_fresh);
+  const boardStale = pick(c?.matched_with_stale_flagged, stats?.matched_with_stale_flagged);
+  const rowTotal = pick(r?.matched_total, r?.matched);
+  const rowFresh = pick(r?.matched_all_fresh);
+  const rowStale = pick(r?.matched_with_stale_flagged);
+  const total = preferRow ? pick(rowTotal, boardTotal) : pick(boardTotal, rowTotal);
+  // the board-level split is only a valid stand-in for a row's split when it counts the same total
+  const boardSplitFits = total !== null && boardTotal !== null && total === boardTotal;
+  const fresh = preferRow ? pick(rowFresh, boardSplitFits ? boardFresh : null) : pick(boardFresh, rowFresh);
+  const stale = preferRow ? pick(rowStale, boardSplitFits ? boardStale : null) : pick(boardStale, rowStale);
+  return { total, fresh, stale };
+}
+
+/** The three printed numbers as one line: "matched_total 141 - matched_all_fresh 141 - matched_with_stale_flagged 0". */
+export function matchedSplitLine(stats, row = null) {
+  const { total, fresh, stale } = matchedSplit(stats, row);
+  const n = (v) => (v === null ? '—' : fmtNum(v, 0));
+  return `matched_total ${n(total)} - matched_all_fresh ${n(fresh)} - matched_with_stale_flagged ${n(stale)}`;
+}
+
+/** v9: a stale read's label with its age ("stale, 24h") from its read time and the card's read time.
+ *  Falls back to the label the stats object carries; never a bare "stale" and never 0. */
+function staleLabelFor(readAtIso, atIso, given = null) {
+  if (given) return given;
+  const secs = ageSeconds(readAtIso, atIso);
+  const age = formatAge(secs);
+  return age ? `stale, ${age}` : 'stale, age unknown';
+}
+
 // ── draw-list item helpers ──
 
 // Text never crosses these x positions: 1144 when a date sits at the bottom right, 1150 otherwise.
@@ -77,7 +126,7 @@ const T = (x, y, text, size, { color = C.txt, weight = 400, anchor = 'start', ma
 const R = (x, y, w, h, fill, { r = 0, opacity = 1, stroke = null, strokeWidth = 1 } = {}) => ({ t: 'rect', x, y, w, h, r, fill, opacity, stroke, strokeWidth });
 const PANEL = (x, y, w, h) => R(x, y, w, h, C.panel, { r: 22, stroke: C.line });
 
-function frame({ title, subtitle = '', accent = C.accent, body = [], foot = '', at = null, over = null }) {
+function frame({ title, subtitle = '', accent = C.accent, body = [], foot = '', at = null, over = null, split = null }) {
   const date = at ? `${String(at).replace('T', ' ').slice(0, 16)} UTC` : '';
   const txt = { title: over?.title ?? title, subtitle: over?.subtitle ?? subtitle, foot: over?.foot ?? foot };
   // the hard right limit for this card, and where the bottom-right date starts (footer text stops before it)
@@ -92,6 +141,13 @@ function frame({ title, subtitle = '', accent = C.accent, body = [], foot = '', 
     T(56, 122, txt.title, 42, { color: C.txt, weight: 700, right }),
   ];
   if (txt.subtitle) items.push(T(56, 158, txt.subtitle, 21, { color: C.dim, right }));
+  // v9: the headline matched count, split three ways, printed on every card under the subtitle
+  // (matched_total / matched_all_fresh / matched_with_stale_flagged). Nothing when the read has no
+  // matched count at all (never a made-up 0).
+  if (split && split.total !== null && split.total !== undefined) {
+    const n = (v) => (v === null || v === undefined ? '—' : fmtNum(v, 0));
+    items.push(T(56, 184, `matched_total ${n(split.total)} - matched_all_fresh ${n(split.fresh)} - matched_with_stale_flagged ${n(split.stale)}`, 15, { color: C.dim2, maxW: 1088, right }));
+  }
   items.push(...body);
   if (txt.foot) {
     const avail = (dateLeft ? Math.min(dateLeft, right) : right) - 56;
@@ -156,9 +212,13 @@ function cardOverview(s, at, over = null) {
   const sm = a.sales_summary ?? null;
   const body = [
     ...tile(56, 196, 532, 168, {
-      label: 'Models compared', accent: C.blue,
-      value: c.matched_any === null || c.matched_any === undefined ? '—' : fmtNum(c.matched_any, 0),
-      sub: `${fmtNum(c.paid_rows ?? c.priced_rows, 0)} priced rows · ${fmtNum(c.matched_openrouter, 0)} on OpenRouter · ${fmtNum(c.matched_antseed, 0)} on AntSeed · ${fmtNum(c.matched_surplus, 0)} on Surplus`,
+      label: 'Matched models (matched_total)', accent: C.blue,
+      value: (() => { const sp = matchedSplit(s); return sp.total === null ? '—' : fmtNum(sp.total, 0); })(),
+      sub: (() => {
+        const sp = matchedSplit(s);
+        const n = (v) => (v === null ? '—' : fmtNum(v, 0));
+        return `matched_all_fresh ${n(sp.fresh)} · matched_with_stale_flagged ${n(sp.stale)} · ${fmtNum(c.paid_rows ?? c.priced_rows, 0)} priced rows`;
+      })(),
     }),
     ...tile(612, 196, 532, 168, {
       label: 'Biggest price gap', accent: C.amber,
@@ -168,7 +228,8 @@ function cardOverview(s, at, over = null) {
     ...tile(56, 376, 532, 168, {
       label: 'DIEM staked (counts only)', accent: C.purple,
       value: d.unavailable ? 'unavailable' : fmtNum(d.staked, 2),
-      sub: d.unavailable ? 'Base read failed — never shown as 0' : `${fmtNum(d.share_pct, 2)}% of ${fmtNum(d.supply, 2)} supply${d.stale ? ' · last good read' : ''}`,
+      // v9: a stale read prints its age ("stale, 24h") and its read date, never a bare "stale"
+      sub: d.unavailable ? 'Base read failed — never shown as 0' : `${fmtNum(d.share_pct, 2)}% of ${fmtNum(d.supply, 2)} supply${d.stale ? ` · ${staleLabelFor(d.read_at, at, d.stale_label)} (read ${String(d.read_at ?? '').replace('T', ' ').slice(0, 16)} UTC)` : ''}`,
     }),
     ...tile(612, 376, 532, 168, {
       label: 'AntSeed settled, 24h', accent: C.accent,
@@ -176,7 +237,7 @@ function cardOverview(s, at, over = null) {
       sub: a.ok ? `${fmtNum(sm?.sellers ?? a.sellers_total, 0)} sellers · ${fmtNum(sm?.buyers_24h, 0)} buyers · ${fmtNum(sm?.settles_24h, 0)} settles` : 'antseedstats did not answer — empty, not zero',
     }),
   ];
-  return frame({ title: 'The board at a glance', subtitle: 'Venice · OpenRouter · AntSeed · Surplus Intelligence — USD per 1M tokens', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0), Surplus Intelligence', over });
+  return frame({ title: 'The board at a glance', subtitle: 'Venice · OpenRouter · AntSeed · Surplus Intelligence — USD per 1M tokens', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer', split: matchedSplit(s), over });
 }
 
 function cardGaps(s, at, over = null) {
@@ -201,7 +262,7 @@ function cardGaps(s, at, over = null) {
       );
     });
   }
-  return frame({ title: 'Biggest price gaps today', subtitle, accent: C.amber, body, at, foot: 'in/out USD per 1M · blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer', over });
+  return frame({ title: 'Biggest price gaps today', subtitle, accent: C.amber, body, at, foot: 'in/out USD per 1M · blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer', split: matchedSplit(s), over });
 }
 
 /** The daily inference price index (stored once per UTC day in D1): today's median gap, matched
@@ -219,7 +280,7 @@ function cardIndex(s, at, over = null) {
       T(56, 300, 'no index row yet', 48, { weight: 700, color: C.dim, maxW: W - 112 }),
       T(56, 350, 'one row is written on the first read of each UTC day', 22, { color: C.dim, maxW: W - 112 }),
     );
-    return frame({ title: 'Daily inference price index', subtitle: 'one row per UTC day: median gap, matched models, cheapest price', accent: C.amber, body, at, foot: 'median gap = cheapest vs priciest source, blended USD per 1M tokens · a failed read is —, never 0', over });
+    return frame({ title: 'Daily inference price index', subtitle: 'one row per UTC day: median gap, matched models, cheapest price', accent: C.amber, body, at, foot: 'median gap = cheapest vs priciest source, blended USD per 1M tokens · a failed read is —, never 0', split: matchedSplit(s, null, { preferRow: true }), over });
   }
   const gapTxt = isN(t.median_gap_pct) ? pct1(t.median_gap_pct) : '—';
   const avgTxt = isN(t.avg_gap_pct) ? pct1(t.avg_gap_pct) : '—';
@@ -304,6 +365,7 @@ function cardIndex(s, at, over = null) {
     body,
     at,
     foot: 'median gap = cheapest vs priciest source across matched models · one row per UTC day, stored once · a failed read is —, never 0',
+    split: matchedSplit(s, t, { preferRow: true }),
     over,
   });
 }
@@ -324,7 +386,7 @@ function cardDiem(s, at, over = null) {
       T(56, 296, fmtNum(d.staked, 2), 72, { weight: 700, color: C.txt, maxW: 526 }),
       T(56, 340, `DIEM staked, of ${fmtNum(d.supply, 2)} supply`, 21, { color: C.dim, maxW: 526 }),
       T(56, 430, `${fmtNum(d.share_pct, 2)}%`, 60, { weight: 700, color: C.purple, maxW: 526 }),
-      T(56, 470, `of DIEM staked${d.stale ? ' · last good read' : ''}`, 21, { color: C.dim, maxW: 526 }),
+      T(56, 470, `of DIEM staked${d.stale ? ` · ${staleLabelFor(d.read_at, at, d.stale_label)}` : ''}`, 21, { color: C.dim, maxW: 526 }),
     );
     const sp = sparkItems(shares, 640, 236, 500, 190, C.purple);
     if (sp.length) {
@@ -343,7 +405,7 @@ function cardDiem(s, at, over = null) {
       body.push(T(56, 540, `staked ${sign(tr.staked_delta, 2)} DIEM since ${tr.from_day ?? ''}${share}`, 21, { color: C.dim, maxW: W - 112 }));
     }
   }
-  return frame({ title: 'DIEM staked', subtitle: 'Base eth_call totalSupply() and totalStaked() — counts only, never a price', accent: C.purple, body, at, foot: 'DIEM is shown as supply and staked counts only', over });
+  return frame({ title: 'DIEM staked', subtitle: 'Base eth_call totalSupply() and totalStaked() — counts only, never a price', accent: C.purple, body, at, foot: 'DIEM is shown as supply and staked counts only', split: matchedSplit(s), over });
 }
 
 function cardCheapest(s, at, over = null) {
@@ -366,7 +428,7 @@ function cardCheapest(s, at, over = null) {
       );
     });
   }
-  return frame({ title: 'Cheapest to run', subtitle: 'matched models ranked by cheapest blended price, USD per 1M tokens', accent: C.accent, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer · free ($0) listings excluded', over });
+  return frame({ title: 'Cheapest to run', subtitle: 'matched models ranked by cheapest blended price, USD per 1M tokens', accent: C.accent, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer · free ($0) listings excluded', split: matchedSplit(s), over });
 }
 
 function cardAntseed(s, at, over = null) {
@@ -400,7 +462,7 @@ function cardAntseed(s, at, over = null) {
       body.push(T(660, 232 + top.length * 70 + 4, `top sellers by 24h revenue: #1 is ${pct1(top[0].share_24h_pct)}`, 17, { color: C.dim2, maxW: 484 }));
     }
   }
-  return frame({ title: 'AntSeed network, last 24h', subtitle: 'on-chain settlement from antseedstats.com (CC BY 4.0, antseedstats.com)', accent: C.accent, body, at, foot: 'a seller revenue is what buyers paid it, not a count of outside buyers', over });
+  return frame({ title: 'AntSeed network, last 24h', subtitle: 'on-chain settlement from antseedstats.com (CC BY 4.0, antseedstats.com)', accent: C.accent, body, at, foot: 'a seller revenue is what buyers paid it, not a count of outside buyers', split: matchedSplit(s), over });
 }
 
 function cardSurplus(s, at, over = null) {
@@ -418,9 +480,13 @@ function cardSurplus(s, at, over = null) {
   } else {
     const st = sp.stats ?? {};
     const top = st.top_discount ?? [];
+    // v9: a stale spot read prints its age ("stale, 24h") and read date, never a bare "stale"
+    const staleTxt = sp.markets_stale === true
+      ? `${staleLabelFor(sp.markets_read_at, at, sp.markets_stale_label)} (read ${String(sp.markets_read_at ?? '').replace('T', ' ').slice(0, 16)} UTC)`
+      : null;
     body.push(
       T(56, 290, fmtNum(sp.markets, 0), 72, { weight: 700, color: C.txt, maxW: 560 }),
-      T(56, 334, 'models with a live spot market', 21, { color: C.dim, maxW: 560 }),
+      T(56, 334, staleTxt ? `models with a live spot market - ${staleTxt}` : 'models with a live spot market', 21, { color: staleTxt ? C.amber : C.dim, maxW: 560 }),
       T(56, 404, `reference models ${fmtNum(sp.reference_models, 0)}  ·  with an ask ${fmtNum(st.with_ask, 0)}`, 21, { color: C.dim, maxW: 560 }),
       T(56, 440, `matched to board rows ${fmtNum(sp.models_matched, 0)}  ·  spot matched ${fmtNum(sp.spot_matched, 0)}`, 21, { color: C.dim, maxW: 560 }),
       T(56, 476, `median live discount ${pct1(st.median_live_discount_pct)}  ·  ${fmtNum(st.median_sellers, 0)} sellers`, 21, { color: C.dim, maxW: 560 }),
@@ -435,7 +501,7 @@ function cardSurplus(s, at, over = null) {
       );
     });
   }
-  return frame({ title: 'Surplus Intelligence live market', subtitle: 'spot best ask per model — a spot market that varies per offer', accent: C.amber, body, at, foot: 'api.surplusintelligence.ai/v1/prices and /api/markets · micro-dollars per 1M divided by 1e6', over });
+  return frame({ title: 'Surplus Intelligence live market', subtitle: 'spot best ask per model — a spot market that varies per offer', accent: C.amber, body, at, foot: 'api.surplusintelligence.ai/v1/prices and /api/markets · micro-dollars per 1M divided by 1e6', split: matchedSplit(s), over });
 }
 
 function cardSources(s, at, over = null) {
@@ -458,7 +524,7 @@ function cardSources(s, at, over = null) {
     });
     body.push(T(56, 540, `median gap, cheapest vs priciest: ${pct1(wins.median_gap_pct)} over ${fmtNum(wins.gap_rows, 0)} models`, 21, { color: C.dim, maxW: W - 112 }));
   }
-  return frame({ title: 'Where the same model is cheapest', subtitle: 'how often each source is the cheapest place, on the blended price', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · Surplus counts its live spot ask only', over });
+  return frame({ title: 'Where the same model is cheapest', subtitle: 'how often each source is the cheapest place, on the blended price', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · Surplus counts its live spot ask only', split: matchedSplit(s), over });
 }
 
 function cardCache(s, at, over = null) {
@@ -492,7 +558,7 @@ function cardCache(s, at, over = null) {
       );
     });
   }
-  return frame({ title: 'Prompt-cache savings', subtitle: 'cached input (cache read) vs fresh input, USD per 1M tokens', accent: C.accent, body, at, foot: 'Venice cache_input · OpenRouter input_cache_read · null or 0 = not listed · AntSeed none', over });
+  return frame({ title: 'Prompt-cache savings', subtitle: 'cached input (cache read) vs fresh input, USD per 1M tokens', accent: C.accent, body, at, foot: 'Venice cache_input · OpenRouter input_cache_read · null or 0 = not listed · AntSeed none', split: matchedSplit(s), over });
 }
 
 /** The four sources' blended prices for one model row: venice, openrouter, antseed, surplus (spot if live). */
@@ -516,7 +582,7 @@ export function spreadSources(row) {
 }
 
 function cardSpread(s, at, row, over = null) {
-  const base = { accent: C.blue, at, over, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask is a live spot market and varies per offer' };
+  const base = { accent: C.blue, at, over, split: matchedSplit(s), foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask is a live spot market and varies per offer' };
   if (!row) {
     return frame({
       ...base,

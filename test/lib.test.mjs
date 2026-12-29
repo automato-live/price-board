@@ -7,7 +7,7 @@ import {
   normalizeId, compactKey, prefixMatch, parseVenice, parseOpenRouter, parseAntSeed,
   parseSurplusPrices, parseSurplusMarkets, freeRows, paidRows, diemWithFallback,
   buildRows, cheapestList, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
-  modelPageHtml, atomFeed, llmsTxt,
+  modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
 } from '../worker/lib.js';
 
 let passed = 0;
@@ -637,6 +637,80 @@ test('atomFeed: valid Atom 1.0 with an entry per change, each linking to /m/<slu
   const empty = atomFeed({ origin: 'https://x.example', day: '2026-12-28', fetchedAt: 't', changes: { prices: [], added: [], removed: [] } });
   assert.equal((empty.match(/<entry>/g) || []).length, 0, 'a quiet day is an empty but valid feed');
   assert.ok(empty.includes('<feed xmlns="http://www.w3.org/2005/Atom">'));
+});
+
+// ── v9: per-row freshness (annotateRowFreshness) ──
+
+test('v9 annotateRowFreshness: each source keeps its own read time, oldest source + age, stale flagged with age', () => {
+  const rows = [
+    // matched, priced, two sources: venice read at 10:00, openrouter at 09:00 -> oldest = openrouter, 1h old
+    { slug: 'a', matched: true, free: false, venice: { input: 1, output: 2 }, openrouter: { input: 1, output: 2 } },
+    // matched with a surplus SPOT ask, whose spot read is the stale last-good read (24h old)
+    { slug: 'b', matched: true, free: false, venice: { input: 1, output: 2 }, surplus: { spot: { input: 0.1, output: 0.2 } } },
+    // matched with a surplus REFERENCE price only: it uses the /v1/prices read, not the spot read
+    { slug: 'c', matched: true, free: false, venice: { input: 1, output: 2 }, surplus: { reference: { input: 1, output: 2 } } },
+    // not matched: left alone
+    { slug: 'd', matched: false, free: false, venice: { input: 1, output: 2 } },
+    // free: left alone
+    { slug: 'e', matched: true, free: true, venice: { input: 0, output: 0 } },
+  ];
+  const meta = {
+    matched_at: '2026-12-28T10:00:00.000Z',
+    read_at: {
+      venice: '2026-12-28T10:00:00.000Z',
+      openrouter: '2026-12-28T09:00:00.000Z',
+      antseed: '2026-12-28T10:00:00.000Z',
+      surplus_prices: '2026-12-28T10:00:00.000Z',
+      surplus_markets: '2026-12-27T10:00:00.000Z',
+    },
+    stale: { surplus_markets: true },
+  };
+  annotateRowFreshness(rows, meta);
+  const a = rows[0];
+  assert.deepEqual(a.matched_at_by_source, { venice: '2026-12-28T10:00:00.000Z', openrouter: '2026-12-28T09:00:00.000Z' }, 'each source its own read time, only the sources on the row');
+  assert.equal(a.oldest_source, 'openrouter', 'the oldest read on the row');
+  assert.equal(a.oldest_source_read_at, '2026-12-28T09:00:00.000Z');
+  assert.equal(a.oldest_source_age_at_match, 3600, 'age in seconds at match time');
+  assert.equal(a.oldest_source_age_at_match_hours, 1);
+  assert.deepEqual(a.stale_sources, [], 'no stale source on a fresh row');
+  assert.equal(a.matched_all_fresh, true);
+  assert.equal(a.freshness_label, 'fresh, oldest read 60m old');
+  const b = rows[1];
+  assert.equal(b.matched_at_by_source.surplus, '2026-12-27T10:00:00.000Z', 'a spot ask uses the spot read time');
+  assert.deepEqual(b.stale_sources, ['surplus'], 'the stale spot read is flagged on the row');
+  assert.equal(b.matched_all_fresh, false);
+  assert.equal(b.oldest_source, 'surplus');
+  assert.equal(b.oldest_source_age_at_match, 86400, '24h old');
+  assert.equal(b.stale_sources_detail[0].source, 'surplus');
+  assert.equal(b.stale_sources_detail[0].age_seconds, 86400);
+  assert.equal(b.stale_sources_detail[0].age_hours, 24);
+  assert.ok(/^stale, /.test(b.stale_sources_detail[0].label), 'a stale source carries its age, never a bare "stale"');
+  assert.equal(b.freshness_label, 'surplus stale, 24h');
+  const c = rows[2];
+  assert.equal(c.matched_at_by_source.surplus, '2026-12-28T10:00:00.000Z', 'a reference price uses the /v1/prices read, not the spot read');
+  assert.deepEqual(c.stale_sources, [], 'a reference price is not flagged by a stale spot read');
+  assert.equal(rows[3].matched_at_by_source, undefined, 'an unmatched row is left alone');
+  assert.equal(rows[4].matched_at_by_source, undefined, 'a free row is left alone');
+  // no readable timestamp: the age is null, never 0
+  const noTs = [{ slug: 'x', matched: true, free: false, venice: { input: 1, output: 2 } }];
+  annotateRowFreshness(noTs, { matched_at: '2026-12-28T10:00:00.000Z', read_at: {}, stale: {} });
+  assert.equal(noTs[0].oldest_source_age_at_match, null, 'no timestamp is null, never 0');
+  assert.equal(noTs[0].freshness_label, null);
+  assert.equal(noTs[0].matched_all_fresh, true, 'no stale source means all fresh');
+  // a stale source with no readable timestamp says "age unknown", never 0
+  const staleNoTs = [{ slug: 'y', matched: true, free: false, surplus: { spot: { input: 0.1, output: 0.2 } } }];
+  annotateRowFreshness(staleNoTs, { matched_at: '2026-12-28T10:00:00.000Z', read_at: {}, stale: { surplus_markets: true } });
+  assert.equal(staleNoTs[0].stale_sources_detail[0].label, 'stale, age unknown');
+  assert.equal(staleNoTs[0].oldest_source_age_at_match, null);
+});
+
+test('v9 annotateRowFreshness: no meta leaves every matched row unannotated (never a made-up 0)', () => {
+  const rows = [{ slug: 'a', matched: true, free: false, venice: { input: 1, output: 2 } }];
+  annotateRowFreshness(rows, null);
+  assert.equal(rows[0].matched_at, null);
+  assert.equal(rows[0].oldest_source_age_at_match, null);
+  assert.deepEqual(rows[0].stale_sources, []);
+  assert.equal(rows[0].matched_all_fresh, true);
 });
 
 test('llmsTxt describes the board, all endpoints, units, the blend and source attribution', () => {

@@ -86,6 +86,46 @@ export function statsPageHtml(stats, { origin = '', fetchedAt = null, index = nu
   const spot = sp.spot_stats ?? null;
   const readAt = fetchedAt ?? st.fetched_at ?? null;
   const matched = st.matched_rows;
+  // v9: per-row freshness of every matched priced row (the same list /api/stats serves as matched_list)
+  const matchedList = Array.isArray(st.matched_list) ? st.matched_list : [];
+  const ageText = (secs) => {
+    if (secs === null || secs === undefined || !Number.isFinite(Number(secs))) return '—';
+    const n = Number(secs);
+    if (n < 90) return `${Math.round(n)}s`;
+    if (n < 5400) return `${Math.round(n / 60)}m`;
+    if (n < 129600) return `${Math.round(n / 3600)}h`;
+    return `${Math.round(n / 86400)}d`;
+  };
+  const freshRow = (r) => {
+    const stale = Array.isArray(r.stale_sources) && r.stale_sources.length > 0;
+    const pill = stale
+      ? `<span class="pill warn">${xesc(r.freshness_label ?? 'stale')}</span>`
+      : `<span class="pill a">fresh</span>`;
+    const oldest = r.oldest_source
+      ? `${xesc(r.oldest_source)} ${xesc(ageText(r.oldest_source_age_at_match))}`
+      : '—';
+    return `<tr><td class="left"><a href="/m/${encodeURIComponent(r.slug ?? '')}">${xesc(r.name ?? r.slug ?? '—')}</a></td>`
+      + `<td class="left">${xesc(r.cheapest_source ?? '—')}</td>`
+      + `<td>${xesc(p1m(r.cheapest_blend))}</td>`
+      + `<td>${xesc(r.gap_pct === null || r.gap_pct === undefined ? '—' : pct(r.gap_pct))}</td>`
+      + `<td class="left">${oldest}</td>`
+      + `<td class="left">${pill}</td></tr>`;
+  };
+  const FRESH_SHOWN = 40;
+  const freshRows = matchedList.slice(0, FRESH_SHOWN);
+  const freshTable = freshRows.length
+    ? `<div class="scroll"><table><thead><tr><th class="left">Model</th><th class="left">Cheapest</th><th>Blend</th><th>Gap</th><th class="left">Oldest source read</th><th class="left">Freshness</th></tr></thead><tbody>${freshRows.map(freshRow).join('')}</tbody></table></div>`
+    : '<p class="muted">No matched priced model in this read, so there is no per-row freshness to show.</p>';
+  const freshSection = `<section class="panel" id="freshness">
+  <h2>Matched models: how fresh each source read is</h2>
+  <p class="tiny muted">Each matched row uses its own sources' read times (Venice, OpenRouter, AntSeed, Surplus), not one shared date. "Oldest source read" is the oldest read used in that match and its age at match time. A row whose source came from a stale last-good read (a read kept from D1 after a failed fetch) is flagged with its age — it counts in matched_total and in matched_with_stale_flagged, never in matched_all_fresh. A row with no readable timestamp says "—", never 0.</p>
+  ${freshTable}
+  <p class="tiny muted">${freshRows.length ? `Showing ${xesc(fmtNum(freshRows.length))} of ${xesc(fmtNum(matchedList.length))} matched priced rows. ` : ''}JSON: <a href="/api/stats" class="mono">/api/stats</a> → <span class="mono">matched_list</span> · <a href="/api/prices" class="mono">/api/prices</a> → <span class="mono">rows[].matched_at_by_source</span>.</p>
+</section>`;
+  // v9: the headline matched count, split three ways (all fresh / with a stale-but-flagged source)
+  const mTotal = st.matched_total ?? matched;
+  const mFresh = st.matched_all_fresh;
+  const mStale = st.matched_with_stale_flagged;
 
   // ── v6: the daily inference price index (one row per UTC day, stored in D1) ──
   const idx = index ?? null;
@@ -191,7 +231,7 @@ ${tile('Sellers read', conc ? fmtNum(conc.sellers_read) : '—', 'top of the sel
   const diemTiles = diemOk
     ? `<div class="tiles">
 ${tile('DIEM supply', fmtNum(diem.supply, 2), 'counts only')}
-${tile('DIEM staked', fmtNum(diem.staked, 2), diem.stale ? `stale, last good ${when(diem.read_at)}` : 'counts only')}
+${tile('DIEM staked', fmtNum(diem.staked, 2), diem.stale ? `${diem.stale_label ?? 'stale'}, read ${when(diem.read_at)}` : 'counts only')}
 ${tile('Share staked', pct(diem.share_pct), `of ${fmtNum(diem.supply, 2)} supply`)}
 ${tile('Days tracked', fmtNum(trend.points), trend.from_day ? `${trend.from_day} to ${trend.to_day}` : '')}
 </div>
@@ -202,8 +242,12 @@ ${tile('Days tracked', fmtNum(trend.points), trend.from_day ? `${trend.from_day}
   // v7: the spot tiles need the live spot read, not just the reference matrix: a failed spot read
   // says unavailable and never shows 0 markets or 0 spot asks
   const spotOk = sp.ok === true && sp.markets_ok === true && spot;
+  // v9: a stale spot read prints its age ("stale, 24h") and its read date, never a bare "stale"
+  const spStaleNote = sp.markets_stale === true
+    ? `<p class="tiny"><span class="pill warn">${xesc(sp.markets_stale_label ?? 'stale')}</span> <span class="muted">the live spot read did not answer; these are the last good read, taken ${xesc(when(sp.markets_read_at))} UTC${sp.markets_stale_age_hours !== null && sp.markets_stale_age_hours !== undefined ? ` (${xesc(fmtNum(sp.markets_stale_age_hours, 2))}h old)` : ''}.</span></p>`
+    : '';
   const spotTiles = spotOk
-    ? `<div class="tiles">
+    ? `${spStaleNote}<div class="tiles">
 ${tile('Surplus markets', fmtNum(spot.markets), spot.markets_with_ask !== null ? `${fmtNum(spot.markets_with_ask)} with a live ask` : '')}
 ${tile('Median live discount', spot.median_live_discount_pct === null || spot.median_live_discount_pct === undefined ? '—' : pct(spot.median_live_discount_pct), 'across matched models')}
 ${tile('Max live discount', spot.max_live_discount_pct === null || spot.max_live_discount_pct === undefined ? '—' : pct(spot.max_live_discount_pct), 'single best spot ask')}
@@ -240,7 +284,7 @@ ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Li
 <style>${STATS_CSS}</style>
 </head>
 <body>
-<p class="tiny nav"><a href="/">← price board</a> · <a href="/changes">changes by day</a> · <a href="/cards">stat cards</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/stats" class="mono">/api/stats</a></p>
+<p class="tiny nav"><a href="/">← price board</a> · <a href="/changes">changes by day</a> · <a href="/calculator">cost calculator</a> · <a href="/mcp">MCP for agents</a> · <a href="/cards">stat cards</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/stats" class="mono">/api/stats</a></p>
 <header>
   <h1>Inference statistics</h1>
   <p class="sub">The same model priced on Venice, OpenRouter, AntSeed and Surplus Intelligence, and what the on-chain numbers say. Server-rendered from a live read at ${xesc(when(readAt))} UTC${st.day ? ` · day ${xesc(st.day)}` : ''}. No key, no client script.</p>
@@ -249,7 +293,9 @@ ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Li
 <section class="panel" id="today">
   <h2>Today at a glance</h2>
   <div class="tiles">
-    ${tile('Matched models', fmtNum(matched), 'same model on 2+ sources')}
+    ${tile('Matched models', fmtNum(mTotal), 'matched_total: same model on 2+ sources')}
+    ${tile('Matched all fresh', fmtNum(mFresh), 'matched_all_fresh: no stale-flagged source in the match')}
+    ${tile('Stale-flagged matches', fmtNum(mStale), 'matched_with_stale_flagged: counted in matched_total, never in all fresh')}
     ${tile('Median gap', pricing.median_gap_pct === null || pricing.median_gap_pct === undefined ? '—' : pct(pricing.median_gap_pct), 'cheapest vs priciest source')}
     ${tile('Average gap', pricing.avg_gap_pct === null || pricing.avg_gap_pct === undefined ? '—' : pct(pricing.avg_gap_pct), `${fmtNum(pricing.gaps_compared ?? 0)} models with a gap`)}
     ${tile('Free rows', fmtNum(st.free_rows), 'kept apart from priced rows')}
@@ -263,6 +309,8 @@ ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Li
 ${indexSection}
 
 ${moversSection}
+
+${freshSection}
 
 <section class="panel" id="gaps">
   <h2>Gap histogram</h2>

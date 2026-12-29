@@ -122,7 +122,7 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
 <style>${CHANGES_CSS}</style>
 </head>
 <body>
-<p class="tiny nav"><a href="/">← price board</a> · <a href="/stats">stats</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/changes" class="mono">/api/changes</a></p>
+<p class="tiny nav"><a href="/">← price board</a> · <a href="/stats">stats</a> · <a href="/calculator">cost calculator</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/changes" class="mono">/api/changes</a></p>
 <header>
   <h1>Price changes${day ? ` — ${xesc(day)}` : ''}</h1>
   <p class="sub">Every price change stored for the day across Venice, OpenRouter, AntSeed and Surplus Intelligence, USD per 1M tokens, input and output listed separately. Read at ${xesc(when(readAt))} UTC${day ? ` · ${head}` : ''}. No key, no client script.</p>
