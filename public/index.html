@@ -299,11 +299,12 @@
     <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page</span></li>
     <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: daily price index with history chart and vs-yesterday delta, biggest movers, gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
     <li><span class="mono">GET /changes</span><span class="r muted tiny">every price change per UTC day across the stored snapshots: model, source, old → new per 1M, % change, direction (rose / cut); <code>?date=YYYY-MM-DD</code> for one day</span></li>
-    <li><span class="mono">GET /calculator</span><span class="r muted tiny">interactive workload cost calculator: pick a model, enter input/output tokens per day (millions), get the monthly bill (30 days) on each venue, cheapest first, plus the cheapest model anywhere; shareable <code>?model=&amp;in=&amp;out=</code></span></li>
+    <li><span class="mono">GET /calculator</span><span class="r muted tiny">interactive workload cost calculator: pick a model, enter input/output tokens per day (millions), get the monthly bill (30 days) on each venue, cheapest first, plus the cheapest model anywhere; or add several models to a stack and see the 30-day bill per venue for the whole stack. Shareable <code>?model=&amp;in=&amp;out=</code> and <code>?stack=slug:in:out,slug:in:out</code></span></li>
     <li><span class="mono">POST /mcp</span><span class="r muted tiny">MCP endpoint for AI agents (JSON-RPC 2.0, no key): <code>tools/list</code> and <code>tools/call</code> for get_model_price, cheapest_models, price_changes, price_index and diem; GET <a href="/mcp">/mcp</a> describes it</span></li>
     <li><span class="mono">GET /badge/&lt;slug&gt;.svg</span><span class="r muted tiny">embeddable SVG badge: "&lt;source&gt; cheapest $in/$out"; /badge/site.svg for the board</span></li>
     <li><span class="mono">GET /api/prices.csv</span><span class="r muted tiny">the table as CSV</span></li>
     <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered, plus <code>cron</code>: the daily job's last run (last_run_at, last_day, ok, age_hours) from D1</span></li>
+    <li><span class="mono">GET /api/usage</span><span class="r muted tiny">the board's own traffic from D1 (<code>request_log</code>): per day for 14 days — page views, API calls, MCP calls, card and badge embed hits, feed — today's top paths and referer hosts, and MCP tool call counts; 10-minute cache</span></li>
   </ul>
 <pre>curl -s "$(location.origin)/api/model?slug=gemini-4-carbon"</pre>
 </div>

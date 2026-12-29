@@ -46,6 +46,7 @@ function fakeD1(opts = {}) {
   let diemLast = null;
   let surplusLast = null;
   const cronRuns = []; // v8: the scheduled job's rows
+  const reqLog = new Map(); // v12: request_log upserts
   const indexCols = new Set(opts.indexSchema === 'v6' ? IDX_V6_COLS : IDX_COLS);
   const sqlError = (msg) => { throw new Error(msg); };
   const listCols = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
@@ -83,6 +84,54 @@ function fakeD1(opts = {}) {
           const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, limit ?? undefined);
           return { results: list.map((r) => project(r, cols)) };
         }
+        if (/FROM request_log WHERE day >= \? AND day <= \? GROUP BY day, path_group/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to) continue;
+            const k = r.day + '|' + r.path_group;
+            g.set(k, (g.get(k) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([k, hits]) => { const [day, path_group] = k.split('|'); return { day, path_group, hits }; }) };
+        }
+        if (/SELECT path_group, path, SUM\(hits\) AS hits FROM request_log WHERE day = \? GROUP BY path_group, path/.test(sql)) {
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day !== args[0]) continue;
+            const k = r.path_group + '|' + r.path;
+            g.set(k, (g.get(k) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([k, hits]) => { const [path_group, path] = k.split('|'); return { path_group, path, hits }; }).sort((a, b) => b.hits - a.hits) };
+        }
+        if (/SELECT referer_host, SUM\(hits\) AS hits FROM request_log WHERE day = \? AND referer_host <> ''/.test(sql)) {
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day !== args[0] || !r.referer_host) continue;
+            g.set(r.referer_host, (g.get(r.referer_host) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([referer_host, hits]) => ({ referer_host, hits })).sort((a, b) => b.hits - a.hits) };
+        }
+        if (/SELECT referer_host, SUM\(hits\) AS hits FROM request_log WHERE day >= \? AND day <= \? AND referer_host <> ''/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || !r.referer_host) continue;
+            g.set(r.referer_host, (g.get(r.referer_host) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([referer_host, hits]) => ({ referer_host, hits })).sort((a, b) => b.hits - a.hits) };
+        }
+        if (/SELECT path AS tool, SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = 'mcp_tool'/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || r.path_group !== 'mcp_tool') continue;
+            const cur = g.get(r.path) ?? { tool: r.path, hits: 0, last_day: null };
+            cur.hits += r.hits;
+            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
+            g.set(r.path, cur);
+          }
+          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
+        }
         return { results: [] };
       },
       async run() {
@@ -94,6 +143,15 @@ function fakeD1(opts = {}) {
         if (addCol) { if (opts.alterFails) sqlError('table price_index cannot be altered'); indexCols.add(addCol[1]); return { success: true }; }
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) return { success: true };
+        if (/INSERT INTO request_log \(day, path_group, path, referer_host, ua_class, hits, updated_at\) VALUES/.test(sql)) {
+          const [day, path_group, path, referer_host, ua_class, hits] = args;
+          const key = `${day}|${path_group}|${path}|${referer_host}|${ua_class}`;
+          const cur = reqLog.get(key);
+          if (cur) cur.hits += hits;
+          else reqLog.set(key, { day, path_group, path, referer_host, ua_class, hits });
+          return { success: true };
+        }
         if (/INSERT INTO cron_runs \(ran_at, day, ok, note\)/.test(sql)) { cronRuns.push({ ran_at: args[0], day: args[1], ok: args[2], note: args[3] }); return { success: true }; }
         const ins = /^INSERT OR IGNORE INTO price_index \((.+)\) VALUES \(/.exec(sql);
         if (ins) {
@@ -119,7 +177,7 @@ function fakeD1(opts = {}) {
     };
     return s;
   };
-  return { rows, index, indexCols, cronRuns, prepare: stmt, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; }, get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; } };
+  return { rows, index, indexCols, cronRuns, reqLog, prepare: stmt, async batch(stmts) { const out = []; for (const s of stmts) out.push(await s.run()); return out; }, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; }, get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; } };
 }
 
 globalThis.fetch = async (url, init = {}) => {
@@ -769,6 +827,71 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   const llmsMcp = await call('/llms.txt');
   assert.ok(llmsMcp.text.includes('/mcp') && llmsMcp.text.includes('get_model_price'), 'llms.txt names /mcp and its tools');
   console.log(`v11 mcp: initialize + 202 notification + ${list.json.result.tools.length} tools + get_model_price (${payload.model.cheapest.source} cheapest) + batch + -32700/-32601; GET /mcp ${desc.text.length}b; /model/<slug> ${mpModel.text.length}b`);
+}
+// v12: /api/usage traffic measurement (D1 request_log) + the stack bill on /calculator
+{
+  // a fetch that collects ctx.waitUntil promises, so the usage flush is awaited before we read
+  const callW = async (path, headers = {}) => {
+    const waits = [];
+    const res = await worker.fetch(new Request('https://app-price-board.example' + path, { headers }), env, { waitUntil: (p) => { waits.push(p); } });
+    const text = await res.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch {}
+    await Promise.all(waits);
+    return { res, text, body };
+  };
+  const before = env.DB.reqLog.size;
+  await callW('/card/overview.png', { referer: 'https://farcaster.xyz/~/c/0x1', 'user-agent': 'Mozilla/5.0 Chrome/120' });
+  await callW('/badge/site.svg', { referer: 'https://github.com/automato-live/awesome-x402-apis' });
+  assert.ok(env.DB.reqLog.size > before, 'the request was written to request_log');
+  const cardRow = [...env.DB.reqLog.values()].find((r) => r.path === '/card/overview.png' && r.referer_host === 'farcaster.xyz');
+  assert.ok(cardRow, 'the card hit is logged with its referer host');
+  assert.equal(cardRow.path_group, 'card');
+  const badgeRow = [...env.DB.reqLog.values()].find((r) => r.path === '/badge/site.svg' && r.referer_host === 'github.com');
+  assert.ok(badgeRow, 'the badge hit is logged with its referer host');
+  assert.equal(badgeRow.path_group, 'badge');
+  // an MCP tools/call is counted per tool name
+  const mcpRes = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'tools/call', params: { name: 'diem', arguments: {} } }),
+  }), env, { waitUntil: (p) => p });
+  await mcpRes.text();
+  await new Promise((r) => setTimeout(r, 30));
+  const usage = await callW('/api/usage?fresh=1');
+  assert.equal(usage.res.status, 200, '/api/usage answers 200');
+  assert.equal(usage.body.days.length, 14, '14 days in the window');
+  assert.equal(usage.body.window_days, 14);
+  assert.equal(usage.body.today.recorded, true, 'today has recorded rows');
+  assert.ok(usage.body.today.card_hits >= 1 && usage.body.today.badge_hits >= 1, 'card and badge hits counted');
+  assert.equal(usage.body.today.embed_hits, usage.body.today.card_hits + usage.body.today.badge_hits, 'embed hits = card + badge');
+  assert.ok(usage.body.today.top_referers.some((r) => r.host === 'farcaster.xyz'), 'top referers name the linking host');
+  assert.ok(usage.body.mcp_tool_calls.tools.some((t) => t.tool === 'diem' && t.calls >= 1), 'MCP tool calls counted per tool');
+  assert.ok(usage.body.days.every((d) => typeof d.recorded === 'boolean'), 'every day says whether it was recorded');
+  // a failed request_log write never changes a response or a status code
+  const failDb = fakeD1();
+  failDb.batch = async () => { throw new Error('D1 down'); };
+  failDb.prepare = ((orig) => (sql) => (/INSERT INTO request_log/.test(sql) || /CREATE TABLE IF NOT EXISTS request_log/.test(sql)) ? { bind() { return this; }, async run() { throw new Error('D1 down'); } } : orig(sql))(failDb.prepare);
+  const envFail = { DB: failDb };
+  const okRes = await worker.fetch(new Request('https://app-price-board.example/api/prices'), envFail, { waitUntil: (p) => p });
+  assert.equal(okRes.status, 200, 'a 200 stays 200 when the usage write throws');
+  await okRes.text();
+  const nfRes = await worker.fetch(new Request('https://app-price-board.example/api/nope'), envFail, { waitUntil: (p) => p });
+  assert.equal(nfRes.status, 404, 'a 404 stays 404 when the usage write throws');
+  await nfRes.text();
+  // the calculator carries the stack section and the stack math
+  const calcPage = await call('/calculator');
+  for (const s of ['id="calc-stack"', 'id="calc-stack-model"', 'id="calc-stack-in"', 'id="calc-stack-out"', 'id="calc-stack-add"', 'id="calc-stack-list"', 'id="calc-stack-result"', '?stack=slug:in:out,slug:in:out', 'Stack bill: several models at once']) {
+    assert.ok(calcPage.text.includes(s), `/calculator has ${s}`);
+  }
+  const calcJs = [...calcPage.text.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]).join('\n');
+  assert.doesNotThrow(() => new Function(calcJs), 'the calculator script with the stack still parses');
+  assert.ok(calcJs.includes('function stackOffers') && calcJs.includes('function parseStackParam'), 'the stack math is embedded in the page');
+  const ll12 = await call('/llms.txt');
+  assert.ok(ll12.text.includes('/api/usage') && ll12.text.includes('request_log'), 'llms.txt names /api/usage and request_log');
+  assert.ok(ll12.text.includes('?stack=slug:in:out'), 'llms.txt documents the stack param');
+  const nf12 = await call('/api/nope');
+  assert.ok(nf12.body.endpoints.includes('/api/usage'), 'the 404 list names /api/usage');
+  console.log(`v12 usage: /api/usage ${usage.text.length}b, ${usage.body.days_recorded} recorded day(s), today total ${usage.body.today.total} (card ${usage.body.today.card_hits}, badge ${usage.body.today.badge_hits}, embed ${usage.body.today.embed_hits}), mcp tool calls ${usage.body.mcp_tool_calls.total}; /calculator ${calcPage.text.length}b with the stack bill`);
 }
 const page = await call('/');
 console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);

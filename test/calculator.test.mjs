@@ -7,9 +7,10 @@
 
 import assert from 'node:assert/strict';
 import {
-  CALC_DAYS, PRESETS, VENUES, VENUE_LABEL,
+  CALC_DAYS, PRESETS, VENUES, VENUE_LABEL, STACK_MAX_ITEMS,
   blendedPer1m, monthlyBill, blendedPer1mForWorkload,
   venueOffers, cheapestAnywhere, parseCalcParams, calcParamsString,
+  parseStackParam, stackParamString, stackOffers, parseCalcSearch, calcSearchString,
   calcClientScript, calculatorPageHtml,
 } from '../worker/calculator.js';
 
@@ -190,6 +191,169 @@ await test('parseCalcParams / calcParamsString: ?model=&in=&out= round-trip; mis
   assert.deepEqual(p, { model: 'gemini-4-carbon', inM: 2, outM: 0.3 });
 });
 
+// ── Part 1b (v12): the multi-model stack bill ──
+
+await test('parseStackParam / stackParamString: ?stack=slug:in:out,slug:in:out round-trip; malformed entries dropped, never 0', () => {
+  assert.deepEqual(parseStackParam('gemini-4-carbon:2:0.3'), [{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }]);
+  assert.deepEqual(parseStackParam('gemini-4-carbon:2:0.3,z-ai-glm-5-3:20:2'), [
+    { slug: 'gemini-4-carbon', inM: 2, outM: 0.3 },
+    { slug: 'z-ai-glm-5-3', inM: 20, outM: 2 },
+  ]);
+  assert.deepEqual(parseStackParam(''), []);
+  assert.deepEqual(parseStackParam(null), []);
+  assert.deepEqual(parseStackParam('gemini-4-carbon:2'), [], 'wrong part count is dropped');
+  assert.deepEqual(parseStackParam('gemini-4-carbon:2:0.3:9'), [], 'too many parts is dropped');
+  assert.deepEqual(parseStackParam('gemini-4-carbon:abc:0.3'), [], 'a non-numeric volume is dropped, never read as 0');
+  assert.deepEqual(parseStackParam('gemini-4-carbon:-1:0.3'), [], 'a negative volume is dropped');
+  assert.deepEqual(parseStackParam('gemini-4-carbon::0.3'), [], 'an empty volume is dropped');
+  assert.deepEqual(parseStackParam('bad slug!:1:1'), [], 'an unsafe slug is dropped');
+  assert.deepEqual(parseStackParam('a:0:0'), [{ slug: 'a', inM: 0, outM: 0 }], 'a real 0 volume is kept');
+  assert.deepEqual(parseStackParam('a:1:1, A:2:2, b:3:3'), [{ slug: 'a', inM: 1, outM: 1 }, { slug: 'b', inM: 3, outM: 3 }], 'a repeated slug keeps the first');
+  // cap
+  const many = Array.from({ length: STACK_MAX_ITEMS + 5 }, (_, i) => `m${i}:1:1`).join(',');
+  assert.equal(parseStackParam(many).length, STACK_MAX_ITEMS, 'the stack is capped');
+  // string + round-trip
+  assert.equal(stackParamString([{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }, { slug: 'z-ai-glm-5-3', inM: 20, outM: 2 }]), 'gemini-4-carbon:2:0.3,z-ai-glm-5-3:20:2');
+  assert.equal(stackParamString([]), '');
+  assert.equal(stackParamString(null), '');
+  assert.equal(stackParamString([{ slug: 'a', inM: 1.23456, outM: 0 }]), 'a:1.2346:0');
+  assert.equal(stackParamString([{ slug: '', inM: 1, outM: 1 }, { slug: 'b', inM: null, outM: 1 }]), '', 'unusable items are left out');
+  const st = parseStackParam(stackParamString([{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }]));
+  assert.deepEqual(st, [{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }]);
+});
+
+await test('parseCalcSearch / calcSearchString: single model and stack share one URL, each part optional', () => {
+  assert.deepEqual(parseCalcSearch('?model=gemini-4-carbon&in=2&out=0.3'), { model: 'gemini-4-carbon', inM: 2, outM: 0.3, stack: [] });
+  assert.deepEqual(parseCalcSearch('?stack=gemini-4-carbon:2:0.3,z-ai-glm-5-3:20:2'), { model: null, inM: null, outM: null, stack: [{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }, { slug: 'z-ai-glm-5-3', inM: 20, outM: 2 }] });
+  assert.deepEqual(parseCalcSearch(''), { model: null, inM: null, outM: null, stack: [] });
+  // the stack stays readable in the URL: colons and commas are literal
+  assert.equal(calcSearchString({ stack: [{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }] }), '?stack=gemini-4-carbon:2:0.3');
+  assert.equal(calcSearchString({ model: 'gemini-4-carbon', inM: 2, outM: 0.3 }), '?model=gemini-4-carbon&in=2&out=0.3');
+  assert.equal(calcSearchString({ model: 'gemini-4-carbon', inM: 2, outM: 0.3, stack: [{ slug: 'z-ai-glm-5-3', inM: 20, outM: 2 }] }), '?model=gemini-4-carbon&in=2&out=0.3&stack=z-ai-glm-5-3:20:2');
+  assert.equal(calcSearchString({}), '');
+  assert.equal(calcSearchString({ stack: [] }), '');
+  // round-trip both together
+  const qs = calcSearchString({ model: 'gemini-4-carbon', inM: 2, outM: 0.3, stack: [{ slug: 'gemini-4-carbon', inM: 1, outM: 1 }, { slug: 'z-ai-glm-5-3', inM: 20, outM: 2 }] });
+  assert.deepEqual(parseCalcSearch(qs), { model: 'gemini-4-carbon', inM: 2, outM: 0.3, stack: [{ slug: 'gemini-4-carbon', inM: 1, outM: 1 }, { slug: 'z-ai-glm-5-3', inM: 20, outM: 2 }] });
+});
+
+await test('stackOffers: totals the 30-day bill per venue across the stack; cheapest, priciest and gap over COMPLETE venues only', () => {
+  // gemini 4 carbon (2M in / 0.3M out) + glm 5.3 (20M in / 2M out)
+  const s = stackOffers(ROWS, [{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }, { slug: 'z-ai-glm-5-3', inM: 20, outM: 2 }]);
+  assert.equal(s.stack_items, 2);
+  assert.equal(s.found_items, 2);
+  assert.deepEqual(s.missing_models, []);
+  assert.equal(s.complete_stack, true);
+  const by = Object.fromEntries(s.venues.map((v) => [v.venue, v]));
+  // venice: gemini (5*2 + 25*0.3)*30 = 525; glm (1.75*20 + 5.5*2)*30 = 1380 -> 1905
+  assert.equal(by.venice.bill, 1905);
+  assert.equal(by.venice.complete, true);
+  // openrouter: gemini 420 + glm 1380 = 1800
+  assert.equal(by.openrouter.bill, 1800);
+  assert.equal(by.openrouter.complete, true);
+  // antseed: gemini has no AntSeed listing -> partial, covers only glm: (0.2*20 + 0.6*2)*30 = 156
+  assert.equal(by.antseed.bill, 156);
+  assert.equal(by.antseed.complete, false, 'a venue that does not price every model is partial');
+  assert.deepEqual(by.antseed.missing_items, ['gemini-4-carbon']);
+  assert.equal(by.antseed.priced_items, 1);
+  // surplus reference: 525 + 1380 = 1905; surplus spot: 420 + (0.5*20+2*2)*30 = 420 + 420 = 840
+  assert.equal(by.surplus.bill, 1905);
+  assert.equal(by.surplus_spot.bill, 840);
+  assert.equal(by.surplus_spot.spot, true);
+  // complete venues, cheapest first: surplus_spot 840, openrouter 1800, surplus 1905, venice 1905
+  assert.equal(s.cheapest.venue, 'surplus_spot');
+  assert.equal(s.cheapest.bill, 840);
+  assert.equal(s.priciest.venue, 'venice');
+  assert.equal(s.priciest.bill, 1905);
+  assert.equal(s.gap_pct, Math.round(((1905 - 840) / 1905) * 1000) / 10, '(1905 - 840) / 1905 = 55.9%');
+  assert.equal(s.priced_venues, 4);
+  assert.deepEqual(s.partial_venues, ['antseed']);
+  // the partial AntSeed total ($156, lower than any complete venue) is NOT crowned cheapest
+  assert.notEqual(s.cheapest.venue, 'antseed');
+  assert.equal(by.antseed.diff_pct, null, 'a partial venue has no % vs priciest');
+  // complete venues sorted cheapest first, partial after them, unavailable last
+  const order = s.venues.map((v) => v.venue);
+  assert.deepEqual(order.slice(0, 4), ['surplus_spot', 'openrouter', 'surplus', 'venice']);
+  assert.equal(order[4], 'antseed');
+  // diff_pct: the priciest reads 0, the cheapest reads the full gap
+  assert.equal(by.venice.diff_pct, 0);
+  assert.equal(by.surplus_spot.diff_pct, s.gap_pct);
+  // the per-item detail is kept
+  assert.equal(s.items.length, 2);
+  assert.equal(s.items[1].cheapest.venue, 'antseed');
+  assert.equal(s.items[1].cheapest.bill, 156);
+});
+
+await test('stackOffers: an unavailable price is skipped and named, never counted as $0', () => {
+  // partial-model: OpenRouter 2/8 only; venice null, antseed input-only (no output), surplus null
+  const s = stackOffers(ROWS, [{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }, { slug: 'partial-model', inM: 2, outM: 0.3 }]);
+  const by = Object.fromEntries(s.venues.map((v) => [v.venue, v]));
+  // openrouter prices both: 420 + (2*2 + 8*0.3)*30 = 420 + 192 = 612 -> the only complete venue
+  assert.equal(by.openrouter.bill, 612);
+  assert.equal(by.openrouter.complete, true);
+  assert.equal(s.cheapest.venue, 'openrouter');
+  assert.equal(s.priciest, null, 'one complete venue: no priciest, no gap');
+  assert.equal(s.gap_pct, null);
+  // venice: gemini 525 only -> partial, names partial-model, NOT 525 + 0
+  assert.equal(by.venice.bill, 525);
+  assert.equal(by.venice.complete, false);
+  assert.deepEqual(by.venice.missing_items, ['partial-model']);
+  // antseed: prices neither model (gemini has no listing; partial-model has no output price) -> unavailable, never 0
+  assert.equal(by.antseed.available, false);
+  assert.equal(by.antseed.bill, null);
+  assert.equal(by.antseed.complete, false);
+  // surplus: reference has nothing for partial-model -> partial with gemini's 525
+  assert.equal(by.surplus.bill, 525);
+  assert.equal(by.surplus.complete, false);
+  // surplus spot prices both: 420 + (4*2 + 20*0.3)*30? no spot for partial-model -> partial, gemini only
+  assert.equal(by.surplus_spot.complete, false);
+  assert.deepEqual(by.surplus_spot.missing_items, ['partial-model']);
+  // unavailable venues are last
+  assert.equal(s.venues[s.venues.length - 1].venue, 'antseed');
+  assert.ok(s.unavailable_venues.includes('antseed'));
+  // no venue's bill is 0 for a skipped model
+  assert.ok(s.venues.every((v) => v.bill === null || v.bill > 0));
+});
+
+await test('stackOffers: a slug not on the board is named in missing_models and skipped for every venue; an empty stack has no cheapest', () => {
+  const s = stackOffers(ROWS, [{ slug: 'gemini-4-carbon', inM: 2, outM: 0.3 }, { slug: 'no-such-model', inM: 1, outM: 1 }]);
+  assert.deepEqual(s.missing_models, ['no-such-model']);
+  assert.equal(s.stack_items, 2);
+  assert.equal(s.found_items, 1);
+  assert.equal(s.complete_stack, false);
+  assert.equal(s.items[1].found, false);
+  const by = Object.fromEntries(s.venues.map((v) => [v.venue, v]));
+  // every venue names the unknown slug in its missing_items and only prices gemini
+  assert.deepEqual(by.openrouter.missing_items, ['no-such-model']);
+  assert.equal(by.openrouter.bill, 420);
+  assert.equal(by.openrouter.complete, false, 'with an unknown model in the stack no venue can be complete');
+  assert.equal(s.cheapest, null);
+  assert.equal(s.priciest, null);
+  assert.equal(s.gap_pct, null);
+  assert.equal(s.priced_venues, 0);
+  // an empty stack
+  const e = stackOffers(ROWS, []);
+  assert.equal(e.stack_items, 0);
+  assert.equal(e.cheapest, null);
+  assert.equal(e.gap_pct, null);
+  assert.ok(e.venues.every((v) => v.available === false && v.bill === null), 'no stack -> every venue unavailable, never $0');
+  // a null/garbage stack does not throw
+  assert.equal(stackOffers(ROWS, null).cheapest, null);
+  assert.equal(stackOffers(null, [{ slug: 'x', inM: 1, outM: 1 }]).found_items, 0);
+});
+
+await test('stackOffers: a free row in the stack is priced at $0 by the venues that list it as paid, and never by a free listing', () => {
+  // free-giveaway-model has only a free AntSeed listing: venueOffers returns no offer for it
+  const s = stackOffers(ROWS, [{ slug: 'free-giveaway-model', inM: 1, outM: 1 }]);
+  const by = Object.fromEntries(s.venues.map((v) => [v.venue, v]));
+  for (const v of VENUES) {
+    assert.equal(by[v].available, false, `${v} has no paid price for the free row`);
+    assert.equal(by[v].bill, null, `${v} bill is null, never $0`);
+    assert.deepEqual(by[v].missing_items, ['free-giveaway-model']);
+  }
+  assert.equal(s.cheapest, null);
+});
+
 // ── Part 2: the server-rendered page ──
 
 const html = calculatorPageHtml({ origin: 'https://app-price-board.example', fetchedAt: '2026-12-29T10:00:00.000Z', modelCount: 4 });
@@ -355,6 +519,82 @@ await test('client: a board with no priced rows says so instead of showing a $0 
   const r = await runCalc({ search: '?model=x&in=1&out=1', board: { fetched_at: 'x', rows: [] } });
   assert.ok(r.get('calc-result').innerHTML.includes('no priced model'), 'an empty board is explained');
   r.restore();
+});
+
+// ── v12: the stack bill in the client script ──
+
+await test('client: ?stack=slug:in:out,slug:in:out restores the stack and totals the 30-day bill per venue', async () => {
+  const r = await runCalc({ search: '?stack=gemini-4-carbon:2:0.3,z-ai-glm-5-3:20:2' });
+  const out = r.get('calc-stack-result').innerHTML;
+  // complete venues: Surplus spot $840 (cheapest), OpenRouter $1,800, Surplus reference $1,905, Venice $1,905 (priciest)
+  assert.ok(out.includes('Cheapest for the whole stack'), 'the cheapest tile is there');
+  assert.ok(out.includes('Surplus spot ask') && out.includes('$840'), 'the cheapest complete venue and its stack bill');
+  assert.ok(out.includes('$1,800'), 'OpenRouter stack bill');
+  assert.ok(out.includes('$1,905'), 'Venice / Surplus reference stack bill');
+  assert.ok(out.includes('55.9%'), 'the gap vs the priciest complete venue');
+  // AntSeed prices only GLM 5.3: partial, skipped gemini named, not crowned cheapest
+  assert.ok(out.includes('AntSeed'), 'AntSeed listed');
+  assert.ok(out.includes('$156'), 'AntSeed partial bill covers only GLM 5.3');
+  assert.ok(out.includes('partial') && out.includes('skips gemini-4-carbon'), 'the partial venue names what it skips');
+  // the stack list shows both models with their volumes
+  const list = r.get('calc-stack-list').innerHTML;
+  assert.ok(list.includes('Gemini 4 Carbon') && list.includes('GLM 5.3'), 'both models listed');
+  assert.ok(list.includes('data-remove="0"') && list.includes('data-remove="1"'), 'each row can be removed');
+  // the shareable stack link is on the page, readable (literal colons)
+  assert.ok(out.includes('/calculator?stack=gemini-4-carbon:2:0.3,z-ai-glm-5-3:20:2') || out.includes('/calculator?stack=gemini-4-carbon:2:0.3,z-ai-glm-5-3:20:2&amp;'), 'shareable stack link');
+  r.restore();
+});
+
+await test('client: Add to stack adds a model with its volumes, repaints, and writes the stack back into the URL', async () => {
+  const r = await runCalc({ search: '' });
+  r.get('calc-stack-model').value = 'gemini-4-carbon';
+  r.get('calc-stack-in').value = '2';
+  r.get('calc-stack-out').value = '0.3';
+  const add = r.get('calc-stack-add');
+  (add.listeners.click || []).forEach((f) => f({ preventDefault() {} }));
+  const list = r.get('calc-stack-list').innerHTML;
+  assert.ok(list.includes('Gemini 4 Carbon'), 'the model is in the stack list');
+  assert.ok(list.includes('2') && list.includes('0.3'), 'its volumes are shown');
+  const out = r.get('calc-stack-result').innerHTML;
+  assert.ok(out.includes('$525') && out.includes('$420'), 'Venice $525 and OpenRouter/Surplus spot $420 for one model');
+  assert.ok(r.historyCalls.some((u) => u.includes('stack=gemini-4-carbon:2:0.3')), 'the URL carries the stack');
+  // add a second model: the totals become the stack's
+  r.get('calc-stack-model').value = 'z-ai-glm-5-3';
+  r.get('calc-stack-in').value = '20';
+  r.get('calc-stack-out').value = '2';
+  (add.listeners.click || []).forEach((f) => f({ preventDefault() {} }));
+  const out2 = r.get('calc-stack-result').innerHTML;
+  assert.ok(out2.includes('$840'), 'the two-model stack total for Surplus spot');
+  assert.ok(r.historyCalls.some((u) => u.includes('stack=gemini-4-carbon:2:0.3,z-ai-glm-5-3:20:2')), 'the URL carries both models');
+  // remove the first: back to one model
+  const listEl = r.get('calc-stack-list');
+  (listEl.listeners.click || []).forEach((f) => f({ preventDefault() {}, target: { getAttribute: () => '0' } }));
+  const list2 = r.get('calc-stack-list').innerHTML;
+  assert.ok(!list2.includes('Gemini 4 Carbon') && list2.includes('GLM 5.3'), 'the first model was removed');
+  r.restore();
+});
+
+await test('client: an unknown model or a missing volume is named and not added; an unknown stack slug is named, never $0', async () => {
+  const r = await runCalc({ search: '' });
+  const add = r.get('calc-stack-add');
+  r.get('calc-stack-model').value = 'no-such-model';
+  r.get('calc-stack-in').value = '1';
+  r.get('calc-stack-out').value = '1';
+  (add.listeners.click || []).forEach((f) => f({ preventDefault() {} }));
+  assert.ok(r.get('calc-stack-msg').innerHTML.includes('No model on the board matches'), 'an unknown model is named');
+  assert.ok(r.get('calc-stack-result').innerHTML === '', 'nothing was added');
+  r.get('calc-stack-model').value = 'gemini-4-carbon';
+  r.get('calc-stack-in').value = '';
+  r.get('calc-stack-out').value = '0.3';
+  (add.listeners.click || []).forEach((f) => f({ preventDefault() {} }));
+  assert.ok(r.get('calc-stack-msg').innerHTML.includes('Enter input and output tokens'), 'a missing volume is asked for, never read as 0');
+  r.restore();
+  const r2 = await runCalc({ search: '?stack=gemini-4-carbon:2:0.3,no-such-model:1:1' });
+  const out = r2.get('calc-stack-result').innerHTML;
+  assert.ok(out.includes('no-such-model') && out.includes('Not on the board'), 'the unknown slug is named');
+  assert.ok(out.includes('no venue prices every model in the stack'), 'no venue is crowned cheapest with an unknown model in the stack');
+  assert.ok(!/\$0\.00/.test(out), 'no $0 bill for a skipped model');
+  r2.restore();
 });
 
 console.log(`\n${passed} calculator tests passed${process.exitCode ? ' (with failures)' : ''}`);

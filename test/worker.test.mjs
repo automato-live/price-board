@@ -91,6 +91,7 @@ function fakeD1(opts = {}) {
   let diemLast = null;
   let surplusLast = null;
   const cronRuns = []; // v8: the scheduled job's rows
+  const reqLog = new Map(); // v12: (day|path_group|path|referer_host|ua_class) -> hits
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
   // the table's columns: v7 by default, or a v6 table from before the spot columns existed
@@ -131,6 +132,55 @@ function fakeD1(opts = {}) {
           const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, limit ?? undefined);
           return { results: list.map((r) => project(r, cols)) };
         }
+        // v12: the /api/usage reads over the in-memory request_log
+        if (/FROM request_log WHERE day >= \? AND day <= \? GROUP BY day, path_group/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to) continue;
+            const k = r.day + '|' + r.path_group;
+            g.set(k, (g.get(k) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([k, hits]) => { const [day, path_group] = k.split('|'); return { day, path_group, hits }; }) };
+        }
+        if (/SELECT path_group, path, SUM\(hits\) AS hits FROM request_log WHERE day = \? GROUP BY path_group, path/.test(sql)) {
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day !== args[0]) continue;
+            const k = r.path_group + '|' + r.path;
+            g.set(k, (g.get(k) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([k, hits]) => { const [path_group, path] = k.split('|'); return { path_group, path, hits }; }).sort((a, b) => b.hits - a.hits) };
+        }
+        if (/SELECT referer_host, SUM\(hits\) AS hits FROM request_log WHERE day = \? AND referer_host <> ''/.test(sql)) {
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day !== args[0] || !r.referer_host) continue;
+            g.set(r.referer_host, (g.get(r.referer_host) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([referer_host, hits]) => ({ referer_host, hits })).sort((a, b) => b.hits - a.hits) };
+        }
+        if (/SELECT referer_host, SUM\(hits\) AS hits FROM request_log WHERE day >= \? AND day <= \? AND referer_host <> ''/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || !r.referer_host) continue;
+            g.set(r.referer_host, (g.get(r.referer_host) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([referer_host, hits]) => ({ referer_host, hits })).sort((a, b) => b.hits - a.hits) };
+        }
+        if (/SELECT path AS tool, SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = 'mcp_tool'/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || r.path_group !== 'mcp_tool') continue;
+            const cur = g.get(r.path) ?? { tool: r.path, hits: 0, last_day: null };
+            cur.hits += r.hits;
+            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
+            g.set(r.path, cur);
+          }
+          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
+        }
         return { results: [] };
       },
       async run() {
@@ -155,6 +205,19 @@ function fakeD1(opts = {}) {
         }
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) {
+          if (opts.requestLogFails) sqlError('request_log write failed');
+          return { success: true };
+        }
+        if (/INSERT INTO request_log \(day, path_group, path, referer_host, ua_class, hits, updated_at\) VALUES \(\?, \?, \?, \?, \?, \?, \?\) ON CONFLICT\(day, path_group, path, referer_host, ua_class\) DO UPDATE SET hits = hits \+ excluded\.hits/.test(sql)) {
+          if (opts.requestLogFails) sqlError('request_log write failed');
+          const [day, path_group, path, referer_host, ua_class, hits] = args;
+          const key = `${day}|${path_group}|${path}|${referer_host}|${ua_class}`;
+          const cur = reqLog.get(key);
+          if (cur) cur.hits += hits;
+          else reqLog.set(key, { day, path_group, path, referer_host, ua_class, hits });
+          return { success: true };
+        }
         if (/INSERT INTO cron_runs \(ran_at, day, ok, note\)/.test(sql)) { cronRuns.push({ ran_at: args[0], day: args[1], ok: args[2], note: args[3] }); return { success: true }; }
         const ins = /^INSERT OR IGNORE INTO price_index \((.+)\) VALUES \(/.exec(sql);
         if (ins) {
@@ -183,7 +246,14 @@ function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, cronRuns, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, reqLog, prepare: stmt,
+    // D1's batch(): run every statement in one round trip (the worker's usage flush uses it)
+    async batch(stmts) {
+      if (opts.batchFails) throw new Error('batch failed');
+      const out = [];
+      for (const s of stmts) out.push(await s.run());
+      return out;
+    },
     get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; },
     get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; },
   };

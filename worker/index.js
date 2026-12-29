@@ -58,6 +58,10 @@ import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml }
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
 import { statsPageHtml } from './stats-page.js';
 import { calculatorPageHtml } from './calculator.js';
+import {
+  USAGE_WINDOW_DAYS, USAGE_CACHE_SECONDS,
+  usageDayWindow, normalizePath, refererHost, uaClass, summarizeUsage,
+} from './usage.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -821,6 +825,118 @@ async function storeDailySnapshot(env, board) {
   return out;
 }
 
+// ── v12: the board's own traffic, aggregated in D1 table request_log ──
+// One row per (day, path_group, path, referer_host, ua_class), counted by upsert. Hits are
+// buffered in the isolate and written in one batch through ctx.waitUntil, so the write is never
+// on the response path. A failed write is swallowed: it can never change a response or a status.
+const REQUEST_LOG_DDL = 'CREATE TABLE IF NOT EXISTS request_log (day TEXT NOT NULL, path_group TEXT NOT NULL, path TEXT NOT NULL, referer_host TEXT NOT NULL DEFAULT \'\', ua_class TEXT NOT NULL DEFAULT \'\', hits INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL, PRIMARY KEY (day, path_group, path, referer_host, ua_class))';
+const REQUEST_LOG_UPSERT = 'INSERT INTO request_log (day, path_group, path, referer_host, ua_class, hits, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(day, path_group, path, referer_host, ua_class) DO UPDATE SET hits = hits + excluded.hits, updated_at = excluded.updated_at';
+// one buffer per env (so an isolate's counts never leak between DBs, and tests can read theirs)
+const usageState = new WeakMap();
+const usageFor = (env) => {
+  let s = usageState.get(env);
+  if (!s) { s = { buf: new Map(), flush: null, ready: false }; usageState.set(env, s); }
+  return s;
+};
+// /api/usage is cached 10 minutes per isolate (same as the board cache), keyed by UTC day + env
+const usageMem = new WeakMap();
+
+const usageKey = (r) => `${r.day}|${r.path_group}|${r.path}|${r.referer_host}|${r.ua_class}`;
+
+async function ensureRequestLog(env) {
+  const s = usageFor(env);
+  if (!env?.DB || s.ready) return s.ready;
+  try {
+    await env.DB.prepare(REQUEST_LOG_DDL).run();
+    s.ready = true;
+  } catch {
+    s.ready = false;
+  }
+  return s.ready;
+}
+
+/** Write one buffered batch. D1's batch() sends every upsert in one round trip; without it (or in
+ *  a fake DB) the statements run one by one. Any error is thrown to the caller, which drops the
+ *  batch — a failed write never reaches the response. */
+async function writeUsageBatch(env, batch) {
+  await ensureRequestLog(env);
+  const at = nowIso();
+  const stmts = batch.map((b) => env.DB.prepare(REQUEST_LOG_UPSERT).bind(b.day, b.path_group, b.path, b.referer_host, b.ua_class, b.hits, at));
+  if (typeof env.DB.batch === 'function') {
+    await env.DB.batch(stmts);
+    return;
+  }
+  for (const s of stmts) await s.run();
+}
+
+/** Flush the buffer; concurrent callers share one in-flight flush. Bounded to 5 rounds so a burst
+ *  can never keep a waitUntil alive indefinitely; whatever is left goes out on the next request. */
+function flushUsage(env) {
+  const s = usageFor(env);
+  if (s.flush) return s.flush;
+  if (s.buf.size === 0) return Promise.resolve();
+  // s.flush is cleared in a .finally() chained AFTER the assignment, so a flush that finishes
+  // quickly can never leave a settled promise in s.flush for every later request to reuse
+  const run = (async () => {
+    for (let round = 0; round < 5 && s.buf.size; round++) {
+      const batch = [...s.buf.values()].slice(0, 40);
+      for (const b of batch) s.buf.delete(usageKey(b));
+      try {
+        await writeUsageBatch(env, batch);
+      } catch {
+        // dropped: traffic measurement never breaks a response
+      }
+    }
+  })();
+  s.flush = run.finally(() => { s.flush = null; });
+  return s.flush;
+}
+
+/** Count one request (or one MCP tool call) and schedule the flush off the response path. Never
+ *  throws: every step is guarded, so instrumentation cannot change a response or a status code. */
+function recordHit(env, ctx, rec) {
+  try {
+    if (!env?.DB || !rec || !rec.path) return;
+    const s = usageFor(env);
+    const key = usageKey(rec);
+    const cur = s.buf.get(key);
+    if (cur) cur.hits += 1;
+    else s.buf.set(key, { ...rec, hits: 1 });
+    // a hit that arrives while a flush is already draining is picked up by that flush's next
+    // round; if the flush finishes first, this chained flush writes what is left
+    const p = flushUsage(env).then(() => (s.buf.size ? flushUsage(env) : undefined));
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(p); } catch { /* a ctx without waitUntil just leaves the flush running */ }
+    }
+  } catch { /* never break the response */ }
+}
+
+/** /api/usage reads: the last 14 days by day, today's top paths and referer hosts, the 14-day
+ *  referer hosts and the MCP tool call counts. Returns null when D1 cannot be read (the route
+ *  then says unavailable — never a page of zeros). */
+async function loadUsage(env, today) {
+  if (!env?.DB) return null;
+  try {
+    await ensureRequestLog(env);
+    const days = usageDayWindow(today, USAGE_WINDOW_DAYS);
+    const from = days[0];
+    const dayRows = await env.DB.prepare('SELECT day, path_group, SUM(hits) AS hits FROM request_log WHERE day >= ? AND day <= ? GROUP BY day, path_group').bind(from, today).all();
+    const pathRows = await env.DB.prepare('SELECT path_group, path, SUM(hits) AS hits FROM request_log WHERE day = ? GROUP BY path_group, path ORDER BY SUM(hits) DESC LIMIT 40').bind(today).all();
+    const refererTodayRows = await env.DB.prepare("SELECT referer_host, SUM(hits) AS hits FROM request_log WHERE day = ? AND referer_host <> '' GROUP BY referer_host ORDER BY SUM(hits) DESC LIMIT 20").bind(today).all();
+    const refererRangeRows = await env.DB.prepare("SELECT referer_host, SUM(hits) AS hits FROM request_log WHERE day >= ? AND day <= ? AND referer_host <> '' GROUP BY referer_host ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
+    const toolRows = await env.DB.prepare("SELECT path AS tool, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_tool' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
+    return {
+      dayRows: dayRows?.results ?? [],
+      pathRows: pathRows?.results ?? [],
+      refererTodayRows: refererTodayRows?.results ?? [],
+      refererRangeRows: refererRangeRows?.results ?? [],
+      toolRows: toolRows?.results ?? [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 // ── v8: the scheduled daily job's own record (table cron_runs) ──
 // One row per scheduled() run: when it ran, the UTC day it ran for, whether the snapshot + index
 // write succeeded, and a short note. /api/health reads the latest row, so a cron that stops firing
@@ -1287,11 +1403,15 @@ const MCP_RUNNERS = {
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
  *  pages use (?fresh=1 on the URL bypasses it); the day's snapshot/index write runs first, like any
  *  other route, so an MCP call on the first request of the day stores the day too. */
-async function handleMcpPost(request, env, url) {
+async function handleMcpPost(request, env, url, ctx = null) {
   const raw = await request.text();
   const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
   await storeDailySnapshot(env, board);
   const callTool = async (name, args) => {
+    // v12: count the tool call itself (path_group 'mcp_tool', path = the tool name) for /api/usage
+    if (MCP_TOOL_SET.has(name)) {
+      recordHit(env, ctx, { day: utcDay(), path_group: 'mcp_tool', path: String(name).slice(0, 60), referer_host: '', ua_class: '' });
+    }
     if (!MCP_TOOL_SET.has(name)) {
       return toolError(`unknown tool "${name}"`, { found: false, tools: MCP_TOOL_NAMES, hint: 'call tools/list for every tool and its input schema' });
     }
@@ -1538,6 +1658,38 @@ async function handleApi(req, env, url, boardIn) {
       cache_seconds: board.cache_seconds,
     });
   }
+  // v12: the board's own traffic (D1 table request_log), 10-minute cache
+  if (p === '/api/usage') {
+    const today = utcDay();
+    const now = Date.now();
+    const mem = usageMem.get(env) ?? { day: null, at: 0, data: null };
+    if (url.searchParams.get('fresh') !== '1' && mem.data && mem.day === today && now - mem.at < USAGE_CACHE_SECONDS * 1000) {
+      return json({ ...mem.data, cached: true, fetched_at: mem.data.fetched_at }, 200, { 'cache-control': `public, max-age=${USAGE_CACHE_SECONDS}` });
+    }
+    // flush whatever this isolate still holds so the read includes earlier requests (this request's
+    // own hit is recorded after it answers, like every request)
+    try { await flushUsage(env); } catch { /* the read below is honest either way */ }
+    const raw = await loadUsage(env, today);
+    const fetched_at = nowIso();
+    if (!raw) {
+      return json({
+        error: 'usage unavailable: request_log could not be read',
+        fetched_at,
+        day: today,
+        unavailable: true,
+        note: 'a failed read is unavailable, never a page of zeros',
+      }, 503, { 'cache-control': 'no-store' });
+    }
+    const data = {
+      fetched_at,
+      source: 'D1 request_log: one upserted count row per (day, path_group, path, referer_host, ua_class); the day is UTC',
+      cache_seconds: USAGE_CACHE_SECONDS,
+      cached: false,
+      ...summarizeUsage(raw, { today, days: usageDayWindow(today, USAGE_WINDOW_DAYS) }),
+    };
+    usageMem.set(env, { day: today, at: now, data });
+    return json(data, 200, { 'cache-control': `public, max-age=${USAGE_CACHE_SECONDS}` });
+  }
   if (p === '/api/board') {
     const { day, snaps, today, prev, diff, stats, index, diem_series, antseed_series, surplus_series, sparks } = await statsFor(env, board);
     return json({
@@ -1567,7 +1719,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/calculator', '/mcp', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/calculator', '/mcp', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -1591,7 +1743,51 @@ export const tools = {
 };
 
 export default {
+  /** v12: every request is counted into D1 request_log AFTER the response is built, through
+   *  ctx.waitUntil, so the write is never on the response path. recordHit() swallows every error,
+   *  so a failed DB write can never change a response or a status code. */
   async fetch(request, env, ctx) {
+    let res;
+    try {
+      res = await routeRequest(request, env, ctx);
+    } catch (e) {
+      console.error('board failed', e);
+      res = json({ error: 'board failed', fetched_at: nowIso() }, 500);
+    }
+    try {
+      if (request.method !== 'OPTIONS') {
+        const g = normalizePath(new URL(request.url).pathname);
+        recordHit(env, ctx, {
+          day: utcDay(),
+          path_group: g.path_group,
+          path: g.path,
+          referer_host: refererHost(request.headers.get('referer')),
+          ua_class: uaClass(request.headers.get('user-agent')),
+        });
+      }
+    } catch { /* traffic measurement never breaks a response */ }
+    return res;
+  },
+
+  /** v8: the daily snapshot + price index row, written without a visit (cron "5 0 * * *", 00:05 UTC). */
+  async scheduled(controller, env, ctx) {
+    const ranAt = nowIso();
+    const day = utcDay();
+    let result = { day, ok: false, note: null, snapshot: null };
+    try {
+      const board = await getBoard(env, { fresh: true });
+      result = await runDailyJob(env, board);
+    } catch (e) {
+      result.note = `job failed: ${String(e?.message ?? e).slice(0, 160)}`;
+    }
+    await storeCronRun(env, { ranAt, day, ok: result.ok === true, note: result.note });
+    return { ran_at: ranAt, day, ok: result.ok === true, note: result.note, cron: controller?.cron ?? CRON_SCHEDULE };
+  },
+};
+
+/** Every route. Called by fetch(); the request count and the flush happen in fetch() after this
+ *  returns, so no route has to think about instrumentation. */
+async function routeRequest(request, env, ctx) {
     const url = new URL(request.url);
     const p = url.pathname;
     try {
@@ -1603,7 +1799,7 @@ export default {
             headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type, mcp-protocol-version, accept' },
           });
         }
-        if (request.method === 'POST') return await handleMcpPost(request, env, url);
+        if (request.method === 'POST') return await handleMcpPost(request, env, url, ctx);
         if (request.method === 'GET') {
           const accept = String(request.headers.get('accept') ?? '');
           if (/text\/html/i.test(accept) && !/application\/json/i.test(accept)) {
@@ -1794,23 +1990,4 @@ export default {
       console.error('board failed', e);
       return json({ error: 'board failed', fetched_at: nowIso() }, 500);
     }
-  },
-
-  /** v8: the daily snapshot + price index row, written without a visit (cron "5 0 * * *", 00:05 UTC).
-   *  The same storeDailySnapshot() the first request of the day runs, so the two never disagree and a
-   *  missed cron is filled in by the first request. Every run — ok or failed — is recorded in D1
-   *  (cron_runs) and surfaced in /api/health.cron, so a cron that stops firing is visible. */
-  async scheduled(controller, env, ctx) {
-    const ranAt = nowIso();
-    const day = utcDay();
-    let result = { day, ok: false, note: null, snapshot: null };
-    try {
-      const board = await getBoard(env, { fresh: true });
-      result = await runDailyJob(env, board);
-    } catch (e) {
-      result.note = `job failed: ${String(e?.message ?? e).slice(0, 160)}`;
-    }
-    await storeCronRun(env, { ranAt, day, ok: result.ok === true, note: result.note });
-    return { ran_at: ranAt, day, ok: result.ok === true, note: result.note, cron: controller?.cron ?? CRON_SCHEDULE };
-  },
-};
+}

@@ -1,4 +1,72 @@
-# price-board v11 — live inference prices, an MCP endpoint at /mcp for AI agents, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v12 — live inference prices, an MCP endpoint at /mcp for AI agents, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v12 — traffic you can measure (`GET /api/usage`) and a multi-model stack bill (`/calculator?stack=`)
+
+### 1. Every request is counted into D1 `request_log`, off the response path
+
+`worker/usage.js` (new) holds the pure parts; the D1 write and the route live in `worker/index.js`.
+
+- **One upserted count row per `(day, path_group, path, referer_host, ua_class)`** in D1 table
+  `request_log(day, path_group, path, referer_host, ua_class, hits, updated_at)` — `INSERT … ON
+  CONFLICT DO UPDATE SET hits = hits + excluded.hits`, so a day of traffic stays a handful of rows,
+  not one row per hit. No cookies, no IPs, no visitor ids: the referer is reduced to its **host**
+  (a per-cast Farcaster hash or a per-post X path is never stored) and the user agent to one of
+  `preview | bot | agent | browser | none | other`.
+- **Never on the response path**: `fetch()` builds the response through `routeRequest()`, then
+  buffers the hit and schedules the flush with `ctx.waitUntil()` (D1 `batch()` of the buffered
+  upserts, up to 5 rounds of 40 rows). `recordHit()` and `flushUsage()` swallow every error, so a
+  failed DB write **never changes a response or a status code** — a 200 stays 200, a 404 stays 404.
+- **Path groups** (`normalizePath`): `page` (`/`, `/stats`, `/changes`, `/calculator`, `/cards`,
+  `/m/<slug>`, `/model/<slug>`), `api` (`/api/<known name>`), `mcp` (`/mcp`), **`card` and `badge`
+  counted apart** (`/card/*`, `/badge/*` — embed and picture hits, not page visits), `feed`
+  (`/feed.xml`), `llms` (`/llms.txt`), `sitemap` (`/sitemap.xml`), `tool` (`/tool`), `other`.
+  Anything unknown or unsafe collapses to `/api/*`, `/m/*`, `/card/*`, `/badge/*` or `other`, so a
+  scanner cannot grow the table one row per guessed URL. `OPTIONS` preflight is not counted.
+- **MCP tool calls**: every `tools/call` for a known tool is also counted with `path_group
+  'mcp_tool'` and `path = <tool name>`, reported separately as `mcp_tool_calls` (never added to the
+  request total). An unknown tool name is not counted as a tool call.
+- **`GET /api/usage`** (10-minute cache, `?fresh=1` bypasses, `cache-control: max-age=600`):
+  - `days` — all 14 UTC days, oldest first, each with `total`, `page_views`, `api_calls`,
+    `mcp_calls`, `card_hits`, `badge_hits`, `embed_hits` (= card + badge), `feed_hits`, `llms_hits`,
+    `sitemap_hits`, `tool_calls`, `other`, `mcp_tool_calls`, and **`recorded`** (`false` = no rows
+    arrived for that day: not a measured zero);
+  - `totals_14d`, `days_recorded`, `window_days`;
+  - `today` — the same counts plus `top_paths` (up to 20) and `top_referers` (hosts, up to 20);
+  - `top_referers_14d` — so an embed (a GitHub README, a site) or a social link shows up as a host;
+  - `mcp_tool_calls` — `{ total, tools: [{ tool, calls, last_day }] }`.
+  - **A failed read is unavailable, never 0**: if `request_log` cannot be read the route answers
+    **503** with `unavailable: true` and no `days` array.
+- **Named in**: `llms.txt`, the board API list (`public/index.html`) and the 404 endpoint list.
+
+### 2. Stack bill: several models, one 30-day total per venue (`/calculator?stack=`)
+
+The existing single-model calculator is unchanged. Under it, a **"Stack bill: several models at
+once"** panel lets you add several models, each with its own input/output tokens per day (millions).
+
+- **Shareable URL**: `?stack=slug:in:out,slug:in:out` (colons and commas kept literal); it combines
+  with `?model=&in=&out=`. A malformed entry (wrong part count, non-numeric/negative volume, unsafe
+  slug) is dropped, never read as 0; a repeated slug keeps the first; at most 12 models.
+- **Per-venue total** (`stackOffers`): each model is priced with the same `venueOffers()` the
+  single-model calculator uses, and each venue's stack bill is the sum over the models it prices.
+- **A missing price is skipped and named, never $0**: a venue that does not price one of the
+  stack's models is marked `complete: false` (`partial`) with `missing_items` naming the model, and
+  its bill covers only what it prices. **Only a venue that prices every model can be cheapest for
+  the whole stack** (`cheapest`, `priciest`, `gap_pct` are computed over complete venues only), so a
+  partial total can never be crowned cheapest. A venue pricing nothing is `available: false`,
+  `bill: null`. A slug not on the board is named in `missing_models` and keeps every venue partial.
+- The same helpers are exported and embedded into the page script with `.toString()` (`stackOffers`,
+  `parseStackParam`, `stackParamString`, `parseCalcSearch`, `calcSearchString`), so tests run the
+  same functions the browser runs.
+
+Tests: `test/usage.test.mjs` (new, 13: the pure helpers — day window, path grouping, referer host,
+UA class, the summary — and the worker through a fake D1: a request counted after the response via
+waitUntil, card/badge counted apart with the referer host kept and the path not, MCP tool calls per
+name, a failed write never changing a status, a failed read as 503 unavailable, the 10-min cache
+and `?fresh=1`, OPTIONS not counted, unknown paths collapsing, the llms/404/board links);
+`test/calculator.test.mjs` (now 23: the stack math — parse/round-trip, per-venue totals, cheapest
+only over complete venues, skipped-and-named unavailable prices, unknown slugs, free rows — and the
+stack in the DOM shim: restore from `?stack=`, Add to stack, remove, URL write-back, errors);
+`test/smoke.mjs` v12 block.
 
 ## What's new in v11 — `POST /mcp`: the board as an MCP server for AI agents
 
@@ -525,6 +593,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/movers?n=12` | biggest movers since yesterday: largest price change per 1M tokens on any source vs the last stored UTC day snapshot, with from, to, delta_usd, pct, dir (up/down) and a /m/<slug> link (v6) |
 | `GET /api/prices.csv` | the table as CSV (free rows flagged `free=1`, Surplus columns included) |
 | `GET /api/health` | which sources answered, plus `cron`: `{ last_run_at, last_day, ok, age_hours, note }` from the latest `cron_runs` row (null fields before the first scheduled run) and `cron_schedule` (v8) |
+| `GET /api/usage` | v12 the board's own traffic from D1 `request_log` (one upserted count row per day + path_group + path + referer host + UA class; no per-visitor data), 10-min cache: `days` (14 UTC days, oldest first: `total`, `page_views`, `api_calls`, `mcp_calls`, `card_hits`, `badge_hits`, `embed_hits`, `feed_hits`, `llms_hits`, `sitemap_hits`, `tool_calls`, `other`, `mcp_tool_calls`, `recorded`), `totals_14d`, `today` (+ `top_paths`, `top_referers`), `top_referers_14d`, `mcp_tool_calls` per tool name. A failed read is 503 `unavailable:true`, never a page of zeros |
 | `GET /card/<name>.svg` | a 1200×630 stat-card SVG (`overview`, `index`, `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache`, `spread`); `index` renders today's stored `price_index` row (median gap, matched, source wins bar + counts, lowest/median cheapest blend, DIEM staked, delta vs yesterday once a second day exists); unknown name → 404 with the list |
 | `GET /card/<name>.png` | the same card as a PNG (`image/png`, 1200×630, `Cache-Control: public, max-age=600`), rendered from the same draw list — for posting without an image model |
 | `GET /card/spread.png?slug=<slug>` | one model as four bars: the blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price, cheapest marked. No `slug` uses the biggest-gap model; an unknown slug → 404 |
@@ -533,7 +602,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /badge/site.svg` | shields-style SVG badge: "inference prices" + matched models and median gap (`image/svg+xml`, 10-min cache, CORS `*`) |
 | `GET /badge/<slug>.svg` | shields-style SVG badge for one model: "`<source> cheapest $in/$out`" per 1M tokens; unknown slug → 404 JSON with the site badge hint |
 | `GET /changes` | server-rendered page of every price change per UTC day across the stored snapshots (all four sources): date + count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut), link to /m/<slug>, day selector over the stored days, Atom link, per-source counts (a source not read on both days is unavailable, never 0). `?date=YYYY-MM-DD` shows one day (v8) |
-| `GET /calculator` | v10 interactive workload cost calculator: pick a model (searchable datalist from the same priced set `/api/prices` serves), enter input/output tokens per day in millions (or tap a preset: Chat agent 2M/0.3M, Coding agent 20M/2M, Support bot 0.5M/0.1M, Batch research 5M/1M), get the 30-day monthly bill on every venue that prices it — Venice, OpenRouter, AntSeed, Surplus reference and live spot — sorted cheapest first, the % difference vs the priciest, and the cheapest model anywhere for the same workload. Reads the same-origin `/api/prices` (no hand-typed prices); a null price reads "unavailable", never $0. Shareable `?model=<slug>&in=2&out=0.3` (tokens in millions per day) restored on load and written back on change |
+| `GET /calculator` | v10 interactive workload cost calculator: pick a model (searchable datalist from the same priced set `/api/prices` serves), enter input/output tokens per day in millions (or tap a preset: Chat agent 2M/0.3M, Coding agent 20M/2M, Support bot 0.5M/0.1M, Batch research 5M/1M), get the 30-day monthly bill on every venue that prices it — Venice, OpenRouter, AntSeed, Surplus reference and live spot — sorted cheapest first, the % difference vs the priciest, and the cheapest model anywhere for the same workload. Reads the same-origin `/api/prices` (no hand-typed prices); a null price reads "unavailable", never $0. Shareable `?model=<slug>&in=2&out=0.3` (tokens in millions per day) restored on load and written back on change. **v12**: a stack bill — add several models each with its own tokens per day and get the 30-day bill per venue across the whole stack, which venue is cheapest for the whole stack and the % vs the priciest; a venue that does not price one of the models is marked `partial`, that model skipped and named, never $0, and only a venue that prices every model can be cheapest. Shareable `?stack=slug:in:out,slug:in:out` |
 | `POST /mcp` | v11 MCP (Model Context Protocol) endpoint for AI agents: JSON-RPC 2.0 over Streamable HTTP, JSON responses only (no SSE). `initialize`, `notifications/initialized` (202, no body), `ping`, `tools/list`, `tools/call`; a single message or a batch array; JSON-RPC errors -32700 / -32600 / -32601 / -32602 / -32603; a bad tool or bad args is a `tools/call` result with `isError:true`. Tools: `get_model_price`, `cheapest_models`, `price_changes`, `price_index`, `diem`. CORS `*`, same 10-min cache (`?fresh=1` bypasses). `GET /mcp` returns the description (JSON, or HTML for a browser) |
 | `GET /mcp` | v11 the MCP endpoint's description: server name, protocol versions, every tool with its JSON Schema `inputSchema`, the HTTP rules and copy-paste examples |
 | `GET /model/<slug>` | v11 alias of `/m/<slug>`: one model's price per venue and its daily history (chart + table from the stored snapshots) |
@@ -678,12 +747,20 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
 - `worker/mcp.js` — v11 the MCP endpoint: the JSON-RPC 2.0 envelope (single message and batch,
   notifications, -32700/-32600/-32601/-32602/-32603 errors), the 5-tool catalogue with JSON Schema
   `inputSchema` each, `mcpDescription` (GET /mcp JSON) and `mcpDescriptionHtml` (browser page).
+- `worker/usage.js` — v12 the traffic measurement's pure parts: the 14-day window, `normalizePath`
+  (page/api/mcp/card/badge/feed/llms/sitemap/tool/other, unknown paths collapsed), `refererHost`
+  (host only), `uaClass` (preview/bot/agent/browser/none/other) and `summarizeUsage` (the
+  `/api/usage` payload: per-day counts with `recorded`, totals, top paths, referer hosts, MCP tool
+  calls).
 - `worker/index.js` — fetch handlers, upstream reads (5 RPC DIEM chain), D1 (`snapshots` +
-  `price_index` + `diem_last` + `cron_runs`), routes (the card route hands `{ ...stats, index }` from one
+  `price_index` + `diem_last` + `cron_runs` + v12 `request_log`), routes (the card route hands `{ ...stats, index }` from one
   `statsFor` read to `statCardSvg`/`statCardPng`, so `/card/index.*` and `/api/stats` show the same
   index row), the `scheduled()` daily cron job (v8), the `model_price` tool, and v11: `handleMcpPost`
   and the `MCP_RUNNERS` tool bodies (`get_model_price`, `cheapest_models`, `price_changes`,
-  `price_index`, `diem`) plus the `/model/<slug>` alias of `/m/<slug>`.
+  `price_index`, `diem`) plus the `/model/<slug>` alias of `/m/<slug>`, and v12: `fetch()` counts
+  each request into `request_log` through `ctx.waitUntil` after the response is built
+  (`recordHit`/`flushUsage`/`writeUsageBatch`), `handleMcpPost` counts each MCP tool call, and
+  `GET /api/usage` serves the 10-minute-cached summary (`loadUsage`).
 - `wrangler.toml` — the configuration of record: `name = "app-runway"`, `main = "worker/index.js"`,
   `[triggers] crons = ["5 0 * * *"]`. **Not what ships**: the guard deploys through the Script Upload
   API, which has no `triggers` field, so the schedule is registered once with
@@ -709,6 +786,7 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (56), plus v8: /api/health.cron, scheduled() writing the day snapshot + index row and recording cron_runs, a failed run recorded ok:0, /changes and ?date=, the no-change and unavailable cases, and the spot_ok regression, plus v9: the per-row freshness fields on /api/prices and /api/stats, the matched split counts, and a stale Surplus spot read flagging its row with its age (never hidden, never a bare "stale") (58).
 - `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states, and v9: the matched card showing the split when the read carries it (12).
 - `test/mcp.test.mjs` — v11 the MCP endpoint end to end through the worker: initialize (negotiated version, serverInfo, capabilities {tools:{}}), notifications/initialized 202 with no body, tools/list (5 tools, JSON Schema inputSchema), tools/call for each tool (get_model_price incl. slug/name/id resolution and an unknown model as isError:true "no model found", cheapest_models n/max_price/modality, price_changes with today/yesterday/no-changes/un-stored-day/bad date, price_index, diem counts-only + a failed DIEM read as unavailable null), an unknown tool, -32601 unknown method, -32602 bad params, -32700 bad JSON, -32600 empty batch, a batch answering ids in order with notifications dropped, GET /mcp JSON and HTML, OPTIONS CORS, and the links from the board header, /stats nav, llms.txt, sitemap and the 404 list; plus /model/<slug> with its daily history table (17).
+- `test/usage.test.mjs` — v12 `/api/usage`: the pure helpers (14-day window, path grouping with card and badge apart and unknown paths collapsing, referer host only, UA class, the summary's recorded/totals/embed rules) and the worker through a fake D1: a request counted into `request_log` after the response via `ctx.waitUntil` (one upserted row, hits accumulate), card/badge hits with the referer host kept and its path not, MCP tool calls per name, a failed DB write never changing a response or a status code, a failed read as 503 unavailable (no days array), the 10-minute cache and `?fresh=1`, OPTIONS not counted, and the links from llms.txt, the 404 list and the board API list (13).
 - `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
   route answers 200 and the v2/v3/v4/v5 markers are in the bodies (SVG chart, Atom entries, alerts,
   DIEM last-good on RPC failure, free rows split, stats, every stat card, a failed card never 0,
@@ -719,7 +797,7 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   + `/sitemap.xml`, and the 404 endpoint list naming both). `npm run smoke`.
 
 ```
-npm test        # lib + stats + draw + worker + page + calculator + mcp
+npm test        # lib + stats + draw + worker + page + calculator + mcp + usage
 npm run smoke   # every route end to end (SVG and PNG cards, zlib decode)
 npm run card -- gaps public/card.png   # offline PNG card from tools/fixture.json
 ```

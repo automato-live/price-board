@@ -156,6 +156,145 @@ export function cheapestAnywhere(rows, inM, outM, days = 30) {
   return { best, compared };
 }
 
+// ── v12: the multi-model stack bill ──
+// A stack is a list of { slug, inM, outM }: each model with its own daily token volumes (millions).
+// It is shared in the URL as ?stack=slug:in:out,slug:in:out and priced per venue across the whole
+// stack. A venue that does not price one of the models is NOT treated as $0 for it: that model is
+// skipped for that venue and named in missing_items, and the venue is marked complete:false, so a
+// partial total can never be crowned cheapest for the whole stack.
+
+export const STACK_MAX_ITEMS = 12;
+const STACK_SLUG = /^[a-z0-9][a-z0-9._-]{0,79}$/i;
+
+function rowForSlug(rows, slug) {
+  const want = String(slug == null ? '' : slug).trim().toLowerCase();
+  if (!want) return null;
+  const list = Array.isArray(rows) ? rows : [];
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    if (r && String(r.slug == null ? '' : r.slug).toLowerCase() === want) return r;
+  }
+  return null;
+}
+
+/** Parse ?stack=slug:in:out,slug:in:out (tokens in millions per day). An entry that is malformed
+ *  (wrong part count, non-numeric or negative volume, unsafe slug) is dropped, never read as 0;
+ *  a repeated slug keeps the first. At most STACK_MAX_ITEMS entries. */
+export function parseStackParam(raw) {
+  const out = [];
+  const seen = new Set();
+  const parts = String(raw == null ? '' : raw).split(',');
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i].trim();
+    if (!seg) continue;
+    const bits = seg.split(':');
+    if (bits.length !== 3) continue;
+    const slug = bits[0].trim();
+    if (!STACK_SLUG.test(slug)) continue;
+    const inRaw = bits[1].trim();
+    const outRaw = bits[2].trim();
+    if (inRaw === '' || outRaw === '') continue;
+    const inM = Number(inRaw);
+    const outM = Number(outRaw);
+    if (!isNum(inM) || !isNum(outM) || inM < 0 || outM < 0) continue;
+    const key = slug.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ slug, inM, outM });
+    if (out.length >= STACK_MAX_ITEMS) break;
+  }
+  return out;
+}
+
+/** The stack as a URL param value: "slug:in:out,slug:in:out" ('' when there is nothing valid). */
+export function stackParamString(stack) {
+  const items = Array.isArray(stack) ? stack : [];
+  const parts = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (!it || !it.slug) continue;
+    if (!isNum(it.inM) || !isNum(it.outM) || it.inM < 0 || it.outM < 0) continue;
+    parts.push(`${String(it.slug)}:${round(it.inM, 4)}:${round(it.outM, 4)}`);
+  }
+  return parts.join(',');
+}
+
+/** The 30-day bill of a whole stack of models per venue.
+ *  For every item the row is priced with venueOffers() (same arithmetic as the single-model
+ *  calculator). Each venue's total sums the items it prices; an item it does not price is
+ *  SKIPPED and named in that venue's missing_items — never counted as $0 — and the venue is
+ *  marked complete:false. Complete venues (every found item priced) are ranked cheapest first and
+ *  only they can be cheapest / priciest / gap_pct; partial venues are listed after them with
+ *  their partial total and what they do not cover; a venue pricing nothing is unavailable with
+ *  bill:null. A stack slug that is not on the board is named in missing_models. */
+export function stackOffers(rows, stack, days = 30) {
+  const list = Array.isArray(stack) ? stack : [];
+  const items = [];
+  const missingModels = [];
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i] ?? {};
+    const row = rowForSlug(rows, it.slug);
+    if (!row) {
+      missingModels.push(String(it.slug == null ? '' : it.slug));
+      items.push({ slug: String(it.slug == null ? '' : it.slug), name: String(it.slug == null ? '' : it.slug), inM: it.inM ?? null, outM: it.outM ?? null, found: false, offers: [], cheapest: null, priced_venues: 0, unavailable_venues: [] });
+      continue;
+    }
+    const v = venueOffers(row, it.inM, it.outM, days);
+    items.push({ slug: row.slug, name: row.name ?? row.slug, inM: it.inM, outM: it.outM, found: true, offers: v.offers, cheapest: v.cheapest, priced_venues: v.priced_venues, unavailable_venues: v.unavailable_venues });
+  }
+  const foundItems = items.filter((x) => x.found).length;
+  const raw = VENUES.map((venue) => {
+    let bill = 0;
+    let priced = 0;
+    const missing = [];
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (!item.found) { missing.push(item.slug); continue; }
+      const o = item.offers.find((x) => x.venue === venue);
+      if (o && o.available && isNum(o.bill)) { bill += o.bill; priced += 1; } else missing.push(item.slug);
+    }
+    const available = priced > 0;
+    return {
+      venue,
+      label: VENUE_LABEL[venue] ?? venue,
+      bill: available ? round(bill, 4) : null,
+      available,
+      // complete = prices every model the stack names, and every slug is on the board: a stack
+      // with an unknown model cannot be crowned cheapest for the whole stack
+      complete: available && priced === foundItems && foundItems > 0 && missingModels.length === 0,
+      priced_items: priced,
+      missing_items: missing,
+      spot: venue === 'surplus_spot',
+      diff_pct: null,
+    };
+  });
+  const complete = raw.filter((o) => o.complete).sort((a, b) => a.bill - b.bill || a.venue.localeCompare(b.venue));
+  const partial = raw.filter((o) => o.available && !o.complete).sort((a, b) => a.bill - b.bill || a.venue.localeCompare(b.venue));
+  const unavail = raw.filter((o) => !o.available).sort((a, b) => a.venue.localeCompare(b.venue));
+  const cheapest = complete[0] ?? null;
+  const priciest = complete.length > 1 ? complete[complete.length - 1] : null;
+  const withDiff = (o) => {
+    if (!o.complete || !priciest || !(priciest.bill > 0)) return o;
+    return { ...o, diff_pct: round(((priciest.bill - o.bill) / priciest.bill) * 100, 1) };
+  };
+  const venues = [...complete.map(withDiff), ...partial, ...unavail];
+  const pick = (o) => (o ? { venue: o.venue, label: o.label, bill: o.bill, spot: o.spot } : null);
+  return {
+    items,
+    venues,
+    stack_items: items.length,
+    found_items: foundItems,
+    missing_models: missingModels,
+    complete_stack: items.length > 0 && missingModels.length === 0,
+    cheapest: pick(cheapest),
+    priciest: pick(priciest),
+    gap_pct: cheapest && priciest && priciest.bill > 0 ? round(((priciest.bill - cheapest.bill) / priciest.bill) * 100, 1) : null,
+    priced_venues: complete.length,
+    partial_venues: partial.map((o) => o.venue),
+    unavailable_venues: unavail.map((o) => o.venue),
+  };
+}
+
 /** Parse the shareable URL params: ?model=<slug>&in=2&out=0.3 (tokens in millions per day).
  *  Returns { model, inM, outM } with nulls where a value is missing or unusable — never a
  *  made-up 0 for a missing field. */
@@ -184,6 +323,34 @@ export function calcParamsString({ model, inM, outM }) {
   return s ? `?${s}` : '';
 }
 
+/** v12: the whole shareable URL state, single model AND stack together:
+ *  { model, inM, outM, stack } where stack is parseStackParam(?stack=...). parseCalcParams stays
+ *  exactly as it was (the single-model params), so nothing that reads it changes. */
+export function parseCalcSearch(search) {
+  const base = parseCalcParams(search);
+  let sp;
+  try { sp = new URLSearchParams(String(search ?? '')); } catch { sp = new URLSearchParams(''); }
+  return { ...base, stack: parseStackParam(sp.get('stack') ?? '') };
+}
+
+/** v12: the shareable query string for the whole calculator state — ?model=&in=&out= and/or
+ *  ?stack=slug:in:out,slug:in:out. Parts that are empty are left out; '' when nothing is set. */
+export function calcSearchString({ model, inM, outM, stack } = {}) {
+  const p = new URLSearchParams();
+  if (model) p.set('model', String(model));
+  if (isNum(inM)) p.set('in', String(round(inM, 4)));
+  if (isNum(outM)) p.set('out', String(round(outM, 4)));
+  // the stack is written as ?stack=slug:in:out,slug:in:out — colons and commas kept literal so
+  // the link is readable; only characters that would break the query are percent-encoded
+  const st = stackParamString(stack);
+  const enc = (s) => s.replace(/%/g, '%25').replace(/&/g, '%26').replace(/#/g, '%23').replace(/\+/g, '%2B').replace(/ /g, '%20');
+  const s = p.toString();
+  const tail = st ? `stack=${enc(st)}` : '';
+  if (s && tail) return `?${s}&${tail}`;
+  if (tail) return `?${tail}`;
+  return s ? `?${s}` : '';
+}
+
 const fmtMoney = (n) => {
   if (!isNum(n)) return 'unavailable';
   const abs = Math.abs(n);
@@ -206,6 +373,9 @@ label{display:block;font-size:12px;color:var(--dim);margin:8px 0 3px;text-transf
 input,select{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:9px 10px;font-size:15px;font-variant-numeric:tabular-nums}
 input:focus,select:focus{outline:1px solid var(--accent2);border-color:var(--accent2)}
 .row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.row3{display:grid;grid-template-columns:2fr 1fr 1fr;gap:10px}
+button.mini{background:var(--panel2);border:1px solid var(--line);color:var(--dim);border-radius:6px;padding:3px 8px;font-size:12px;cursor:pointer}
+button.mini:hover{border-color:var(--bad);color:var(--bad)}
 .presets{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .presets button{background:var(--panel2);border:1px solid var(--line);color:var(--txt);border-radius:999px;padding:5px 11px;font-size:12.5px;cursor:pointer;text-align:left}
 .presets button:hover{border-color:var(--accent2)}
@@ -251,7 +421,16 @@ export function calcClientScript({ presets = PRESETS } = {}) {
   ${cheapestAnywhere.toString()}
   ${parseCalcParams.toString()}
   ${calcParamsString.toString()}
-  var state = { board: null, rows: [], model: null, inM: null, outM: null };
+  var STACK_MAX_ITEMS = ${STACK_MAX_ITEMS};
+  var STACK_SLUG = ${STACK_SLUG.toString()};
+  var VENUES = ${JSON.stringify(VENUES)};
+  ${rowForSlug.toString()}
+  ${parseStackParam.toString()}
+  ${stackParamString.toString()}
+  ${stackOffers.toString()}
+  ${parseCalcSearch.toString()}
+  ${calcSearchString.toString()}
+  var state = { board: null, rows: [], model: null, inM: null, outM: null, stack: [] };
   function $(id){ return document.getElementById(id); }
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
   function money(n){
@@ -355,6 +534,64 @@ export function calcClientScript({ presets = PRESETS } = {}) {
     var aw = $('calc-anywhere-slot');
     if (aw) aw.innerHTML = anywhere;
   }
+  function stackPaint(){
+    var rows = state.rows || [];
+    var listEl = $('calc-stack-list');
+    var outEl = $('calc-stack-result');
+    if (listEl) {
+      if (!state.stack.length) {
+        listEl.innerHTML = '<p class="muted tiny">No models in the stack yet. Add one above, or open a shared link with <span class="mono">?stack=slug:in:out,slug:in:out</span>.</p>';
+      } else {
+        var h = '<div class="scroll"><table><thead><tr><th class="left">Model in the stack</th><th>In M/day</th><th>Out M/day</th><th class="left"></th></tr></thead><tbody>';
+        for (var i = 0; i < state.stack.length; i++) {
+          var it = state.stack[i];
+          var row = rowForSlug(rows, it.slug);
+          h += '<tr><td class="left">' + esc(row ? (row.name || row.slug) : it.slug + ' (not on the board)') + '</td>'
+            + '<td>' + esc(String(it.inM)) + '</td><td>' + esc(String(it.outM)) + '</td>'
+            + '<td class="left"><button type="button" class="mini" data-remove="' + i + '">remove</button></td></tr>';
+        }
+        h += '</tbody></table></div>';
+        listEl.innerHTML = h;
+      }
+    }
+    if (!outEl) return;
+    if (!state.board) { outEl.innerHTML = ''; return; }
+    if (!state.stack.length) { outEl.innerHTML = ''; return; }
+    var s = stackOffers(rows, state.stack, DAYS);
+    var miss = s.missing_models.length
+      ? '<p class="err tiny">Not on the board in this read (skipped, never counted as $0): ' + s.missing_models.map(esc).join(', ') + '.</p>'
+      : '';
+    var tiles = '<div class="tiles">'
+      + '<div class="tile"><div class="k">Cheapest for the whole stack</div><div class="v">' + (s.cheapest ? esc(s.cheapest.label) : 'unavailable') + '</div><div class="n">' + (s.cheapest ? money(s.cheapest.bill) + ' / 30 days for ' + s.stack_items + ' model' + (s.stack_items === 1 ? '' : 's') : 'no venue prices every model in the stack') + '</div></div>'
+      + '<div class="tile"><div class="k">Priciest for the whole stack</div><div class="v">' + (s.priciest ? esc(s.priciest.label) : '—') + '</div><div class="n">' + (s.priciest ? money(s.priciest.bill) + ' / 30 days' : 'fewer than two venues price every model') + '</div></div>'
+      + '<div class="tile"><div class="k">Cheapest vs priciest</div><div class="v">' + (isNum(s.gap_pct) ? s.gap_pct.toFixed(1) + '%' : '—') + '</div><div class="n">' + (isNum(s.gap_pct) ? 'the cheapest saves ' + s.gap_pct.toFixed(1) + '% of the priciest stack bill' : 'no complete-venue spread to show') + '</div></div>'
+      + '</div>';
+    var maxBill = 0;
+    s.venues.forEach(function(o){ if (o.available && o.bill > maxBill) maxBill = o.bill; });
+    var rowsHtml = s.venues.map(function(o){
+      var isWin = s.cheapest && o.venue === s.cheapest.venue;
+      var name = esc(o.label) + (o.spot ? ' <span class="pill warn">spot</span>' : '');
+      if (!o.available) {
+        return '<tr><td class="left">' + name + '</td><td>unavailable</td><td>—</td><td class="left">prices none of the stack</td><td class="left"></td></tr>';
+      }
+      var w = maxBill > 0 ? Math.max(2, Math.round((o.bill / maxBill) * 120)) : 0;
+      var note = o.complete
+        ? (isWin ? ' <span class="pill win">cheapest</span>' : '')
+        : ' <span class="pill warn">partial</span> <span class="tiny muted">skips ' + o.missing_items.map(esc).join(', ') + '</span>';
+      return '<tr><td class="left">' + name + note + '</td>'
+        + '<td>' + esc(money(o.bill)) + (o.complete ? '' : ' <span class="tiny muted">partial</span>') + '</td>'
+        + '<td>' + (isNum(o.diff_pct) ? (o.diff_pct > 0 ? '-' + o.diff_pct.toFixed(1) + '%' : '0%') : '—') + '</td>'
+        + '<td class="left tiny muted">' + o.priced_items + ' of ' + s.found_items + ' priced</td>'
+        + '<td class="left"><span class="bar' + (isWin ? ' win' : (o.spot ? ' spot' : '')) + '" style="width:' + w + 'px"></span></td></tr>';
+    }).join('');
+    var table = '<div class="scroll"><table><thead><tr><th class="left">Venue</th><th>Stack bill (30 days)</th><th>vs priciest</th><th class="left">Coverage</th><th class="left"></th></tr></thead><tbody>' + rowsHtml + '</tbody></table></div>';
+    var origin = (location && location.origin) || '';
+    var url = origin + '/calculator' + calcSearchString({ stack: state.stack });
+    var share = '<div class="share">Shareable stack link: <a id="calc-stack-link" href="' + esc(url) + '">' + esc(url) + '</a></div>';
+    outEl.innerHTML = miss + tiles + table
+      + '<p class="tiny muted">Each model keeps its own daily volumes (millions of tokens per day) and the bill is 30 days. A venue that does not price one of the models is marked partial with what it skips — its total covers only what it prices, and only a venue that prices every model can be cheapest for the whole stack. A venue with no price reads "unavailable", never $0.</p>'
+      + share;
+  }
   function readInputs(){
     var sel = $('calc-model');
     var inEl = $('calc-in'), outEl = $('calc-out');
@@ -374,19 +611,58 @@ export function calcClientScript({ presets = PRESETS } = {}) {
   }
   function syncUrl(){
     try {
-      if (!state.model || !isNum(state.inM) || !isNum(state.outM)) return;
-      var qs = calcParamsString({ model: state.model.slug, inM: state.inM, outM: state.outM });
-      if (qs && history && history.replaceState) history.replaceState(null, '', '/calculator' + qs);
+      if (!history || !history.replaceState) return;
+      var single = state.model && isNum(state.inM) && isNum(state.outM) ? { model: state.model.slug, inM: state.inM, outM: state.outM } : null;
+      var qs = calcSearchString({ model: single ? single.model : null, inM: single ? single.inM : null, outM: single ? single.outM : null, stack: state.stack });
+      if (qs) history.replaceState(null, '', '/calculator' + qs);
     } catch (e) {}
   }
   function applyParams(){
-    var p = parseCalcParams((location && location.search) || '');
+    var p = parseCalcSearch((location && location.search) || '');
     var inEl = $('calc-in'), outEl = $('calc-out'), sel = $('calc-model');
     if (inEl) inEl.value = isNum(p.inM) ? String(p.inM) : '';
     if (outEl) outEl.value = isNum(p.outM) ? String(p.outM) : '';
     if (p.model && sel) sel.value = p.model;
     state.wantedModel = p.model || null;
+    state.stack = Array.isArray(p.stack) ? p.stack : [];
     readInputs();
+  }
+  function addToStack(){
+    var q = $('calc-stack-model') ? String($('calc-stack-model').value || '').trim() : '';
+    var row = slugOf(state.rows, q);
+    var parseVol = function(el){
+      if (!el) return null;
+      var t = String(el.value == null ? '' : el.value).trim();
+      if (t === '') return null;
+      var n = Number(t);
+      return isNum(n) && n >= 0 ? n : null;
+    };
+    var inM = parseVol($('calc-stack-in'));
+    var outM = parseVol($('calc-stack-out'));
+    var msg = $('calc-stack-msg');
+    var fail = function(t){ if (msg) msg.innerHTML = '<span class="err">' + esc(t) + '</span>'; };
+    if (!row) return fail(q ? 'No model on the board matches "' + q + '".' : 'Pick a model to add to the stack.');
+    if (!isNum(inM) || !isNum(outM)) return fail('Enter input and output tokens per day (millions) for this model.');
+    if (state.stack.length >= STACK_MAX_ITEMS) return fail('The stack holds up to ' + STACK_MAX_ITEMS + ' models.');
+    var at = -1;
+    for (var i = 0; i < state.stack.length; i++) if (String(state.stack[i].slug).toLowerCase() === String(row.slug).toLowerCase()) at = i;
+    if (at >= 0) state.stack[at] = { slug: row.slug, inM: inM, outM: outM };
+    else state.stack.push({ slug: row.slug, inM: inM, outM: outM });
+    if (msg) msg.innerHTML = '';
+    syncUrl(); stackPaint();
+  }
+  function wireStack(){
+    var add = $('calc-stack-add');
+    if (add && add.addEventListener) add.addEventListener('click', function(e){ if (e && e.preventDefault) e.preventDefault(); addToStack(); });
+    var listEl = $('calc-stack-list');
+    if (listEl && listEl.addEventListener) listEl.addEventListener('click', function(e){
+      var t = e && e.target;
+      var idx = t && t.getAttribute ? t.getAttribute('data-remove') : null;
+      if (idx == null) return;
+      if (e && e.preventDefault) e.preventDefault();
+      var n = Number(idx);
+      if (isNum(n) && n >= 0 && n < state.stack.length) { state.stack.splice(n, 1); syncUrl(); stackPaint(); }
+    });
   }
   function applyPreset(id){
     var p = null;
@@ -417,6 +693,7 @@ export function calcClientScript({ presets = PRESETS } = {}) {
   }
   function boot(){
     wire();
+    wireStack();
     if (typeof fetch !== 'function') { paint(); return; }
     fetch('/api/prices').then(function(r){ return r.json(); }).then(function(j){
       state.board = j;
@@ -426,6 +703,7 @@ export function calcClientScript({ presets = PRESETS } = {}) {
       fillModels();
       applyParams();
       paint();
+      stackPaint();
     }).catch(function(e){
       state.board = { error: String(e && e.message || e) };
       var out = $('calc-result');
@@ -450,7 +728,7 @@ export function calculatorPageHtml({ origin = '', fetchedAt = null, modelCount =
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Workload cost calculator — price board</title>
-<meta name="description" content="Pick a model, enter input and output tokens per day, and see the monthly bill (30 days) on Venice, OpenRouter, AntSeed and Surplus Intelligence — sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload.">
+<meta name="description" content="Pick a model, enter input and output tokens per day, and see the monthly bill (30 days) on Venice, OpenRouter, AntSeed and Surplus Intelligence — sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload. Or add several models to a stack and see which venue is cheapest for the whole stack.">
 <style>${CALC_CSS}</style>
 </head>
 <body>
@@ -475,6 +753,21 @@ export function calculatorPageHtml({ origin = '', fetchedAt = null, modelCount =
 
 <section id="calc-result" aria-live="polite"><p class="muted">Loading the live price board…</p></section>
 <div id="calc-anywhere-slot"></div>
+
+<section class="panel" id="calc-stack">
+  <h2>Stack bill: several models at once</h2>
+  <p class="sub">Running more than one model? Add each model with its own tokens per day (millions) and the page totals the 30-day bill per venue across the whole stack — which venue is cheapest for the whole stack, and the % difference vs the priciest.</p>
+  <div class="row3">
+    <div><label for="calc-stack-model">Model (type to filter)</label><input id="calc-stack-model" list="calc-model-list" placeholder="e.g. gemini-4-carbon" autocomplete="off" spellcheck="false"></div>
+    <div><label for="calc-stack-in">In M/day</label><input id="calc-stack-in" type="number" min="0" step="0.01" inputmode="decimal" placeholder="2"></div>
+    <div><label for="calc-stack-out">Out M/day</label><input id="calc-stack-out" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0.3"></div>
+  </div>
+  <p class="presets"><button type="button" id="calc-stack-add">Add to stack</button></p>
+  <p class="tiny" id="calc-stack-msg" aria-live="polite"></p>
+  <div id="calc-stack-list"></div>
+  <div id="calc-stack-result" aria-live="polite"></div>
+  <p class="tiny muted">Shareable URL: <span class="mono">/calculator?stack=slug:in:out,slug:in:out</span> — a link restores the same stack on load. A venue that does not price a model in the stack is marked partial and that model is skipped for it, never counted as $0.</p>
+</section>
 
 <section class="panel" id="what">
   <h2>What this is and isn't</h2>
