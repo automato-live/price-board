@@ -136,7 +136,7 @@
 <div class="topbar">
   <span class="brand"><i></i>inference price board</span>
   <nav class="topnav">
-    <a href="/stats">Statistics</a><a href="/changes">Changes</a><a href="/calculator">Calculator</a><a href="/mcp">MCP for agents</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
+    <a href="/stats">Statistics</a><a href="/changes">Changes</a><a href="/calculator">Calculator</a><a href="/mcp">MCP for agents</a><a href="/cards#embed">Charts</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
   </nav>
 </div>
 <header class="hero">
@@ -296,15 +296,17 @@
     <li><span class="mono">GET /card/&lt;name&gt;.svg</span><span class="r muted tiny">stat card SVG: overview, index, gaps, diem, cheapest, antseed, surplus, sources, cache, spread</span></li>
     <li><span class="mono">GET /card/&lt;name&gt;.png</span><span class="r muted tiny">the same stat card as a PNG (image/png, 1200×630, 10-min cache) — no image model needed</span></li>
     <li><span class="mono">GET /card/spread.png?slug=&lt;slug&gt;</span><span class="r muted tiny">one model as bars: blended price per source, with its in/out price</span></li>
-    <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page</span></li>
+    <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page, plus the embeddable badges and charts with copy-paste snippets</span></li>
+    <li><span class="mono">GET /chart/gap.svg?days=14</span><span class="r muted tiny">embeddable self-updating SVG chart: daily cross-venue median gap % + matched models per UTC day (inline text only, ?theme=dark, ?days=1..90, 5-min cache)</span></li>
+    <li><span class="mono">GET /chart/changes.svg?days=14</span><span class="r muted tiny">embeddable self-updating SVG bars: price changes per UTC day; a day with no stored count is dashed (unavailable), never a 0 bar</span></li>
     <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: daily price index with history chart and vs-yesterday delta, biggest movers, gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
     <li><span class="mono">GET /changes</span><span class="r muted tiny">every price change per UTC day across the stored snapshots: model, source, old → new per 1M, % change, direction (rose / cut); <code>?date=YYYY-MM-DD</code> for one day</span></li>
     <li><span class="mono">GET /calculator</span><span class="r muted tiny">interactive workload cost calculator: pick a model, enter input/output tokens per day (millions), get the monthly bill (30 days) on each venue, cheapest first, plus the cheapest model anywhere; or add several models to a stack and see the 30-day bill per venue for the whole stack. Shareable <code>?model=&amp;in=&amp;out=</code> and <code>?stack=slug:in:out,slug:in:out</code></span></li>
-    <li><span class="mono">POST /mcp</span><span class="r muted tiny">MCP endpoint for AI agents (JSON-RPC 2.0, no key): <code>tools/list</code> and <code>tools/call</code> for get_model_price, cheapest_models, price_changes, price_index and diem; GET <a href="/mcp">/mcp</a> describes it</span></li>
+    <li><span class="mono">POST /mcp</span><span class="r muted tiny">MCP endpoint for AI agents (JSON-RPC 2.0, no key): <code>tools/list</code> and <code>tools/call</code> for get_model_price, cheapest_models, price_changes, price_index and diem; <a href="/mcp">/mcp</a> is the install page (copy-paste config for Claude, Cursor, VS Code, Windsurf) — send <code>Accept: application/json</code> for the JSON description. Server card: <a href="/.well-known/mcp.json">/.well-known/mcp.json</a></span></li>
     <li><span class="mono">GET /badge/&lt;slug&gt;.svg</span><span class="r muted tiny">embeddable SVG badge: "&lt;source&gt; cheapest $in/$out"; /badge/site.svg for the board</span></li>
     <li><span class="mono">GET /api/prices.csv</span><span class="r muted tiny">the table as CSV</span></li>
     <li><span class="mono">GET /api/health</span><span class="r muted tiny">which sources answered, plus <code>cron</code>: the daily job's last run (last_run_at, last_day, ok, age_hours) from D1</span></li>
-    <li><span class="mono">GET /api/usage</span><span class="r muted tiny">the board's own traffic from D1 (<code>request_log</code>): per day for 14 days — page views, API calls, MCP calls, card and badge embed hits, feed — today's top paths and referer hosts, and MCP tool call counts; 10-minute cache</span></li>
+    <li><span class="mono">GET /api/usage</span><span class="r muted tiny">the board's own traffic from D1 (<code>request_log</code>): per day for 14 days — page views, API calls, MCP calls, card and badge embed hits, feed — today's top paths and referer hosts, MCP tool call counts by name, MCP methods called and the client names that introduced themselves; 10-minute cache</span></li>
   </ul>
 <pre>curl -s "$(location.origin)/api/model?slug=gemini-4-carbon"</pre>
 </div>

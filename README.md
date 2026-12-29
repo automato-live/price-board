@@ -1,4 +1,208 @@
-# price-board v12 — live inference prices, an MCP endpoint at /mcp for AI agents, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v15 — live inference prices, a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v15 — a self-writing daily brief that cannot get the direction wrong
+
+A hand-typed daily post once said Venice prices "doubled" on a day they halved. `GET /api/daily-brief`
+computes the day's brief from the two stored snapshots and from nothing else: every direction word is
+derived from the old → new pair printed beside it, and `checkTextAgainstBrief` refuses any text whose
+words or prices the stored diff does not support. The brief card at `/card/brief.svg` / `.png` is
+the picture, and `daily_brief_post({claim:true})` claims the day's post once per UTC day.
+
+- **Input: the stored snapshots only.** The brief reads D1 table `snapshots` (the latest stored UTC
+  day and the stored day before it) and never fetches a price list. Its route is matched ahead of
+  the `/api/` catch-all on purpose, so it does not even read the live board. `briefPair()` returns
+  `ok:false` (not an empty list) when the table cannot be read, so "no snapshot stored" and "the
+  snapshots could not be read" stay different answers.
+- **Direction from the numbers, never from a template.** `moveDirection(old, new)`:
+  `new < old` → word `cut` (and `direction: 'halved'` when `new <= old / 2`); `new > old` → word
+  `raised` (`direction: 'doubled'` when `new >= 2 * old`); equal prices, a missing side and a
+  difference below the printed precision (1e-9) are `null` — not a change. A day whose biggest move
+  went down can therefore never print "raised" or "doubled".
+- **What counts.** `briefChanges()` walks the two snapshot rows by key and compares the four source
+  pairs (`v`, `o`, `a`, `x`) field by field. A source with no price on both days is skipped
+  (`skipped` counts the pairs), and a model on one day only is not a price change.
+- **Top movers.** `top_movers` (up to `BRIEF_TOP_MOVERS` = 5, the largest |USD per 1M| moves from
+  the same sorted `briefChanges` list, each with its old → new pair, `word`, `direction`, and
+  `top_movers_n`), so a reader sees more than the single biggest one. Every word in the list comes
+  from the pair printed beside it, exactly as for `biggest`.
+- **The gap count.** `gaps` {models_with_gap, prev_models_with_gap, delta, median_gap_pct,
+  prev_median_gap_pct, median_delta_pts, widest}, measured by `snapshotGaps()` on the same two
+  stored snapshots and never on a live read. A gap is the spread between the cheapest and the
+  priciest source stored for one model, on the board's own blend (0.75 × input + 0.25 × output,
+  USD per 1M), as a % of the priciest. It needs **at least two priced sources** in that snapshot: a
+  `$0` offer is a free offer and never makes a gap, a free row (`f: 1`) is skipped, and a source
+  that was not stored for the model is not a price. A snapshot with no rows is `null`/`unavailable`,
+  never a day of zero gaps — a real 0 is a snapshot that was read and had no model with two prices.
+- **The payload.** `day`, `prev_day`, `headline` (the biggest move with its old → new price, or the
+  counts line, or an honest "no price changes"), `counts` {changes, models, cut, raised, halved,
+  doubled}, `by_venue` {venice, openrouter, antseed, surplus}, `compared_sources`, `skipped`,
+  `biggest` (with the pair its word came from), `top_movers` / `top_movers_n` (up to 5 of the day's
+  biggest moves, same shape), `gaps` (the gap count: `models_with_gap`, `prev_models_with_gap`,
+  `delta`, `median_gap_pct`, `prev_median_gap_pct`, `median_delta_pts`, `widest`),
+  `diff_checked: true`, `directions_from` (every move with its old → new pair, word and direction),
+  `text` (<= 250 characters, built from those numbers plus
+  `https://app-runway.automato.workers.dev`), `text_chars`, `board_url`, `snapshot_days`.
+- **`post` block.** `{day, prev_day, text, text_chars, headline, card_png, card_svg, board_url,
+  checked, direction_words}`. `checked` is `checkTextAgainstBrief(text, brief).ok`: every direction
+  word in the text must be one the stored diff supports, and every `$price` must be an old or new
+  price the brief carries. A wrong text is refused, not posted.
+- **Once per UTC day.** `tools.daily_brief_post({claim:true})` (guard-only, POST /tool) claims the
+  day's post into D1 table `brief_posts`: the first claim of the day answers `claimed:true` with the
+  text and card urls; any later claim that day answers `claimed:false` with the text already
+  claimed, so a retry or a second session can never post the same card twice. An unavailable brief
+  claims nothing. Nothing in the worker posts: the guard holds the X keys.
+- **The card.** `/card/brief.svg` and `/card/brief.png` reuse the existing draw-list → SVG/PNG
+  pipeline (`cardBrief` in `worker/cards.js`): the change count, cut vs raised, halved/doubled, the
+  gap count with its median gap % (and the point change vs the previous stored day), the
+  changes by venue, and the biggest move with its old → new pair and the word read from it. With no
+  comparable pair it draws "no data yet" and no direction word at all.
+- **Cache.** 5 minutes per isolate (`BRIEF_CACHE_SECONDS`), keyed by the origin and the two stored
+  days, so neither a new stored day nor another host is ever served a brief built for a different
+  pair; `?fresh=1` bypasses it. A 503 is `cache-control: no-store`.
+
+## What's new in v14 — the MCP endpoint is installable and measurable
+
+Three things that make `/mcp` something a directory can list and a developer can install in a
+minute, and something the board can actually measure.
+
+### 1. Per-tool attribution that works (and a counter you can trust)
+
+v12 counted `POST /mcp` as a request but never recorded which tool was called: live `/api/usage`
+showed `mcp_calls: 67` with `mcp_tool_calls: {total: 0, tools: []}`. The attribution is now read
+from the JSON-RPC body itself, before the response is built, in `recordMcpAttribution()`:
+
+- **every `tools/call`** in the body (a single message or a batch array) is recorded as one
+  `request_log` row with `path_group = 'mcp_tool'` and `path` = the tool name. A name that is
+  missing, not a string or not one of the board's five tools is recorded as **`invalid`** — never
+  silently dropped, so a zero really is a zero. A batch of two calls counts two.
+- **every message's JSON-RPC method** -> `path_group = 'mcp_method'`, `path` = `initialize`,
+  `tools/list`, `tools/call`, `ping`, `notifications/initialized`, or `other` for anything a
+  scanner sends (so a probe cannot grow a row per guessed method).
+- **the client's own name** from an `initialize` request (`params.clientInfo.name`) ->
+  `path_group = 'mcp_client'`, `path` = the name lowercased and reduced to `[a-z0-9._-]`, at most
+  40 characters (so `Claude AI` becomes `claude-ai`). No name: nothing is recorded, never invented.
+
+`GET /api/usage` now serves `mcp_tool_calls` (fixed), `mcp_methods` and `mcp_clients` alongside the
+existing fields. None of these are extra requests: `today.total` is still the count of requests
+(page views, API calls, MCP calls, card/badge/feed/llms/sitemap/tool hits), and the attribution rows
+are reported in their own blocks. Every step is guarded — a malformed body attributes nothing and a
+failed D1 write is silent, so logging can never change a response or a status code.
+
+### 2. `GET /mcp` with `Accept: text/html` — the install page
+
+A developer who wants the board's prices inside their own AI agent gets one page instead of a JSON
+blob: a copy-paste config block per client (`npx -y mcp-remote <url>`, the Claude Code one-liner,
+the Claude Desktop `mcpServers` JSON, the Cursor / VS Code / Windsurf `{"type":"http","url":...}`
+entry), a raw curl `initialize` and `tools/call` each with its real response, all five tools with
+their arguments (read from the same `inputSchema` the client gets at `tools/list`, so the two
+cannot drift apart) and one real example output each. Keyless, free, read-only is said in the first
+paragraph. No external asset, no script, dark-mode friendly, `white-space:pre-wrap` so a 390px
+phone never scrolls sideways. The example outputs are a real board read (10-minute cache); a failed
+read shows `"unavailable": true` with nulls, never a made-up number. Every other Accept (an MCP
+client's `application/json, text/event-stream`, curl's `*`, no header) still gets the JSON
+description, and `POST /mcp` JSON-RPC is untouched.
+
+### 3. A server card and a registry manifest
+
+- `GET /.well-known/mcp.json` (alias `GET /.well-known/mcp/server-card.json`): name, description,
+  `url`/`endpoint` (built from the request origin), `transport: "streamable-http"`, protocol
+  versions, `auth: {type: "none", required: false}`, `read_only: true`, the five tools with their
+  schemas, the repo, and the units. Static: no upstream read, no D1 write, CORS `*`, 300s cache.
+- `server.json` at the repo root, in the official MCP registry schema
+  (`io.github.automato-live/price-board`, a `remotes` entry with the hosted streamable-HTTP URL),
+  generated by `mcpServerManifest()` so the file and the code cannot disagree.
+- The card is linked from `/`, `/llms.txt`, `/sitemap.xml`, `/api/health.mcp`, the 404 endpoint
+  list and this README.
+
+## What's new in v13 — embeddable, self-updating SVG charts that spread the board by being useful
+
+Two live SVGs anyone can drop in a README, a site or an agent dashboard. They update by themselves
+from the board's own D1 tables (no key, no script, no external font or CSS), carry the attribution
+text inside the image, and link back to the board when wrapped in an `<a href>`.
+
+### 1. `GET /chart/gap.svg?days=14` — the daily cross-venue price gap
+
+- A line/area chart, **480 × 180 viewBox** (`width="480" height="180"`, `preserveAspectRatio`,
+  `style="max-width:100%;height:auto"` so it scales to its container width), light background by
+  default: **amber line + fill** = the median gap % between the cheapest and priciest source for the
+  same matched model (left axis, 0..100%+); **blue line** = matched models (right axis). One point
+  per UTC day from D1 `price_index`, oldest first, `?days=N` days ending today (1..90, default 14).
+- **Inline SVG text only**: the latest median gap and matched count in the header, the axis ticks,
+  first/middle/last day labels, a footer `N of M days recorded · K missing`, and the attribution
+  `app-runway.automato.workers.dev`. No `<style>`, no `@font-face`, no external URL.
+- **A missing day is a break in the line, never a 0 point**: the series builder puts a `null` gap and
+  `null` matched count on any day with no stored row (and keeps a stored `null` as `null`), and the
+  chart draws one polyline per contiguous run. A single recorded day draws points, not a line.
+- **Honest empty state**: when the window has no recorded day at all — an empty table, no DB bound,
+  or a D1 read that throws — it answers 200 with a grey panel that says **"no data yet"** (and
+  "this is not a zero: the board records one day at 00:05 UTC"), never a zero line.
+
+### 2. `GET /chart/changes.svg?days=14` — the number of price changes per UTC day
+
+- Bars of how many inference prices changed each UTC day across Venice, OpenRouter, AntSeed and
+  Surplus (one bar per day, value label above each bar, latest count + models changed in the header).
+- **Stored counts, exact per day**: new D1 table `daily_changes` (`day` PK, `changes`, `models`,
+  `rose`, `cut`, `against_day`, `created_at`), written by the **same daily job** as the snapshot and
+  index row (`storeDailySnapshot` → `storeDailyChanges`, once per UTC day, `INSERT OR IGNORE`). The
+  count is that day's own snapshot diffed against the last earlier stored snapshot with
+  `dayChanges()` — the same function `/changes`, `/api/changes` and `/feed.xml` use. The first time
+  the job runs, earlier stored snapshot days that have no row yet are **backfilled from their own
+  snapshots**, so their counts are exact, never guessed.
+- **A day with no earlier day to compare against (or no source read on both days) stores NULL, never
+  0.** On the chart such a day is a **dashed stub on the baseline**, not a bar; a recorded day with
+  no change is a 1.5px tick labelled `0`. The footer says `N of M days recorded · K unavailable
+  (dashed)`. When no day in the window has a count, the grey "no data yet" panel is drawn.
+
+### 3. Both charts: the rules
+
+- `200`, `content-type: image/svg+xml; charset=utf-8`, `cache-control: public, max-age=300`,
+  `access-control-allow-origin: *`. **Read-only**: they read D1 and nothing else — no upstream
+  fetch, no snapshot write — so a chart hit is cheap and cannot move the board.
+- `?days=`: an integer string only, **clamped to 1..90**; anything non-integer (`abc`, `14.5`,
+  `1e3`) or missing falls back to **14**; `0` and negatives clamp to `1`. `?theme=dark` draws the
+  dark palette (dark panel, light text, brighter series colours); anything else is light.
+- **Every dynamic string is XML-escaped** (`&`, `<`, `>`, `"`, `'`) — day labels, values, the
+  attribution and the aria text. No unescaped dynamic text can reach the SVG.
+- Embeddable in a README with `<img src>` inside an `<a href>` that links back to the board:
+  `[![daily cross-venue inference price gap](https://app-runway.automato.workers.dev/chart/gap.svg?days=14)](https://app-runway.automato.workers.dev/stats)`.
+
+### 4. `/cards#embed` — a gallery with copy-paste snippets
+
+`/cards` now has an **Embeddable charts and badges** section (`#embed`) listing the site badge,
+`/chart/gap.svg?days=14` and `/chart/changes.svg?days=14`: each with a live preview and
+copy-paste **Markdown** and **HTML** snippets (absolute URLs from the request origin) that link
+back to the board. Linked from the board header (`Charts`), `/stats`, `/changes`'s siblings,
+`llms.txt`, `sitemap.xml` (`/cards` added), `/api/stats` (`charts: { gap, changes, theme_dark,
+days, embed_page }`), the 404 endpoint list and the board's API list. `/mcp`, `/calculator` and
+`/api/usage` behaviour is unchanged (a chart request is counted in `request_log` under `other`, with
+its own path name `/chart/gap.svg` / `/chart/changes.svg` in `top_paths`).
+
+### Files and tests
+
+- `worker/chart.js` (new) — the pure chart layer: `parseDays`, `parseTheme`, `dayWindow`,
+  `gapSeries`, `changesSeries`, `gapChartSvg`, `changesChartSvg`, `unavailableChartSvg`,
+  `chartSnippets`, `EMBED_ITEMS`, `CHART_ATTR`.
+- `worker/index.js` — the `/chart/(gap|changes).svg` routes, the `daily_changes` table
+  (`ensureDailyChanges`, `loadDailyChanges`, `dailyChangesRowFor`, `storeDailyChanges` called from
+  `storeDailySnapshot`), `charts` in `/api/stats`, the new 404 endpoints; `/cards` now passes
+  `origin` to `cardsIndexHtml`.
+- `worker/cards.js` — `cardsIndexHtml` renders the `#embed` gallery from `EMBED_ITEMS`.
+- `worker/lib.js` — `llms.txt` documents both charts, the params, the rules and `daily_changes`;
+  `sitemap.xml` lists `/cards`.
+- `worker/stats-page.js`, `public/index.html` — links to `/cards#embed` and both chart routes.
+- `test/chart.test.mjs` (new, 15) — `parseDays` clamping/fallback, `parseTheme`, `dayWindow`,
+  `gapSeries` with gaps and missing days, `changesSeries` (null vs recorded 0), the unavailable
+  panel, the gap chart (inline labels, a break for a missing day, one day = points, dark theme),
+  the changes chart (bars, dashed stubs, a recorded 0), XML escaping of hostile day strings, the
+  embed snippets, the chart paths in `normalizePath` (own path name, counted in `other`), and the
+  two routes: status/content-type/cache-control, the empty and failed-D1 "no data yet" state,
+  stored data drawn, `?theme=dark`, `?days=` clamping and fallback, the 404 list.
+- `test/worker.test.mjs` (now 66) — v13 block: the gap route from seeded `price_index`, the
+  read-only route (no snapshot/index write), `daily_changes` written once per day with a NULL count
+  on the first day, exact backfill of an earlier day's count from its snapshot, the empty/broken D1
+  panel, `/cards#embed` snippets and links, llms/API/sitemap/stats naming, and that `/mcp`,
+  `/calculator` and `/api/usage` are unchanged.
+- `test/stats.test.mjs`, `test/smoke.mjs` — sitemap count updated for `/cards`; v13 smoke block.
 
 ## What's new in v12 — traffic you can measure (`GET /api/usage`) and a multi-model stack bill (`/calculator?stack=`)
 
@@ -593,7 +797,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/movers?n=12` | biggest movers since yesterday: largest price change per 1M tokens on any source vs the last stored UTC day snapshot, with from, to, delta_usd, pct, dir (up/down) and a /m/<slug> link (v6) |
 | `GET /api/prices.csv` | the table as CSV (free rows flagged `free=1`, Surplus columns included) |
 | `GET /api/health` | which sources answered, plus `cron`: `{ last_run_at, last_day, ok, age_hours, note }` from the latest `cron_runs` row (null fields before the first scheduled run) and `cron_schedule` (v8) |
-| `GET /api/usage` | v12 the board's own traffic from D1 `request_log` (one upserted count row per day + path_group + path + referer host + UA class; no per-visitor data), 10-min cache: `days` (14 UTC days, oldest first: `total`, `page_views`, `api_calls`, `mcp_calls`, `card_hits`, `badge_hits`, `embed_hits`, `feed_hits`, `llms_hits`, `sitemap_hits`, `tool_calls`, `other`, `mcp_tool_calls`, `recorded`), `totals_14d`, `today` (+ `top_paths`, `top_referers`), `top_referers_14d`, `mcp_tool_calls` per tool name. A failed read is 503 `unavailable:true`, never a page of zeros |
+| `GET /api/usage` | v12 the board's own traffic from D1 `request_log` (**v14**: plus `mcp_methods` — per JSON-RPC method — and `mcp_clients` — the client name an `initialize` declared; `mcp_tool_calls` now really lists per-tool counts, with `invalid` for a bad name) (one upserted count row per day + path_group + path + referer host + UA class; no per-visitor data), 10-min cache: `days` (14 UTC days, oldest first: `total`, `page_views`, `api_calls`, `mcp_calls`, `card_hits`, `badge_hits`, `embed_hits`, `feed_hits`, `llms_hits`, `sitemap_hits`, `tool_calls`, `other`, `mcp_tool_calls`, `recorded`), `totals_14d`, `today` (+ `top_paths`, `top_referers`), `top_referers_14d`, `mcp_tool_calls` per tool name. A failed read is 503 `unavailable:true`, never a page of zeros |
 | `GET /card/<name>.svg` | a 1200×630 stat-card SVG (`overview`, `index`, `gaps`, `diem`, `cheapest`, `antseed`, `surplus`, `sources`, `cache`, `spread`); `index` renders today's stored `price_index` row (median gap, matched, source wins bar + counts, lowest/median cheapest blend, DIEM staked, delta vs yesterday once a second day exists); unknown name → 404 with the list |
 | `GET /card/<name>.png` | the same card as a PNG (`image/png`, 1200×630, `Cache-Control: public, max-age=600`), rendered from the same draw list — for posting without an image model |
 | `GET /card/spread.png?slug=<slug>` | one model as four bars: the blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price, cheapest marked. No `slug` uses the biggest-gap model; an unknown slug → 404 |
@@ -603,10 +807,13 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /badge/<slug>.svg` | shields-style SVG badge for one model: "`<source> cheapest $in/$out`" per 1M tokens; unknown slug → 404 JSON with the site badge hint |
 | `GET /changes` | server-rendered page of every price change per UTC day across the stored snapshots (all four sources): date + count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut), link to /m/<slug>, day selector over the stored days, Atom link, per-source counts (a source not read on both days is unavailable, never 0). `?date=YYYY-MM-DD` shows one day (v8) |
 | `GET /calculator` | v10 interactive workload cost calculator: pick a model (searchable datalist from the same priced set `/api/prices` serves), enter input/output tokens per day in millions (or tap a preset: Chat agent 2M/0.3M, Coding agent 20M/2M, Support bot 0.5M/0.1M, Batch research 5M/1M), get the 30-day monthly bill on every venue that prices it — Venice, OpenRouter, AntSeed, Surplus reference and live spot — sorted cheapest first, the % difference vs the priciest, and the cheapest model anywhere for the same workload. Reads the same-origin `/api/prices` (no hand-typed prices); a null price reads "unavailable", never $0. Shareable `?model=<slug>&in=2&out=0.3` (tokens in millions per day) restored on load and written back on change. **v12**: a stack bill — add several models each with its own tokens per day and get the 30-day bill per venue across the whole stack, which venue is cheapest for the whole stack and the % vs the priciest; a venue that does not price one of the models is marked `partial`, that model skipped and named, never $0, and only a venue that prices every model can be cheapest. Shareable `?stack=slug:in:out,slug:in:out` |
-| `POST /mcp` | v11 MCP (Model Context Protocol) endpoint for AI agents: JSON-RPC 2.0 over Streamable HTTP, JSON responses only (no SSE). `initialize`, `notifications/initialized` (202, no body), `ping`, `tools/list`, `tools/call`; a single message or a batch array; JSON-RPC errors -32700 / -32600 / -32601 / -32602 / -32603; a bad tool or bad args is a `tools/call` result with `isError:true`. Tools: `get_model_price`, `cheapest_models`, `price_changes`, `price_index`, `diem`. CORS `*`, same 10-min cache (`?fresh=1` bypasses). `GET /mcp` returns the description (JSON, or HTML for a browser) |
-| `GET /mcp` | v11 the MCP endpoint's description: server name, protocol versions, every tool with its JSON Schema `inputSchema`, the HTTP rules and copy-paste examples |
+| `POST /mcp` | v11 MCP (Model Context Protocol) endpoint for AI agents: JSON-RPC 2.0 over Streamable HTTP, JSON responses only (no SSE). `initialize`, `notifications/initialized` (202, no body), `ping`, `tools/list`, `tools/call`; a single message or a batch array; JSON-RPC errors -32700 / -32600 / -32601 / -32602 / -32603; a bad tool or bad args is a `tools/call` result with `isError:true`. Tools: `get_model_price`, `cheapest_models`, `price_changes`, `price_index`, `diem`. CORS `*`, same 10-min cache (`?fresh=1` bypasses). **v14**: every `tools/call` is attributed by tool name (a bad name is `invalid`), every message by JSON-RPC method, and an `initialize` by the client name it declares — all three served at `/api/usage` and never counted as extra requests. `GET /mcp` returns the description (JSON) or the install page (HTML) |
+| `GET /mcp` | the MCP endpoint's description as JSON (server name, protocol versions, every tool with its JSON Schema `inputSchema`, the HTTP rules and copy-paste examples). **v14**: with `Accept: text/html` (and no `application/json` preferred) it is the install page: config blocks for Claude Desktop / Claude Code / Cursor / VS Code / Windsurf, raw curl `initialize` + `tools/call` with a real result, every tool's arguments and one example output, keyless/free/read-only, no script, no external asset |
+| `GET /.well-known/mcp.json` | **v14** the MCP server card (alias `GET /.well-known/mcp/server-card.json`): name, description, `url`/`endpoint`, `transport: "streamable-http"`, protocol versions, `auth: {type: "none", required: false}`, `read_only: true`, the five tools with their schemas, the repo, the units. Static, CORS `*`, 300s cache |
 | `GET /model/<slug>` | v11 alias of `/m/<slug>`: one model's price per venue and its daily history (chart + table from the stored snapshots) |
-| `GET /sitemap.xml` | sitemap: home, /stats, /changes, /calculator, /mcp, /llms.txt and every /m/<slug>, absolute URLs from the request origin, lastmod = today (v6/v8/v10/v11) |
+| `GET /sitemap.xml` | sitemap: home, /stats, /changes, /calculator, /cards, /mcp, /.well-known/mcp.json, /llms.txt and every /m/<slug>, absolute URLs from the request origin, lastmod = today (v6/v8/v10/v11/v14) |
+| `GET /api/daily-brief` | v15 the self-writing daily brief, computed only from the two latest stored snapshots (latest stored UTC day vs the previous stored day): `headline`, `text` (<= 250 chars, board link included), `counts` {changes, models, cut, raised, halved, doubled}, `by_venue`, `compared_sources`, `skipped`, `biggest` (slug, venue, field, old/new price, delta, pct, word, direction, halved/doubled), `day`, `prev_day`, `diff_checked:true`, `directions_from` (the old → new pair each direction word came from), `post` {text, headline, card_png, card_svg, board_url, checked, direction_words}; 5-minute cache, `?fresh=1` bypasses it; 503 + `unavailable:true` when no earlier stored day exists or the snapshots cannot be read (never zeros) |
+| `GET /card/brief.svg`, `GET /card/brief.png` | v15 the daily-brief stat card (alias: daily-brief, daily-card): the day's price-change count, cut vs raised, halved/doubled counts, the changes by venue (a stacked bar + counts), and the single biggest move with the old → new pair its direction word came from; an unavailable brief draws "no data yet", never a 0 |
 | `GET /llms.txt` | plain-text description of the board, all endpoints, units, the blend and attribution |
 
 ### Scheduled job (v8)
@@ -723,6 +930,11 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   AntSeed trend by stored day, per-model sparkline series, Surplus market aggregates,
   `surplusSpotStats`, `cacheSavings`, and `inferenceStats` (what `/api/stats`, `/stats` and the
   cards read).
+- `worker/brief.js` — v15 the daily brief (pure): `moveDirection`, `moveWord` (the strongest word a
+  move's own old → new pair supports), `briefChanges`, `briefHeadline`, `briefText`, `dailyBrief`,
+  `checkTextAgainstBrief`, `snapshotGaps` / `briefGaps` (the gap count on one snapshot and against
+  the previous stored day), `fmtPrice`, `snapshotPairs`, `BRIEF_TEXT_MAX` (250), `BRIEF_TOP_MOVERS`
+  (5), `BRIEF_BLEND`, `BRIEF_BOARD_URL`, `BRIEF_CACHE_SECONDS` (300).
 - `worker/charts.js` — pure server-rendered SVG: gap histogram, source-wins bars, AntSeed seller
   bars, DIEM staked line, shields-style badge SVG (`badgeSvg`), `modelBadge`, `siteBadge`,
   `badgeSnippets`.
@@ -746,14 +958,28 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   $0.4423, lowest $0.0004, DIEM staked 29,594.36, one index day stored).
 - `worker/mcp.js` — v11 the MCP endpoint: the JSON-RPC 2.0 envelope (single message and batch,
   notifications, -32700/-32600/-32601/-32602/-32603 errors), the 5-tool catalogue with JSON Schema
-  `inputSchema` each, `mcpDescription` (GET /mcp JSON) and `mcpDescriptionHtml` (browser page).
+  `inputSchema` each, `mcpDescription` (GET /mcp JSON) and `mcpDescriptionHtml` (the v14 install
+  page: config blocks per client, curl initialize + tools/call with real results, every tool's
+  arguments from its own `inputSchema` via `toolArgsLine` and one example output via
+  `exampleExcerpt`); v14 also `mcpServerCard` (/.well-known/mcp.json), `mcpServerManifest`
+  (server.json) and the attribution helpers `mcpCallNames`, `mcpMethodCounts`, `mcpClientName`.
+- `server.json` — v14 the repo-level MCP registry manifest (official schema,
+  `io.github.automato-live/price-board`, a `remotes` entry for the hosted streamable-HTTP URL),
+  generated by `mcpServerManifest()` and asserted equal to it in the tests.
+- `worker/chart.js` — v13 the embeddable chart layer (pure, no D1, no network): `parseDays` (integer
+  only, clamped 1..90, default 14), `parseTheme`, `dayWindow`, `gapSeries` and `changesSeries`
+  (one point per UTC day, missing/null days stay null), `gapChartSvg`, `changesChartSvg`,
+  `unavailableChartSvg` (the grey "no data yet" panel), `chartSnippets`, `EMBED_ITEMS` and
+  `embedGalleryHtml` (the /cards#embed gallery), `CHART_ATTR` (`app-runway.automato.workers.dev`).
 - `worker/usage.js` — v12 the traffic measurement's pure parts: the 14-day window, `normalizePath`
   (page/api/mcp/card/badge/feed/llms/sitemap/tool/other, unknown paths collapsed), `refererHost`
   (host only), `uaClass` (preview/bot/agent/browser/none/other) and `summarizeUsage` (the
   `/api/usage` payload: per-day counts with `recorded`, totals, top paths, referer hosts, MCP tool
   calls).
 - `worker/index.js` — fetch handlers, upstream reads (5 RPC DIEM chain), D1 (`snapshots` +
-  `price_index` + `diem_last` + `cron_runs` + v12 `request_log`), routes (the card route hands `{ ...stats, index }` from one
+  `price_index` + `diem_last` + `cron_runs` + v12 `request_log` + v13 `daily_changes`), v13 routes
+  `/chart/gap.svg` and `/chart/changes.svg` (read-only: D1 only, 200 image/svg+xml, 5-min cache,
+  `storeDailyChanges` called from `storeDailySnapshot`), routes (the card route hands `{ ...stats, index }` from one
   `statsFor` read to `statCardSvg`/`statCardPng`, so `/card/index.*` and `/api/stats` show the same
   index row), the `scheduled()` daily cron job (v8), the `model_price` tool, and v11: `handleMcpPost`
   and the `MCP_RUNNERS` tool bodies (`get_model_price`, `cheapest_models`, `price_changes`,
@@ -783,10 +1009,26 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   every PNG inflated with Node's zlib, plus `/stats`, both badge routes, the extended `/api/stats`
   fields, the model-page badge snippets, the daily DIEM snapshot fill-in and honest failed reads,
   the v6 daily index, movers, sitemap, and the index card rendering today's row instead of its
-  empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (56), plus v8: /api/health.cron, scheduled() writing the day snapshot + index row and recording cron_runs, a failed run recorded ok:0, /changes and ?date=, the no-change and unavailable cases, and the spot_ok regression, plus v9: the per-row freshness fields on /api/prices and /api/stats, the matched split counts, and a stale Surplus spot read flagging its row with its age (never hidden, never a bare "stale") (58).
+  empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (56), plus v8: /api/health.cron, scheduled() writing the day snapshot + index row and recording cron_runs, a failed run recorded ok:0, /changes and ?date=, the no-change and unavailable cases, and the spot_ok regression, plus v9: the per-row freshness fields on /api/prices and /api/stats, the matched split counts, and a stale Surplus spot read flagging its row with its age (never hidden, never a bare "stale") (58), plus v10/v11/v12 (60), the v13 chart routes, `daily_changes` and `/cards#embed` (66), and v14: the install page, the server card + alias, the manifest, and per-tool/method/client attribution (66).
 - `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states, and v9: the matched card showing the split when the read carries it (12).
-- `test/mcp.test.mjs` — v11 the MCP endpoint end to end through the worker: initialize (negotiated version, serverInfo, capabilities {tools:{}}), notifications/initialized 202 with no body, tools/list (5 tools, JSON Schema inputSchema), tools/call for each tool (get_model_price incl. slug/name/id resolution and an unknown model as isError:true "no model found", cheapest_models n/max_price/modality, price_changes with today/yesterday/no-changes/un-stored-day/bad date, price_index, diem counts-only + a failed DIEM read as unavailable null), an unknown tool, -32601 unknown method, -32602 bad params, -32700 bad JSON, -32600 empty batch, a batch answering ids in order with notifications dropped, GET /mcp JSON and HTML, OPTIONS CORS, and the links from the board header, /stats nav, llms.txt, sitemap and the 404 list; plus /model/<slug> with its daily history table (17).
-- `test/usage.test.mjs` — v12 `/api/usage`: the pure helpers (14-day window, path grouping with card and badge apart and unknown paths collapsing, referer host only, UA class, the summary's recorded/totals/embed rules) and the worker through a fake D1: a request counted into `request_log` after the response via `ctx.waitUntil` (one upserted row, hits accumulate), card/badge hits with the referer host kept and its path not, MCP tool calls per name, a failed DB write never changing a response or a status code, a failed read as 503 unavailable (no days array), the 10-minute cache and `?fresh=1`, OPTIONS not counted, and the links from llms.txt, the 404 list and the board API list (13).
+- `test/mcp.test.mjs` — v11 the MCP endpoint end to end through the worker: initialize (negotiated version, serverInfo, capabilities {tools:{}}), notifications/initialized 202 with no body, tools/list (5 tools, JSON Schema inputSchema), tools/call for each tool (get_model_price incl. slug/name/id resolution and an unknown model as isError:true "no model found", cheapest_models n/max_price/modality, price_changes with today/yesterday/no-changes/un-stored-day/bad date, price_index, diem counts-only + a failed DIEM read as unavailable null), an unknown tool, -32601 unknown method, -32602 bad params, -32700 bad JSON, -32600 empty batch, a batch answering ids in order with notifications dropped, GET /mcp JSON and HTML, OPTIONS CORS, and the links from the board header, /stats nav, llms.txt, sitemap and the 404 list; plus /model/<slug> with its daily history table (17); v14: `mcpCallNames`/`mcpMethodCounts`/`mcpClientName`/`exampleExcerpt`, the install page (configs, curl, tool args, real example outputs, escaped and balanced), JSON still served for every other Accept, a failed read shown as unavailable, the server card + alias, the manifest matching `server.json`, and the links from llms.txt, /api/health.mcp, the 404 list, sitemap and the board page (25).
+- `test/usage.test.mjs` — v12 `/api/usage`: the pure helpers (14-day window, path grouping with card and badge apart and unknown paths collapsing, referer host only, UA class, the summary's recorded/totals/embed rules) and the worker through a fake D1: a request counted into `request_log` after the response via `ctx.waitUntil` (one upserted row, hits accumulate), card/badge hits with the referer host kept and its path not, MCP tool calls per name, a failed DB write never changing a response or a status code, a failed read as 503 unavailable (no days array), the 10-minute cache and `?fresh=1`, OPTIONS not counted, and the links from llms.txt, the 404 list and the board API list (13); v14: `mcp_methods` and `mcp_clients` in the summary, attribution rows never counted as requests, per-tool/method/client rows written by the worker (batch included, bad names as `invalid`, a probe method as `other`, a client name reduced to a safe label), and a failed write leaving the MCP response intact (19).
+- `test/brief.test.mjs` — v15 (26) the daily brief: the direction logic (0.45 → 0.225
+  says cut/halved and never raised, 0.225 → 0.45 raised/doubled, exactly half and exactly double, a
+  small move is neither, equal prices are not a change, a missing side is skipped), `briefChanges`
+  (one-day-only models and absent sources skipped, a null side skips only that field), the headline
+  and text builder (<= 250 chars, numbers match the diff, the no-change and long-slug cases),
+  `checkTextAgainstBrief` (a wrong direction word or an invented $ price is refused), and the worker
+  through a fake D1: the route's payload and headers, the 5-minute cache and `?fresh=1`, a new
+  stored day not served the old brief, one stored day and an unreadable table both 503
+  `unavailable:true` (never zeros), the `post` block, `daily_brief_post` claiming once per day,
+  the brief card (SVG + PNG + the honest empty state, aliases, the long-slug fit), `moveWord`
+  (the strongest word a move's own pair supports), `top_movers` (capped, sorted, every word backed
+  by its pair), `snapshotGaps` / `briefGaps` (two priced sources needed, a $0 offer and a free row
+  never make a gap, no rows is null not 0, a real 0 when a snapshot was read and had no gap) and
+  the card's gap line (drawn with its median, absent when the gap was not measured).
+- `test/chart.test.mjs` — v13 (15) the embeddable charts: the pure series/chart/escape/query helpers and
+  both worker routes.
 - `test/smoke.mjs` — boots the worker against stubbed upstreams + in-memory D1 and checks every
   route answers 200 and the v2/v3/v4/v5 markers are in the bodies (SVG chart, Atom entries, alerts,
   DIEM last-good on RPC failure, free rows split, stats, every stat card, a failed card never 0,
@@ -794,10 +1036,13 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   v6 markers: one `price_index` row per day, the index history + delta, `/api/movers`, `/sitemap.xml`,
   `/stats` with the index panel and the movers section, `/card/index.svg` + `.png` rendering today's
   index row with its source wins and delta, `llms.txt` documenting the index fields + `/api/movers`
-  + `/sitemap.xml`, and the 404 endpoint list naming both). `npm run smoke`.
+  + `/sitemap.xml`, and the 404 endpoint list naming both); the v14 block covers the install page
+  (configs, curl, per-tool panels, no script, no external asset), JSON still served for other
+  Accepts, the server card + alias, `server.json`, and per-tool/method/client attribution read back
+  from `/api/usage` with attribution rows never counted as requests. `npm run smoke`.
 
 ```
-npm test        # lib + stats + draw + worker + page + calculator + mcp + usage
+npm test        # lib + stats + draw + worker + page + calculator + mcp + usage + chart
 npm run smoke   # every route end to end (SVG and PNG cards, zlib decode)
 npm run card -- gaps public/card.png   # offline PNG card from tools/fixture.json
 ```

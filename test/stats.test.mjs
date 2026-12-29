@@ -772,15 +772,16 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
   const xml = sitemapXml({ origin: 'https://board.example/', day: '2026-12-28', slugs: ['model-a', 'model-b', 'model-a', 'a&b'] });
   assert.ok(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
   assert.ok(xml.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">') && xml.trimEnd().endsWith('</urlset>'));
-  for (const loc of ['https://board.example/', 'https://board.example/stats', 'https://board.example/changes', 'https://board.example/calculator', 'https://board.example/mcp', 'https://board.example/llms.txt', 'https://board.example/m/model-a', 'https://board.example/m/model-b', 'https://board.example/m/a%26b']) {
+  for (const loc of ['https://board.example/', 'https://board.example/stats', 'https://board.example/changes', 'https://board.example/calculator', 'https://board.example/cards', 'https://board.example/mcp', 'https://board.example/.well-known/mcp.json', 'https://board.example/llms.txt', 'https://board.example/m/model-a', 'https://board.example/m/model-b', 'https://board.example/m/a%26b']) {
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
   }
-  assert.equal((xml.match(/<loc>/g) || []).length, 9, 'duplicate slugs listed once');
-  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 9, 'every url lastmod today');
+  assert.ok(xml.includes('<loc>https://board.example/api/daily-brief</loc>'), 'the daily brief is listed (v15)');
+  assert.equal((xml.match(/<loc>/g) || []).length, 12, 'duplicate slugs listed once; the MCP server card and the daily brief are listed too');
+  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 12, 'every url lastmod today');
   assert.ok(!xml.includes('https://board.example//'), 'no double slash');
   // no slugs: still home, stats, changes, calculator and llms.txt
   const bare = sitemapXml({ origin: 'https://board.example', day: '2026-12-28', slugs: [] });
-  assert.equal((bare.match(/<loc>/g) || []).length, 6);
+  assert.equal((bare.match(/<loc>/g) || []).length, 9, 'home, /stats, /changes, /calculator, /api/daily-brief, /cards, /mcp, the server card and /llms.txt');
   // default day is today's UTC date
   const today = new Date().toISOString().slice(0, 10);
   assert.ok(sitemapXml({ origin: 'https://board.example' }).includes(`<lastmod>${today}</lastmod>`));

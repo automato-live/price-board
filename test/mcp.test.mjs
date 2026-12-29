@@ -609,7 +609,8 @@ await test('v11: GET /mcp describes the endpoint and its tools; HTML for a brows
   assert.equal(h.res.status, 200);
   assert.ok(h.res.headers.get('content-type').includes('text/html'));
   assert.ok(h.text.startsWith('<!doctype html>'));
-  assert.ok(h.text.includes('MCP for agents'));
+  // v14: GET /mcp with Accept: text/html is the install page
+  assert.ok(h.text.includes('Put the price board in your agent'), 'the install page headline');
   for (const t of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']) {
     assert.ok(h.text.includes(t), `the page names ${t}`);
   }
@@ -674,6 +675,248 @@ await test('v11: /model/<slug> is the model page, with its price per venue and a
   const nf = await get(worker, env, '/model/no-such-model');
   assert.equal(nf.res.status, 404);
   assert.ok(nf.text.includes('No model matches'));
+});
+
+// ── v14: the install page, the server card, the registry manifest, the attribution helpers ──
+
+await test('v14: mcpCallNames / mcpMethodCounts / mcpClientName attribute a body without ever throwing', async () => {
+  const { mcpCallNames, mcpMethodCounts, mcpClientName } = await import('../worker/mcp.js');
+  // tools/call names, in order; a bad or non-string name is 'invalid', a batch counts each message
+  assert.deepEqual(mcpCallNames({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'diem', arguments: {} } }), ['diem']);
+  assert.deepEqual(mcpCallNames([
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_model_price' } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'not_a_tool' } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 42 } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: {} },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: '  diem  ' } },
+  ]), ['get_model_price', 'invalid', 'invalid', 'invalid', 'diem'], 'bad/missing names are invalid, a padded name is trimmed');
+  // not JSON-RPC 2.0: it can never reach a runner, so it is not a tool call at all
+  assert.deepEqual(mcpCallNames({ jsonrpc: '1.0', id: 1, method: 'tools/call', params: { name: 'diem' } }), []);
+  assert.deepEqual(mcpCallNames('{"jsonrpc":'), [], 'malformed JSON: no names, no throw');
+  assert.deepEqual(mcpCallNames(null), []);
+  assert.deepEqual(mcpCallNames(''), []);
+  // methods: the five this server speaks keep their name, everything else is 'other'
+  assert.deepEqual(mcpMethodCounts([
+    { jsonrpc: '2.0', id: 1, method: 'initialize' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'diem' } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'diem' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 5, method: 'resources/list' },
+    { jsonrpc: '2.0', id: 6, method: 123 },
+  ]), { initialize: 1, 'tools/list': 1, 'tools/call': 2, 'notifications/initialized': 1, other: 2 });
+  assert.deepEqual(mcpMethodCounts('nope'), {});
+  // the client name is lowercased and reduced to a safe short label
+  assert.equal(mcpClientName({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'Claude Desktop' } } }), 'claude-desktop');
+  assert.equal(mcpClientName({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: '  A/B;C!!  ' } } }), 'a-b-c');
+  assert.equal(mcpClientName({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }), '', 'no name: empty, never invented');
+  assert.equal(mcpClientName({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'x'.repeat(200) } } }).length, 40, 'bounded');
+  assert.equal(mcpClientName({ jsonrpc: '2.0', id: 1, method: 'tools/list' }), '');
+  assert.equal(mcpClientName('{'), '');
+});
+
+await test('v14: exampleExcerpt keeps the shape a developer needs, and a tool error payload whole', async () => {
+  const { exampleExcerpt } = await import('../worker/mcp.js');
+  const g = exampleExcerpt('get_model_price', {
+    fetched_at: '2026-12-29T00:00:00Z', found: true, blend_basis: 'b', note: 'long note', sources: { a: 1 }, errors: {},
+    model: { slug: 's', name: 'N', matched: true, venice: { input: 1, output: 2 }, openrouter: null, antseed: null, surplus: null, cheapest: { source: 'venice' }, priciest: { source: 'venice' }, gap_pct: null, context: 1000 },
+    freshness: { matched_at: 't', oldest_source: 'venice', oldest_source_age_at_match: 0, matched_all_fresh: true, stale_sources: [], extra: 1 },
+  });
+  assert.equal(g.fetched_at, '2026-12-29T00:00:00Z');
+  assert.equal(g.model.venice.input, 1);
+  assert.equal(g.model.context, undefined, 'the excerpt is trimmed to what the page shows');
+  assert.equal(g.freshness.matched_at, 't');
+  assert.equal(g.freshness.stale_sources, undefined);
+  // an error payload is kept whole: it IS the shape of an error
+  assert.deepEqual(exampleExcerpt('diem', { error: 'unknown tool "x"', found: false, tools: ['diem'] }), { error: 'unknown tool "x"', found: false, tools: ['diem'] });
+  // price_index carries up to 60 days of history: the excerpt shows today, yesterday and the delta
+  const pi = exampleExcerpt('price_index', {
+    fetched_at: 't', day: '2026-12-29', days: 60, from_day: 'x', to_day: 'y', gap_source: 'live', spot_ok: true,
+    today: { day: '2026-12-29', median_gap_pct: 70, matched: 141, matched_all_fresh: 141, free_rows: 50, source_wins: { venice: 1 }, cheapest_blend_usd: 0.0001, median_cheapest_usd: 0.04, diem_staked: 29594, spot_ok: true, partial: false, note: 'x', matched_split_from: 'live read' },
+    yesterday: null, delta: { median_gap_pct: -1 }, history: new Array(60).fill({ day: 'd' }), note: 'long',
+  });
+  assert.equal(pi.today.median_gap_pct, 70);
+  assert.equal(pi.today.matched_split_from, undefined);
+  assert.equal(pi.history, undefined, 'no 60-day history in the excerpt');
+  assert.equal(pi.yesterday, null, 'a missing yesterday stays null, never a fake row');
+  // an unknown tool name passes the payload through untouched (never a crash)
+  assert.deepEqual(exampleExcerpt('nope', { a: 1 }), { a: 1 });
+});
+
+await test('v14: GET /mcp with Accept: text/html is the install page — configs, curl, tools, examples', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const h = await get(worker, env, '/mcp', { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' });
+  assert.equal(h.res.status, 200);
+  assert.ok(h.res.headers.get('content-type').includes('text/html'));
+  // the page is HTML-escaped; decode the entities the copy-paste blocks carry so the snippets read
+  // exactly as a developer would paste them
+  const t = h.text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  assert.ok(/<pre>[\s\S]*<\/pre>/.test(h.text), 'the page carries <pre> blocks');
+  assert.ok(!/<pre>[^<]*<(?!\/pre)/.test(h.text), 'no raw < inside a <pre> block');
+  // the three config blocks the task names, with the live endpoint in them
+  assert.ok(t.includes('npx -y mcp-remote https://app-price-board.example/mcp'), 'the mcp-remote bridge command');
+  assert.ok(t.includes('claude mcp add --transport http inference-price-board https://app-price-board.example/mcp'), 'the Claude Code one-liner');
+  assert.ok(t.includes('"command": "npx"') && t.includes('"-y"') && t.includes('"mcp-remote"'), 'the Claude Desktop JSON config');
+  assert.ok(t.includes('"mcpServers"') && t.includes('"inference-price-board"'), 'the mcpServers entry');
+  assert.ok(t.includes('"type": "http"') && t.includes('"url": "https://app-price-board.example/mcp"'), 'the Cursor / VS Code / Windsurf http entry');
+  assert.ok(t.includes('Cursor / VS Code / Windsurf'), 'the client group is named');
+  assert.ok(t.includes('Claude Desktop / Claude Code'), 'the Claude group is named');
+  // a raw curl initialize + tools/call, each with a response
+  assert.ok(t.includes('curl -s https://app-price-board.example/mcp'), 'a curl example to the endpoint');
+  assert.ok(t.includes('"method":"initialize"'), 'the curl initialize message');
+  assert.ok(t.includes('"method":"tools/call"'), 'the curl tools/call message');
+  assert.ok(t.includes('"serverInfo"'), 'the initialize response');
+  assert.ok(t.includes('"content"') && t.includes('"type": "text"'), 'the tools/call response is MCP content');
+  // keyless / free / read-only is said plainly
+  assert.ok(t.includes('keyless') && t.includes('free') && t.includes('read-only'), 'keyless, free, read-only');
+  // every tool, its arguments and one example output
+  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']) {
+    assert.ok(t.includes(`>${name}</h2>`), `the page has a panel for ${name}`);
+  }
+  assert.ok(t.includes('Arguments:'), 'each tool lists its arguments');
+  assert.ok(t.includes('Example output'), 'each tool shows an example output');
+  assert.ok(t.includes('model: string · slug: string · one of: model | slug'), 'get_model_price arguments are readable, with the anyOf as one-of');
+  assert.ok(t.includes('n: integer, default 10, 1..50'), 'cheapest_models arguments come from its schema');
+  assert.ok(t.includes('no arguments'), 'a tool with no arguments says so');
+  // links to the docs and the board
+  assert.ok(t.includes('href="/llms.txt"'), 'links /llms.txt');
+  assert.ok(t.includes('href="https://app-price-board.example/"'), 'links the board');
+  assert.ok(t.includes('/.well-known/mcp.json'), 'names the server card');
+  // self-contained and phone-shaped
+  assert.ok(!/src="https?:/.test(t), 'no external asset');
+  assert.ok(!/<script/i.test(t), 'no script needed');
+  assert.ok(t.includes('name="viewport" content="width=device-width, initial-scale=1"'), 'a phone viewport');
+  assert.ok(t.includes('--bg:#0e1116'), 'dark-mode friendly colours');
+  for (const tag of ['div', 'p', 'h1', 'h2', 'pre', 'footer', 'a']) {
+    const open = (t.match(new RegExp('<' + tag + '[ >]', 'g')) || []).length;
+    const close = (t.match(new RegExp('</' + tag + '>', 'g')) || []).length;
+    assert.equal(open, close, `install page ${tag} tags balance`);
+  }
+});
+
+await test('v14: GET /mcp keeps JSON for every non-browser Accept, and POST JSON-RPC is untouched', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  for (const accept of ['', 'application/json', 'application/json, text/event-stream', '*/*', 'text/html;q=0.5, application/json;q=0.9', 'application/json, text/html']) {
+    const r = await get(worker, env, '/mcp', accept ? { accept } : {});
+    assert.equal(r.res.status, 200);
+    assert.ok(r.res.headers.get('content-type').includes('application/json'), `${JSON.stringify(accept)} gets JSON`);
+    assert.equal(r.json.endpoint, 'https://app-price-board.example/mcp');
+  }
+  // a browser that explicitly prefers HTML over JSON still gets HTML
+  const html = await get(worker, env, '/mcp', { accept: 'text/html;q=1.0, application/json;q=0.2' });
+  assert.ok(html.res.headers.get('content-type').includes('text/html'));
+  // POST is unchanged: still JSON-RPC, still 200/202/400
+  const init = await post(worker, env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+  assert.equal(init.res.status, 200);
+  assert.equal(init.json.result.serverInfo.name, 'inference-price-board');
+  const note = await post(worker, env, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(note.res.status, 202);
+  const bad = await post(worker, env, '{"jsonrpc":');
+  assert.equal(bad.res.status, 400);
+});
+
+await test('v14: GET /mcp HTML survives an upstream read that fails: the page says unavailable, never a fake number', async () => {
+  stubFetch({ diemFail: true, surplusMarketsFail: true });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const h = await get(worker, env, '/mcp', { accept: 'text/html' });
+  assert.equal(h.res.status, 200);
+  assert.ok(h.text.includes('Put the price board in your agent'));
+  // the diem excerpt says unavailable true with nulls, not 0 (the page escapes quotes inside <pre>)
+  const decoded = h.text.replace(/&quot;/g, '"');
+  assert.ok(decoded.includes('"unavailable": true'), 'a failed read is shown as unavailable');
+  assert.ok(decoded.includes('"staked": null'), 'a failed read is null, never 0');
+  assert.ok(!h.text.includes('NaN'));
+  assert.ok(!h.text.includes('undefined'));
+});
+
+await test('v14: the server card at /.well-known/mcp.json and its alias describes the remote server', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  for (const path of ['/.well-known/mcp.json', '/.well-known/mcp/server-card.json']) {
+    const r = await get(worker, env, path);
+    assert.equal(r.res.status, 200, `${path} 200`);
+    assert.ok(r.res.headers.get('content-type').includes('application/json'));
+    assert.equal(r.res.headers.get('access-control-allow-origin'), '*');
+    const c = r.json;
+    assert.equal(c.name, 'inference-price-board');
+    assert.ok(c.description.length > 40 && c.description.includes('1M tokens'), 'a real description');
+    assert.equal(c.url, 'https://app-price-board.example/mcp', 'the endpoint url from the request origin');
+    assert.equal(c.endpoint, 'https://app-price-board.example/mcp');
+    assert.equal(c.transport, 'streamable-http');
+    assert.equal(c.protocolVersion, '2025-06-18');
+    assert.deepEqual(c.auth, { type: 'none', required: false }, 'no auth');
+    assert.equal(c.authentication, 'none');
+    assert.equal(c.read_only, true);
+    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']);
+    assert.ok(c.tools.every((t) => t.description && t.inputSchema && t.inputSchema.type === 'object'), 'every tool has its schema');
+    assert.equal(c.homepage, 'https://app-price-board.example/');
+    assert.equal(c.docs, 'https://app-price-board.example/llms.txt');
+    assert.equal(c.install, 'https://app-price-board.example/mcp');
+    assert.ok(c.source.includes('github.com/automato-live/price-board'));
+    assert.ok(!('secrets' in c) && !('token' in c) && !/api[_-]?key/i.test(JSON.stringify(c)), 'no secret or key field');
+  }
+  // OPTIONS is CORS; a write method is 405
+  const opt = await worker.fetch(new Request('https://app-price-board.example/.well-known/mcp.json', { method: 'OPTIONS' }), env, {});
+  assert.equal(opt.status, 204);
+  assert.equal(opt.headers.get('access-control-allow-origin'), '*');
+  const put = await worker.fetch(new Request('https://app-price-board.example/.well-known/mcp.json', { method: 'PUT' }), env, {});
+  assert.equal(put.status, 405);
+  // the card is static: it does not need the board read to succeed
+  stubFetch({ veniceFail: true });
+  const worker2 = await freshWorker();
+  const c2 = await get(worker2, { DB: fakeD1() }, '/.well-known/mcp.json');
+  assert.equal(c2.res.status, 200);
+  assert.equal(c2.json.name, 'inference-price-board');
+});
+
+await test('v14: the repo-level server.json manifest matches mcpServerManifest() and the registry schema shape', async () => {
+  const { mcpServerManifest } = await import('../worker/mcp.js');
+  const { readFileSync } = await import('node:fs');
+  const file = JSON.parse(readFileSync(new URL('../server.json', import.meta.url), 'utf8'));
+  const built = mcpServerManifest('https://app-runway.automato.workers.dev');
+  assert.deepEqual(file, built, 'server.json is what the code generates');
+  assert.equal(file.name, 'io.github.automato-live/price-board');
+  assert.ok(file.description.length > 30);
+  assert.equal(file.version, '1.0.0');
+  assert.ok(file.$schema.includes('modelcontextprotocol.io') && file.$schema.endsWith('server.schema.json'));
+  assert.equal(file.repository.url, 'https://github.com/automato-live/price-board');
+  assert.equal(file.repository.source, 'github');
+  assert.ok(Array.isArray(file.remotes) && file.remotes.length === 1);
+  assert.deepEqual(file.remotes[0], { type: 'streamable-http', url: 'https://app-runway.automato.workers.dev/mcp' });
+  assert.equal(file.websiteUrl, 'https://app-runway.automato.workers.dev/');
+});
+
+await test('v14: the install page, the server card and the manifest are named in llms.txt, /api/health, the 404 list, sitemap and the board page', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const llms = await get(worker, env, '/llms.txt');
+  for (const s of ['/.well-known/mcp.json', '/.well-known/mcp/server-card.json', 'server.json', 'io.github.automato-live/price-board', 'Keyless, free, read-only', 'HTML install page', 'mcp_methods', 'mcp_clients', "counted as 'invalid'"]) {
+    assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
+  }
+  const health = await get(worker, env, '/api/health');
+  assert.equal(health.res.status, 200);
+  assert.equal(health.json.mcp.endpoint, 'https://app-price-board.example/mcp');
+  assert.equal(health.json.mcp.server_card, 'https://app-price-board.example/.well-known/mcp.json');
+  assert.equal(health.json.mcp.server_card_alias, 'https://app-price-board.example/.well-known/mcp/server-card.json');
+  assert.equal(health.json.mcp.no_key, true);
+  assert.deepEqual(health.json.mcp.tools, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']);
+  const nf = await get(worker, env, '/api/nope');
+  assert.ok(nf.json.endpoints.includes('/.well-known/mcp.json'), 'the 404 endpoint list names the server card');
+  assert.ok(nf.json.endpoints.includes('/.well-known/mcp/server-card.json'), 'and its alias');
+  const sm = await get(worker, env, '/sitemap.xml');
+  assert.ok(sm.text.includes('<loc>https://app-price-board.example/.well-known/mcp.json</loc>'), 'sitemap lists the server card');
+  const { readFileSync } = await import('node:fs');
+  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.ok(boardHtml.includes('/.well-known/mcp.json'), 'the board API list names the server card');
+  assert.ok(boardHtml.includes('install page'), 'the board API list says /mcp is the install page');
 });
 
 console.log(`\n${passed} mcp tests passed${process.exitCode ? ' (with failures)' : ''}`);

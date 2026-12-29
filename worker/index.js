@@ -47,6 +47,7 @@ import {
 import {
   MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
   mcpHandleBody, mcpDescription, mcpDescriptionHtml, toolContent, toolError,
+  mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerManifest, exampleExcerpt,
 } from './mcp.js';
 import { changesPageHtml } from './changes-page.js';
 import {
@@ -56,12 +57,16 @@ import {
 } from './stats.js';
 import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
+import {
+  parseDays, parseTheme, gapSeries, changesSeries, gapChartSvg, changesChartSvg, unavailableChartSvg,
+} from './chart.js';
 import { statsPageHtml } from './stats-page.js';
 import { calculatorPageHtml } from './calculator.js';
 import {
   USAGE_WINDOW_DAYS, USAGE_CACHE_SECONDS,
   usageDayWindow, normalizePath, refererHost, uaClass, summarizeUsage,
 } from './usage.js';
+import { dailyBrief, checkTextAgainstBrief, BRIEF_CACHE_SECONDS, BRIEF_TEXT_MAX, BRIEF_BOARD_URL } from './brief.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -822,7 +827,103 @@ async function storeDailySnapshot(env, board) {
   } catch (e) {
     out.index = { stored: false, day: utcDay(), reason: String(e?.message ?? e).slice(0, 120) };
   }
+  // v13: the day's price-change count, stored once per UTC day beside the snapshot (feeds /chart/changes.svg)
+  try {
+    out.changes = await storeDailyChanges(env, board, utcDay());
+  } catch (e) {
+    out.changes = { stored: false, day: utcDay(), reason: String(e?.message ?? e).slice(0, 120) };
+  }
   return out;
+}
+
+// ── v13: one row per UTC day of the number of price changes (D1 table daily_changes) ──
+// Written by the same job as the snapshot, once per UTC day, so /chart/changes.svg has an exact
+// count per day. A day with no earlier stored day to compare against (or no source on both days)
+// stores NULL, never 0: the chart draws it as unavailable, not as a day with no changes.
+const DAILY_CHANGES_DDL = 'CREATE TABLE IF NOT EXISTS daily_changes (day TEXT PRIMARY KEY, changes INTEGER, models INTEGER, rose INTEGER, cut INTEGER, against_day TEXT, created_at TEXT NOT NULL)';
+const dailyChangesReady = new WeakSet();
+
+async function ensureDailyChanges(env) {
+  if (!env?.DB) return false;
+  if (dailyChangesReady.has(env)) return true;
+  try {
+    await env.DB.prepare(DAILY_CHANGES_DDL).run();
+    dailyChangesReady.add(env);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const changesRow = (r) => ({
+  day: r?.day ?? null,
+  changes: r?.changes === null || r?.changes === undefined ? null : Number(r.changes),
+  models: r?.models === null || r?.models === undefined ? null : Number(r.models),
+  rose: r?.rose === null || r?.rose === undefined ? null : Number(r.rose),
+  cut: r?.cut === null || r?.cut === undefined ? null : Number(r.cut),
+  against_day: r?.against_day ?? null,
+});
+
+/** Stored daily change counts, newest first, at most `limit` days. [] on any failure (never a throw). */
+async function loadDailyChanges(env, limit = 90) {
+  if (!env?.DB) return [];
+  try {
+    await ensureDailyChanges(env);
+    const r = await env.DB.prepare('SELECT day, changes, models, rose, cut, against_day FROM daily_changes ORDER BY day DESC LIMIT ?').bind(limit).all();
+    return (r?.results ?? []).map(changesRow).filter((x) => typeof x.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x.day));
+  } catch {
+    return [];
+  }
+}
+
+/** The exact change count of one UTC day: that day's snapshot diffed against the last earlier stored
+ *  snapshot (the same dayChanges() /changes, /api/changes and /feed.xml use). null when the day has
+ *  no earlier day to compare against or no source was read on both days — unavailable, never 0. */
+function dailyChangesRowFor(day, snaps, curSnap, rows = []) {
+  const earlier = (snaps ?? []).filter((s) => s && s.day && s.day < day);
+  const prev = earlier.length ? earlier[earlier.length - 1] : null;
+  const view = dayChanges({ day, prev, cur: curSnap, rows });
+  const anyCompared = Object.values(view.by_source ?? {}).some((s) => s.compared === true);
+  if (!prev || !anyCompared) return { day, changes: null, models: null, rose: null, cut: null, against_day: null };
+  return {
+    day,
+    changes: view.counts.changes,
+    models: view.counts.models,
+    rose: view.counts.rose,
+    cut: view.counts.cut,
+    against_day: prev.day ?? null,
+  };
+}
+
+/** Store the day's change count once (INSERT OR IGNORE on the day primary key), and fill in the
+ *  counts of earlier stored snapshot days that have no row yet (computed from those days' own
+ *  snapshots, so they are exact, not guesses). Never overwrites a stored day. Any failure returns
+ *  { stored:false, reason } and never breaks a route. */
+async function storeDailyChanges(env, board, day = utcDay()) {
+  if (!env?.DB) return { stored: false, day, reason: 'no database bound' };
+  if (!(await ensureDailyChanges(env))) return { stored: false, day, reason: 'database unavailable' };
+  try {
+    // one cheap SELECT per request: once the day has its row, nothing more to do
+    const existing = await env.DB.prepare('SELECT day FROM daily_changes WHERE day = ?').bind(day).first();
+    if (existing) return { stored: false, day, reason: 'already stored today' };
+    const snaps = await loadSnapshots(env, 60);
+    const cur = snaps.find((s) => s.day === day) ?? makeSnapshot(board, day);
+    const want = [dailyChangesRowFor(day, snaps, cur, board.rows ?? [])];
+    // backfill earlier stored days that have no row yet (oldest first so each has its predecessor):
+    // exact from those days' own snapshots, never a guess. INSERT OR IGNORE never overwrites a day.
+    for (const s of snaps) {
+      if (!s || !s.day || s.day >= day) continue;
+      want.push(dailyChangesRowFor(s.day, snaps, s, board.rows ?? []));
+    }
+    const stmt = 'INSERT OR IGNORE INTO daily_changes (day, changes, models, rose, cut, against_day, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)';
+    const at = nowIso();
+    const stmts = want.map((w) => env.DB.prepare(stmt).bind(w.day, w.changes, w.models, w.rose, w.cut, w.against_day, at));
+    if (typeof env.DB.batch === 'function') await env.DB.batch(stmts);
+    else for (const s of stmts) await s.run();
+    return { stored: true, day, ...want[0], backfilled: Math.max(0, want.length - 1) };
+  } catch (e) {
+    return { stored: false, day, reason: String(e?.message ?? e).slice(0, 120) };
+  }
 }
 
 // ── v12: the board's own traffic, aggregated in D1 table request_log ──
@@ -894,14 +995,15 @@ function flushUsage(env) {
 
 /** Count one request (or one MCP tool call) and schedule the flush off the response path. Never
  *  throws: every step is guarded, so instrumentation cannot change a response or a status code. */
-function recordHit(env, ctx, rec) {
+function recordHit(env, ctx, rec, count = 1) {
   try {
     if (!env?.DB || !rec || !rec.path) return;
+    const n = Number.isFinite(count) && count > 0 ? Math.round(count) : 1;
     const s = usageFor(env);
     const key = usageKey(rec);
     const cur = s.buf.get(key);
-    if (cur) cur.hits += 1;
-    else s.buf.set(key, { ...rec, hits: 1 });
+    if (cur) cur.hits += n;
+    else s.buf.set(key, { ...rec, hits: n });
     // a hit that arrives while a flush is already draining is picked up by that flush's next
     // round; if the flush finishes first, this chained flush writes what is left
     const p = flushUsage(env).then(() => (s.buf.size ? flushUsage(env) : undefined));
@@ -911,9 +1013,34 @@ function recordHit(env, ctx, rec) {
   } catch { /* never break the response */ }
 }
 
+/** v14: attribution for one POST /mcp body, read from the JSON-RPC messages themselves.
+ *  - each tools/call -> path_group 'mcp_tool', path = the tool name, or 'invalid' when the name is
+ *    missing, not a string, or not one of the board's 5 tools (never silently dropped)
+ *  - each message -> path_group 'mcp_method', path = the JSON-RPC method, or 'other'
+ *  - an initialize that names its client -> path_group 'mcp_client', path = that client label
+ *  These are attribution rows inside a POST /mcp, so they are NOT extra requests (like mcp_tool
+ *  rows they are left out of the request total and reported in their own /api/usage sections).
+ *  Every step is guarded: a malformed body attributes nothing and a failed write is silent. */
+function recordMcpAttribution(env, ctx, raw) {
+  try {
+    if (!env?.DB) return;
+    const day = utcDay();
+    const base = { day, referer_host: '', ua_class: '' };
+    for (const name of mcpCallNames(raw)) {
+      recordHit(env, ctx, { ...base, path_group: 'mcp_tool', path: String(name).slice(0, 60) });
+    }
+    for (const [method, n] of Object.entries(mcpMethodCounts(raw))) {
+      // one row per method with the count as its weight (a batch of 10 messages is 1 upsert, not 10)
+      recordHit(env, ctx, { ...base, path_group: 'mcp_method', path: String(method).slice(0, 40) }, n);
+    }
+    const client = mcpClientName(raw);
+    if (client) recordHit(env, ctx, { ...base, path_group: 'mcp_client', path: String(client).slice(0, 40) });
+  } catch { /* attribution never breaks a response */ }
+}
+
 /** /api/usage reads: the last 14 days by day, today's top paths and referer hosts, the 14-day
- *  referer hosts and the MCP tool call counts. Returns null when D1 cannot be read (the route
- *  then says unavailable — never a page of zeros). */
+ *  referer hosts and the MCP attribution counts (per tool, per JSON-RPC method, per client).
+ *  Returns null when D1 cannot be read (the route then says unavailable — never a page of zeros). */
 async function loadUsage(env, today) {
   if (!env?.DB) return null;
   try {
@@ -925,12 +1052,17 @@ async function loadUsage(env, today) {
     const refererTodayRows = await env.DB.prepare("SELECT referer_host, SUM(hits) AS hits FROM request_log WHERE day = ? AND referer_host <> '' GROUP BY referer_host ORDER BY SUM(hits) DESC LIMIT 20").bind(today).all();
     const refererRangeRows = await env.DB.prepare("SELECT referer_host, SUM(hits) AS hits FROM request_log WHERE day >= ? AND day <= ? AND referer_host <> '' GROUP BY referer_host ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
     const toolRows = await env.DB.prepare("SELECT path AS tool, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_tool' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
+    // v14: which JSON-RPC methods and which clients reached POST /mcp (same shape as toolRows)
+    const methodRows = await env.DB.prepare("SELECT path AS method, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_method' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
+    const clientRows = await env.DB.prepare("SELECT path AS client, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_client' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
     return {
       dayRows: dayRows?.results ?? [],
       pathRows: pathRows?.results ?? [],
       refererTodayRows: refererTodayRows?.results ?? [],
       refererRangeRows: refererRangeRows?.results ?? [],
       toolRows: toolRows?.results ?? [],
+      methodRows: methodRows?.results ?? [],
+      clientRows: clientRows?.results ?? [],
     };
   } catch {
     return null;
@@ -1060,6 +1192,59 @@ async function storeSnapshotOnce(env, board) {
   }
 }
 
+// v14: does this Accept header want the HTML install page? True when text/html is listed and
+// application/json is either absent or listed at a lower q-value. A browser's
+// "text/html,application/xhtml+xml,..." gets HTML; an MCP client's
+// "application/json, text/event-stream" (or curl's "*" accept-all) gets the JSON description.
+export function wantsHtml(accept) {
+  const parts = String(accept ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  let htmlQ = null;
+  let jsonQ = null;
+  for (const part of parts) {
+    const [type, ...rest] = part.split(';').map((s) => s.trim().toLowerCase());
+    let q = 1;
+    for (const r of rest) {
+      const m = /^q=([0-9.]+)$/.exec(r);
+      if (m) q = Number(m[1]);
+    }
+    if (type === 'text/html') htmlQ = Math.max(htmlQ ?? 0, q);
+    if (type === 'application/json') jsonQ = Math.max(jsonQ ?? 0, q);
+  }
+  if (htmlQ === null || htmlQ <= 0) return false;
+  // JSON wins a tie (a client that names application/json explicitly wants JSON, e.g. a browser
+  // fetch or an API client); HTML only when text/html is strictly preferred
+  return jsonQ === null || htmlQ > jsonQ;
+}
+
+/** GET /mcp as HTML: the install page, with one real excerpt per tool from the same board read the
+ *  JSON routes use (10-min cache). A read that fails leaves the excerpts null: the page then says
+ *  the live read was unavailable instead of inventing a number. Never throws: a page that cannot be
+ *  built falls back to the static install page. */
+async function mcpInstallPage(env, url) {
+  let examples = null;
+  let fetchedAt = null;
+  try {
+    const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+    await storeDailySnapshot(env, board);
+    fetchedAt = board.fetched_at ?? null;
+    const picked = {
+      get_model_price: await mcpToolGetModelPrice({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon' }, env, board),
+      cheapest_models: await mcpToolCheapestModels({ n: 3 }, env, board),
+      price_changes: await mcpToolPriceChanges({}, env, board),
+      price_index: await mcpToolPriceIndex({}, env, board),
+      diem: await mcpToolDiem({}, env, board),
+    };
+    examples = {};
+    for (const name of MCP_TOOL_NAMES) {
+      const out = picked[name];
+      examples[name] = exampleExcerpt(name, out && out.err ? { error: out.err, ...(out.extra ?? {}) } : (out?.ok ?? null));
+    }
+  } catch {
+    examples = null;
+  }
+  return mcpDescriptionHtml(url.origin, { examples, fetchedAt });
+}
+
 const json = (body, status = 200, extra = {}) =>
   new Response(JSON.stringify(body, null, 1), {
     status,
@@ -1152,6 +1337,116 @@ async function statsFor(env, board) {
     surplus_series: stats.surplus.trend.days,
     sparks: historySparks(snaps, board.rows, { days: 14 }),
   };
+}
+
+// ── v15: the daily brief (GET /api/daily-brief, /card/brief.svg|png) ──
+// Computed ONLY from the stored snapshots (D1 table `snapshots`), never from a live price read, so
+// the headline and the ready-to-post text can only say what the two stored days actually recorded.
+// Unlike loadSnapshots() — which returns [] on any failure because a page can still render — the
+// brief needs to tell "no snapshot stored" apart from "the snapshots could not be read": the
+// readers below return null on a failed D1 read, and the route answers 503 unavailable:true.
+const briefMem = new WeakMap(); // env -> { day, prevDay, at, data }
+
+/** Stored snapshots, oldest first, at most `limit` days, or null when D1 cannot be read at all.
+ *  An empty array means the table was read and holds no row (a real "no snapshot stored yet"). */
+async function readSnapshotsStrict(env, limit = 60) {
+  if (!env?.DB) return null;
+  try {
+    await ensureSnapshots(env);
+    const r = await env.DB.prepare('SELECT day, json FROM snapshots ORDER BY day DESC LIMIT ?').bind(limit).all();
+    if (!r || !Array.isArray(r.results)) return null;
+    return r.results.map((x) => { try { return JSON.parse(x.json); } catch { return null; } })
+      .filter((s) => s && typeof s.day === 'string')
+      .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+  } catch {
+    return null;
+  }
+}
+
+/** The two snapshots the brief compares: the latest stored day and the stored day before it.
+ *  { ok:true, cur, prev } or { ok:false, reason, cur?, prev? } — never a pair of zeros. */
+async function briefPair(env) {
+  const snaps = await readSnapshotsStrict(env, 60);
+  if (snaps === null) return { ok: false, reason: 'the stored snapshots could not be read from D1' };
+  if (snaps.length === 0) return { ok: false, reason: 'no snapshot is stored yet: the brief needs two stored UTC days to compare' };
+  const cur = snaps[snaps.length - 1];
+  const prev = snaps.length >= 2 ? snaps[snaps.length - 2] : null;
+  return { ok: true, cur, prev, days: snaps.map((s) => s.day) };
+}
+
+/** The brief for the stored snapshots, 5-minute cached per isolate (keyed by the two days it read,
+ *  so a new stored day is never served the old brief). ?fresh=1 bypasses the cache. Returns
+ *  { status, body } where status is 200 (a brief) or 503 (unavailable:true, never zeros). */
+async function briefFor(env, { fresh = false, origin = null } = {}) {
+  const now = Date.now();
+  const mem = briefMem.get(env) ?? { at: 0, key: null, data: null };
+  // the cache is keyed by the two stored days, so a new stored day is never served the old brief:
+  // the pair is read first (one cheap D1 read), then the cache is consulted for THAT pair
+  const pair = await briefPair(env);
+  // keyed by the two stored days AND the origin the card urls are built from, so neither a new day
+  // nor a different host is ever served a brief built for another pair or another origin
+  const key = `${origin ?? ''}|${pair.cur?.day ?? ''}|${pair.prev?.day ?? ''}`;
+  if (!fresh && mem.data && mem.key === key && now - mem.at < BRIEF_CACHE_SECONDS * 1000) {
+    return { status: 200, body: { ...mem.data, cached: true } };
+  }
+  const fetched_at = nowIso();
+  if (!pair.ok) {
+    return {
+      status: 503,
+      body: {
+        error: `daily brief unavailable: ${pair.reason}`,
+        fetched_at,
+        unavailable: true,
+        day: pair.cur?.day ?? null,
+        prev_day: pair.prev?.day ?? null,
+        diff_checked: false,
+        note: 'a brief is computed only from two stored snapshots; a failed read is unavailable, never a page of zeros',
+      },
+    };
+  }
+  const computed = dailyBrief({ cur: pair.cur, prev: pair.prev });
+  if (computed.unavailable) {
+    return {
+      status: 503,
+      body: {
+        error: `daily brief unavailable: ${computed.reason}`,
+        fetched_at,
+        unavailable: true,
+        diff_checked: false,
+        day: computed.day ?? pair.cur?.day ?? null,
+        prev_day: computed.prev_day ?? null,
+        note: 'a brief is computed only from two stored snapshots; a failed read is unavailable, never a page of zeros',
+      },
+    };
+  }
+  const base = String(origin ?? '').replace(/\/+$/, '') || BRIEF_BOARD_URL;
+  const body = {
+    fetched_at,
+    source: 'D1 table snapshots: one row per UTC day, written by the daily cron at 00:05 UTC or the first request of the day',
+    cache_seconds: BRIEF_CACHE_SECONDS,
+    cached: false,
+    ...computed,
+    // v15: everything a once-a-day post needs, all built from the same stored diff: the ready-to-post
+    // text (<= 250 characters, board link included), its headline, the brief card as PNG and SVG, and
+    // checked:true — checkTextAgainstBrief(text, this brief) passed, so the words match the numbers
+    post: {
+      day: computed.day,
+      prev_day: computed.prev_day,
+      text: computed.text,
+      text_chars: computed.text.length,
+      headline: computed.headline,
+      card_png: `${base}/card/brief.png`,
+      card_svg: `${base}/card/brief.svg`,
+      board_url: base,
+      checked: checkTextAgainstBrief(computed, computed.text).ok === true,
+      direction_words: [...new Set((computed.directions_from ?? []).map((d) => d.direction))],
+    },
+    snapshot_days: pair.days,
+  };
+  if (!computed.unavailable) {
+    briefMem.set(env, { at: now, key, data: body });
+  }
+  return { status: computed.unavailable ? 503 : 200, body };
 }
 
 /** Flat alert list from a diff: one item per change, each with its /m/<slug> link. */
@@ -1405,13 +1700,15 @@ const MCP_RUNNERS = {
  *  other route, so an MCP call on the first request of the day stores the day too. */
 async function handleMcpPost(request, env, url, ctx = null) {
   const raw = await request.text();
+  // v14: attribution from the body itself — which tools were called (a bad or missing name is
+  // 'invalid', never dropped), which JSON-RPC methods, and which client named itself in initialize.
+  // Pure + guarded: a malformed body attributes nothing, and nothing here can change the response.
+  recordMcpAttribution(env, ctx, raw);
   const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
   await storeDailySnapshot(env, board);
   const callTool = async (name, args) => {
-    // v12: count the tool call itself (path_group 'mcp_tool', path = the tool name) for /api/usage
-    if (MCP_TOOL_SET.has(name)) {
-      recordHit(env, ctx, { day: utcDay(), path_group: 'mcp_tool', path: String(name).slice(0, 60), referer_host: '', ua_class: '' });
-    }
+    // v14: the tool call was already counted by recordMcpAttribution() from the request body (so a
+    // bad name is counted as 'invalid' too, and a batch of two calls counts two) — nothing here.
     if (!MCP_TOOL_SET.has(name)) {
       return toolError(`unknown tool "${name}"`, { found: false, tools: MCP_TOOL_NAMES, hint: 'call tools/list for every tool and its input schema' });
     }
@@ -1485,7 +1782,17 @@ async function handleApi(req, env, url, boardIn) {
       spread_card_png: '/card/spread.png?slug=<slug>',
       cards_page: '/cards',
       stats_page: '/stats',
+      daily_brief: '/api/daily-brief',
+      brief_card_png: '/card/brief.png',
+      brief_card_svg: '/card/brief.svg',
       badges: { site: '/badge/site.svg', model: '/badge/<slug>.svg' },
+      charts: {
+        gap: '/chart/gap.svg?days=14',
+        changes: '/chart/changes.svg?days=14',
+        theme_dark: '?theme=dark',
+        days: '1..90 (default 14)',
+        embed_page: '/cards#embed',
+      },
     });
   }
   if (p === '/api/movers') {
@@ -1655,6 +1962,16 @@ async function handleApi(req, env, url, boardIn) {
       surplus_markets_stale_age_hours: spStaleAge === null ? null : Math.round((spStaleAge / 3600) * 100) / 100,
       surplus_spot_matched: board.surplus.spot_matched ?? null,
       spot_pricing: board.surplus.markets_ok ? 'with spot' : 'without spot (spot asks left out of cheapest and gap)',
+      // v14: where the MCP server card, the install page and the registry manifest live
+      mcp: {
+        endpoint: `${url.origin}/mcp`,
+        install_page: `${url.origin}/mcp` + ' (Accept: text/html)',
+        server_card: `${url.origin}/.well-known/mcp.json`,
+        server_card_alias: `${url.origin}/.well-known/mcp/server-card.json`,
+        registry_manifest: 'https://github.com/automato-live/price-board/blob/main/server.json',
+        tools: MCP_TOOL_NAMES,
+        no_key: true,
+      },
       cache_seconds: board.cache_seconds,
     });
   }
@@ -1719,8 +2036,51 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/calculator', '/mcp', '/badge/site.svg', '/badge/<slug>.svg', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/calculator', '/mcp', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
+}
+
+// ── v15: the once-per-UTC-day post claim (D1 table brief_posts) ──
+// A day's brief post may go out ONCE. The guard (the only caller of POST /tool) asks for the day's
+// post and gets claimed:true only for the first claim of that UTC day; a second claim the same day
+// answers claimed:false with the text that was already claimed, so a retry or a second session can
+// never post the same card twice. Nothing here posts anything by itself: the guard holds the X keys.
+const BRIEF_POSTS_DDL = 'CREATE TABLE IF NOT EXISTS brief_posts (day TEXT PRIMARY KEY, claimed_at TEXT NOT NULL, text TEXT NOT NULL, chars INTEGER, checked INTEGER)';
+
+async function ensureBriefPosts(env) {
+  if (!env?.DB) return false;
+  try {
+    await env.DB.prepare(BRIEF_POSTS_DDL).run();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Claim the day's brief post. Returns { claimed, day, text, ... } or { unavailable:true, reason }.
+ *  claimed:true only for the first claim of the UTC day; claimed:false carries the text already
+ *  claimed that day (so the guard can tell "already posted" from "nothing to post"). */
+async function claimBriefPost(env, origin = null) {
+  const out = await briefFor(env, { fresh: true, origin });
+  if (out.status !== 200) return { unavailable: true, status: out.status, ...out.body };
+  const b = out.body;
+  const day = b.day;
+  const text = b.post?.text ?? null;
+  const checked = b.post?.checked === true;
+  if (!env?.DB) return { unavailable: true, status: 503, error: 'no database bound: the once-a-day claim cannot be recorded', day, text };
+  if (!(await ensureBriefPosts(env))) return { unavailable: true, status: 503, error: 'the brief_posts table could not be created', day, text };
+  try {
+    const existing = await env.DB.prepare('SELECT day, claimed_at, text FROM brief_posts WHERE day = ?').bind(day).first();
+    if (existing) {
+      return { claimed: false, already_claimed: true, day, claimed_at: existing.claimed_at, text: existing.text, checked, brief: b.post ?? null, note: 'this UTC day already has its brief post claimed: do not post it again' };
+    }
+    const at = nowIso();
+    await env.DB.prepare('INSERT OR IGNORE INTO brief_posts (day, claimed_at, text, chars, checked) VALUES (?, ?, ?, ?, ?)')
+      .bind(day, at, String(text ?? ''), String(text ?? '').length, checked ? 1 : 0).run();
+    return { claimed: true, day, claimed_at: at, text, text_chars: String(text ?? '').length, checked, headline: b.headline, card_png: b.post?.card_png ?? null, card_svg: b.post?.card_svg ?? null, brief: b.post ?? null, note: 'first claim of this UTC day: post this text once, with the brief card' };
+  } catch (e) {
+    return { unavailable: true, status: 503, error: `the claim could not be recorded: ${String(e?.message ?? e).slice(0, 120)}`, day, text };
+  }
 }
 
 // A tool the guard can sell on this app (POST /tool, guard-only). Not priced here: tool.json does that.
@@ -1739,6 +2099,18 @@ export const tools = {
       model: row,
       diem: board.diem,
     };
+  },
+
+  /** v15: the day's brief post, once per UTC day. args: { claim?: true } — with claim:true the first
+   *  call of the UTC day answers claimed:true with the ready-to-post text (<= 250 chars, built from the
+   *  stored diff) and the brief card urls; any later call that day answers claimed:false with the text
+   *  already claimed, so the same card can never be posted twice. */
+  daily_brief_post: async (args, env) => {
+    const claim = args?.claim === true;
+    const origin = typeof args?.origin === 'string' && /^https?:\/\//.test(args.origin) ? args.origin : null;
+    if (claim) return await claimBriefPost(env, origin);
+    const out = await briefFor(env, { fresh: true, origin });
+    return out.body;
   },
 };
 
@@ -1802,9 +2174,7 @@ async function routeRequest(request, env, ctx) {
         if (request.method === 'POST') return await handleMcpPost(request, env, url, ctx);
         if (request.method === 'GET') {
           const accept = String(request.headers.get('accept') ?? '');
-          if (/text\/html/i.test(accept) && !/application\/json/i.test(accept)) {
-            return html(mcpDescriptionHtml(url.origin));
-          }
+          if (wantsHtml(accept)) return html(await mcpInstallPage(env, url));
           return new Response(JSON.stringify(mcpDescription(url.origin), null, 1), {
             status: 200,
             headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' },
@@ -1813,6 +2183,22 @@ async function routeRequest(request, env, ctx) {
         return new Response(JSON.stringify({ error: 'method not allowed: GET returns the description, POST takes JSON-RPC 2.0', allow: 'GET, POST, OPTIONS' }), {
           status: 405,
           headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, POST, OPTIONS', 'access-control-allow-origin': '*' },
+        });
+      }
+      // v14: the MCP server card (and its alias) — a machine-readable description of this remote
+      // server for directories and registry crawlers. Static: no upstream read, no D1 write.
+      if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json' || p === '/.well-known/mcp' || p === '/.well-known/mcp/') {
+        if (request.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-allow-headers': 'accept' } });
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response(JSON.stringify({ error: 'method not allowed: GET the server card', allow: 'GET, OPTIONS' }), {
+            status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, OPTIONS', 'access-control-allow-origin': '*' },
+          });
+        }
+        return new Response(JSON.stringify(mcpServerCard(url.origin), null, 1), {
+          status: 200,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' },
         });
       }
       if (p === '/api/prices.csv') {
@@ -1827,7 +2213,9 @@ async function routeRequest(request, env, ctx) {
         await storeDailySnapshot(env, board);
         const { stats, index } = await statsFor(env, board);
         // the index card reads s.index (today, yesterday, delta, history), the rest read the board stats
-        const cardStats = { ...stats, index };
+        // v15: the brief card reads s.brief — the same object GET /api/daily-brief serves, from the
+        // same two stored snapshots (an unavailable brief draws the card's honest "no data yet")
+        const cardStats = { ...stats, index, brief: (await briefFor(env)).body };
         const name = cardMatch[1];
         const format = (cardMatch[2] ?? 'svg').toLowerCase();
         const key = resolveCardName(name);
@@ -1930,10 +2318,45 @@ async function routeRequest(request, env, ctx) {
         });
       }
 
+      // v13: embeddable, self-updating SVG charts — /chart/gap.svg and /chart/changes.svg.
+      // ?days=1..90 (default 14, non-integer -> 14), ?theme=dark. 300s cache, 200 image/svg+xml.
+      // A window with no recorded day, or a failed D1 read, draws the grey "no data yet" panel.
+      const chartMatch = /^\/chart\/(gap|changes)\.svg$/.exec(p);
+      if (chartMatch) {
+        const kind = chartMatch[1];
+        const days = parseDays(url.searchParams.get('days'));
+        const theme = parseTheme(url.searchParams.get('theme'));
+        const chartHeaders = { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' };
+        let svg = null;
+        try {
+          // read-only: the charts read D1 and nothing else (no upstream fetch, no snapshot write)
+          const today = utcDay();
+          if (kind === 'gap') {
+            const rows = await loadPriceIndex(env, 90);
+            svg = gapChartSvg(gapSeries(rows, { days, today }), { theme, days });
+          } else {
+            const rows = await loadDailyChanges(env, 90);
+            svg = changesChartSvg(changesSeries(rows, { days, today }), { theme, days });
+          }
+        } catch {
+          svg = null;
+        }
+        if (!svg) svg = unavailableChartSvg({ theme, kind, days });
+        return new Response(svg, { status: 200, headers: chartHeaders });
+      }
+
       if (p === '/cards' || p === '/cards/' || p === '/card' || p === '/card/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
-        return html(cardsIndexHtml({ fetchedAt: board.fetched_at }));
+        return html(cardsIndexHtml({ fetchedAt: board.fetched_at, origin: url.origin }));
+      }
+      // v15: the self-writing daily brief. Routed AHEAD of the /api/ catch-all on purpose: it is
+      // computed only from the stored snapshots in D1 and never reads a live price list, so it can
+      // never claim a move that was not stored (and it answers in one D1 read, with no upstream fetch).
+      if (p === '/api/daily-brief' || p === '/api/daily-brief/') {
+        const out = await briefFor(env, { fresh: url.searchParams.get('fresh') === '1', origin: url.origin });
+        if (out.status !== 200) return json(out.body, out.status, { 'cache-control': 'no-store' });
+        return json(out.body, 200, { 'cache-control': `public, max-age=${BRIEF_CACHE_SECONDS}` });
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once

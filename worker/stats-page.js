@@ -284,7 +284,7 @@ ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Li
 <style>${STATS_CSS}</style>
 </head>
 <body>
-<p class="tiny nav"><a href="/">← price board</a> · <a href="/changes">changes by day</a> · <a href="/calculator">cost calculator</a> · <a href="/mcp">MCP for agents</a> · <a href="/cards">stat cards</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/stats" class="mono">/api/stats</a></p>
+<p class="tiny nav"><a href="/">← price board</a> · <a href="/changes">changes by day</a> · <a href="/calculator">cost calculator</a> · <a href="/mcp">MCP for agents</a> · <a href="/cards">stat cards</a> · <a href="/cards#embed">embeddable charts</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/stats" class="mono">/api/stats</a></p>
 <header>
   <h1>Inference statistics</h1>
   <p class="sub">The same model priced on Venice, OpenRouter, AntSeed and Surplus Intelligence, and what the on-chain numbers say. Server-rendered from a live read at ${xesc(when(readAt))} UTC${st.day ? ` · day ${xesc(st.day)}` : ''}. No key, no client script.</p>

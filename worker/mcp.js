@@ -116,6 +116,69 @@ export function toolError(message, extra = null) {
 
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
+// ── v14: attribution helpers — what a POST /mcp body actually asked for ──
+// The request count (path_group 'mcp') says a client POSTed; these say WHAT it asked: which tool
+// (tools/call), which JSON-RPC method, and which client named itself in initialize. Every helper is
+// pure and swallows every error: a malformed body has no names, and attribution can never change a
+// response or a status code.
+
+/** Every tools/call in a JSON-RPC body (one message or a batch array) -> the tool name, or
+ *  'invalid' when the name is missing, not a string, or not one of the board's tools. */
+export function mcpCallNames(rawBody) {
+  const out = [];
+  try {
+    const parsed = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    for (const m of list) {
+      // only a well-formed JSON-RPC 2.0 tools/call can reach a tool runner; anything else is not
+      // counted as a tool call (the request itself is still counted as /mcp)
+      if (!m || typeof m !== 'object' || m.jsonrpc !== '2.0' || m.method !== 'tools/call') continue;
+      const p = m.params;
+      const name = p && typeof p === 'object' && !Array.isArray(p) && typeof p.name === 'string' ? p.name.trim() : '';
+      out.push(MCP_TOOL_NAMES.includes(name) ? name : 'invalid');
+    }
+  } catch { /* malformed body: no tool names (the request is still counted as /mcp) */ }
+  return out;
+}
+
+/** The JSON-RPC methods a body names -> { method: count }. Only the five methods this server speaks
+ *  keep their name; anything else (a probe, resources/list, a non-string method) is 'other', so a
+ *  scanner cannot grow a row per guessed method. */
+export const MCP_KNOWN_METHODS = ['initialize', 'notifications/initialized', 'ping', 'tools/list', 'tools/call'];
+export function mcpMethodCounts(rawBody) {
+  const out = {};
+  try {
+    const parsed = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    for (const m of list) {
+      if (!m || typeof m !== 'object') continue;
+      const raw = typeof m.method === 'string' ? m.method.trim() : '';
+      const key = MCP_KNOWN_METHODS.includes(raw) ? raw : 'other';
+      out[key] = (out[key] ?? 0) + 1;
+    }
+  } catch { /* malformed body */ }
+  return out;
+}
+
+/** The client's self-declared name from an initialize request (params.clientInfo.name), reduced to
+ *  a short safe label ('claude-ai', 'mcp-remote', 'cursor') or '' when absent — so /api/usage can
+ *  say which clients reached the endpoint. Lowercased, [a-z0-9._-] only, at most 40 characters. */
+export function mcpClientName(rawBody) {
+  try {
+    const parsed = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    for (const m of list) {
+      if (!m || typeof m !== 'object' || m.method !== 'initialize') continue;
+      const n = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params.clientInfo?.name : '';
+      const s = typeof n === 'string' ? n.trim().toLowerCase() : '';
+      if (!s) continue;
+      const safe = s.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+      if (safe) return safe;
+    }
+  } catch { /* malformed body */ }
+  return '';
+}
+
 /** Handle ONE JSON-RPC message. Returns { notification: true } for a notification (HTTP 202, no
  *  body) or { response } for a JSON-RPC response object. `ctx.callTool(name, args)` returns an MCP
  *  tool result ({ content, isError? }); ctx.protocolVersion is used by initialize only. */
@@ -258,25 +321,267 @@ export function mcpDescription(origin = '') {
   };
 }
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/** v14: the server card served at GET /.well-known/mcp.json (and the alias
+ *  /.well-known/mcp/server-card.json): a machine-readable description of this remote MCP server
+ *  for directories and registry crawlers — name, description, url, transport, the tool list, and
+ *  the fact that it needs no auth. Read-only and keyless: no secrets, nothing per-visitor. */
+export function mcpServerCard(origin = '') {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  const endpoint = `${base}/mcp`;
+  return {
+    $schema: 'https://static.modelcontextprotocol.io/schemas/server-card.schema.json',
+    schema_version: '1.0',
+    name: MCP_SERVER_INFO.name,
+    title: 'Inference price board',
+    version: MCP_SERVER_INFO.version,
+    description: 'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed and Surplus Intelligence, the daily cross-venue price index and its history, the day\'s price changes, and DIEM supply/staked counts. Read-only, keyless, free.',
+    url: endpoint,
+    endpoint,
+    homepage: `${base}/`,
+    transport: 'streamable-http',
+    protocolVersion: MCP_PROTOCOL_VERSION,
+    protocol_versions_supported: MCP_PROTOCOL_VERSIONS,
+    auth: { type: 'none', required: false },
+    authentication: 'none',
+    read_only: true,
+    tools: MCP_TOOLS.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema,
+    })),
+    capabilities: { tools: {} },
+    install: `${base}/mcp`,
+    docs: `${base}/llms.txt`,
+    source: 'https://github.com/automato-live/price-board',
+    license: 'MIT',
+    units: 'USD per 1M tokens; blended = 0.75 x input + 0.25 x output; a failed read is null (unavailable), never 0',
+    note: 'Read-only. Nothing here is investment advice; DIEM is counts only, never a price.',
+  };
+}
 
-/** GET /mcp for a browser (Accept: text/html): the same description as a small self-contained page. */
-export function mcpDescriptionHtml(origin = '') {
+/** v14: repo-level manifest in the official MCP registry schema (server.json), so the repo can be
+ *  published to registry.modelcontextprotocol.io later. `name` is the reverse-DNS style id the
+ *  registry expects for a GitHub repo, `remotes` is the hosted streamable-HTTP endpoint (no auth,
+ *  no package to install). */
+export function mcpServerManifest(origin = 'https://app-runway.automato.workers.dev') {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  return {
+    $schema: 'https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json',
+    name: 'io.github.automato-live/price-board',
+    description: 'Live AI inference prices per 1M tokens for the same model on Venice, OpenRouter, AntSeed and Surplus Intelligence, plus the daily price index, the day\'s price changes and DIEM supply/staked counts. Read-only, keyless, free.',
+    version: MCP_SERVER_INFO.version,
+    websiteUrl: `${base}/`,
+    repository: { url: 'https://github.com/automato-live/price-board', source: 'github' },
+    remotes: [
+      {
+        type: 'streamable-http',
+        url: `${base}/mcp`,
+      },
+    ],
+  };
+}
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/** v14: a small, honest excerpt of one tool's result for the install page — the fields a developer
+ *  needs to see the shape, never the whole payload (price_index carries 60 days of history). A tool
+ *  error payload (isError:true, { error, ... }) is kept whole: it IS the shape of an error. */
+export function exampleExcerpt(tool, payload) {
+  if (!payload || typeof payload !== 'object') return payload ?? null;
+  if (payload.error) return payload;
+  const p = payload;
+  if (tool === 'get_model_price') {
+    const m = p.model ?? {};
+    return {
+      fetched_at: p.fetched_at ?? null,
+      found: p.found === true,
+      blend_basis: p.blend_basis ?? null,
+      model: {
+        slug: m.slug ?? null, name: m.name ?? null, matched: m.matched === true,
+        venice: m.venice ?? null, openrouter: m.openrouter ?? null, antseed: m.antseed ?? null,
+        cheapest: m.cheapest ?? null, priciest: m.priciest ?? null, gap_pct: m.gap_pct ?? null,
+      },
+      freshness: p.freshness ? {
+        matched_at: p.freshness.matched_at ?? null,
+        oldest_source: p.freshness.oldest_source ?? null,
+        oldest_source_age_at_match: p.freshness.oldest_source_age_at_match ?? null,
+        matched_all_fresh: p.freshness.matched_all_fresh === true,
+      } : null,
+    };
+  }
+  if (tool === 'cheapest_models') {
+    return {
+      fetched_at: p.fetched_at ?? null,
+      blend_basis: p.blend_basis ?? null,
+      n: p.n ?? null,
+      returned: p.returned ?? (p.models ?? []).length,
+      total_matching: p.total_matching ?? null,
+      models: (p.models ?? []).map((m) => ({
+        rank: m.rank ?? null, slug: m.slug ?? null, name: m.name ?? null,
+        source: m.source ?? null, input: m.input ?? null, output: m.output ?? null,
+        blend: m.blend ?? null, spot: m.spot === true,
+      })),
+    };
+  }
+  if (tool === 'price_changes') {
+    const bySource = {};
+    for (const [k, v] of Object.entries(p.by_source ?? {})) {
+      bySource[k] = { changes: v?.changes ?? null, compared: v?.compared === true, unavailable: v?.unavailable ?? null };
+    }
+    return {
+      fetched_at: p.fetched_at ?? null,
+      day: p.day ?? null,
+      against_day: p.against_day ?? null,
+      compared: p.compared === true,
+      changes_count: p.changes_count ?? null,
+      counts: p.counts ?? null,
+      changes: (p.changes ?? []).slice(0, 2),
+      by_source: bySource,
+      added: (p.added ?? []).slice(0, 4),
+      stored_days: (p.stored_days ?? []).slice(-4),
+    };
+  }
+  if (tool === 'price_index') {
+    const t = p.today ?? null;
+    const pick = (r) => (r ? {
+      day: r.day ?? null, median_gap_pct: r.median_gap_pct ?? null, avg_gap_pct: r.avg_gap_pct ?? null,
+      matched: r.matched ?? null, matched_all_fresh: r.matched_all_fresh ?? null,
+      free_rows: r.free_rows ?? null, source_wins: r.source_wins ?? null,
+      cheapest_blend_usd: r.cheapest_blend_usd ?? null, median_cheapest_usd: r.median_cheapest_usd ?? null,
+      diem_staked: r.diem_staked ?? null, spot_ok: r.spot_ok ?? null, partial: r.partial === true,
+    } : null);
+    return {
+      fetched_at: p.fetched_at ?? null,
+      day: p.day ?? null,
+      today: pick(t),
+      yesterday: pick(p.yesterday ?? null),
+      delta: p.delta ?? null,
+      days: p.days ?? null,
+      from_day: p.from_day ?? null,
+      to_day: p.to_day ?? null,
+      gap_source: p.gap_source ?? null,
+      spot_ok: p.spot_ok === true,
+    };
+  }
+  if (tool === 'diem') {
+    const tr = p.trend ?? {};
+    return {
+      fetched_at: p.fetched_at ?? null,
+      unavailable: p.unavailable === true,
+      supply: p.supply ?? null,
+      staked: p.staked ?? null,
+      share_pct: p.share_pct ?? null,
+      stale: p.stale === true,
+      read_at: p.read_at ?? null,
+      rpc: p.rpc ?? null,
+      trend: { days: (tr.days ?? []).length, from_day: tr.from_day ?? null, to_day: tr.to_day ?? null, staked_delta: tr.staked_delta ?? null },
+    };
+  }
+  return p;
+}
+
+/** The argument list of a tool as one readable line, from its inputSchema (the page shows the same
+ *  schema the client gets at tools/list, so the two can never drift apart). */
+export function toolArgsLine(tool) {
+  const props = tool?.inputSchema?.properties ?? {};
+  const req = new Set(tool?.inputSchema?.required ?? []);
+  // an anyOf of required lists (e.g. [{required:['model']},{required:['slug']}]) means "one of
+  // these", not "all of these": those names are marked optional individually and the group is
+  // spelled out once at the end
+  const anyOf = Array.isArray(tool?.inputSchema?.anyOf) ? tool.inputSchema.anyOf : [];
+  const anyOfGroup = anyOf.map((a) => (Array.isArray(a?.required) ? a.required : [])).filter((g) => g.length);
+  const anyOfNames = new Set(anyOfGroup.flat());
+  const names = Object.keys(props);
+  if (!names.length) return 'no arguments';
+  const parts = names.map((n) => {
+    const s = props[n] ?? {};
+    const type = s.type ?? (Array.isArray(s.enum) ? 'string' : 'any');
+    const bits = [type];
+    if (s.default !== undefined) bits.push(`default ${JSON.stringify(s.default)}`);
+    if (s.minimum !== undefined && s.maximum !== undefined) bits.push(`${s.minimum}..${s.maximum}`);
+    if (Array.isArray(s.enum) && !(s.enum.length === 1 && s.enum[0] === s.default)) bits.push(s.enum.map((v) => JSON.stringify(v)).join('|'));
+    if (s.pattern) bits.push(`pattern ${s.pattern}`);
+    const need = req.has(n) && !anyOfNames.has(n);
+    return `${n}${need ? ' (required)' : ''}: ${bits.join(', ')}`;
+  });
+  // "one of" groups: singletons read as "one of: model | slug", longer groups as written
+  const singles = anyOfGroup.filter((g) => g.length === 1).map((g) => g[0]);
+  if (singles.length) parts.push(`one of: ${singles.join(' | ')}`);
+  for (const group of anyOfGroup) if (group.length > 1) parts.push(`one of: ${group.join(' | ')}`);
+  return parts.join(' · ');
+}
+
+const TOOL_ARGS_EXAMPLE = {
+  get_model_price: { model: 'gemini-4-carbon' },
+  cheapest_models: { n: 3 },
+  price_changes: {},
+  price_index: {},
+  diem: {},
+};
+
+/** GET /mcp for a browser (Accept: text/html): the install page — how to put the board's prices
+ *  inside a developer's own AI agent. One copy-paste config block per client, a raw curl example
+ *  with a real tools/call result, all 5 tools with their arguments and one example output each.
+ *  Self-contained: no external asset, no script, dark-mode friendly, fits a 390px phone.
+ *  `examples` is { toolName: excerpt } from a live read (or null when the read failed: the page then
+ *  says the example could not be read, never a made-up number). */
+export function mcpDescriptionHtml(origin = '', { examples = null, fetchedAt = null } = {}) {
   const d = mcpDescription(origin);
   const base = String(origin ?? '').replace(/\/+$/, '');
-  const toolRows = d.tools.map((t) => `<div class="panel">
+  const endpoint = d.endpoint;
+  const ex = examples && typeof examples === 'object' ? examples : null;
+  const curlInit = `curl -s ${endpoint} \\
+  -H 'content-type: application/json' \\
+  -d '${JSON.stringify(d.examples.initialize)}'`;
+  const initResult = {
+    jsonrpc: '2.0',
+    id: 1,
+    result: {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      serverInfo: MCP_SERVER_INFO,
+      capabilities: { tools: {} },
+      instructions: MCP_INSTRUCTIONS,
+    },
+  };
+  const callTool = 'cheapest_models';
+  const callArgs = TOOL_ARGS_EXAMPLE[callTool];
+  const curlCall = `curl -s ${endpoint} \\
+  -H 'content-type: application/json' \\
+  -d '${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: callTool, arguments: callArgs } })}'`;
+  const callExcerpt = ex?.[callTool] ?? null;
+  const callResult = {
+    jsonrpc: '2.0',
+    id: 2,
+    result: { content: [{ type: 'text', text: JSON.stringify(callExcerpt ?? { unavailable: true, note: 'the live read was unavailable when this page was rendered; call the endpoint for today\'s result' }, null, 1) }] },
+  };
+  const claudeDesktopJson = JSON.stringify({
+    mcpServers: { 'inference-price-board': { command: 'npx', args: ['-y', 'mcp-remote', endpoint] } },
+  }, null, 1);
+  const httpClientJson = JSON.stringify({
+    mcpServers: { 'inference-price-board': { type: 'http', url: endpoint } },
+  }, null, 1);
+  const toolPanels = d.tools.map((t) => {
+    const out = ex ? ex[t.name] ?? null : null;
+    const exampleJson = out === null
+      ? '{ "unavailable": true, "note": "the live read was unavailable when this page was rendered" }'
+      : JSON.stringify(out, null, 1);
+    const args = TOOL_ARGS_EXAMPLE[t.name] ?? {};
+    const callLine = JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: t.name, arguments: args } });
+    return `<div class="panel">
   <h2 class="mono">${esc(t.name)}</h2>
   <p>${esc(t.description)}</p>
-  <pre>${esc(JSON.stringify(t.inputSchema, null, 1))}</pre>
-</div>`).join('\n');
-  const example = JSON.stringify(d.examples.tools_call);
+  <p class="tiny muted">Arguments: ${esc(toolArgsLine(t))}</p>
+  <pre>${esc(callLine)}</pre>
+  <p class="tiny muted">Example output${fetchedAt ? ` (read ${esc(fetchedAt)})` : ''}:</p>
+  <pre>${esc(exampleJson)}</pre>
+</div>`;
+  }).join('\n');
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MCP for agents — inference price board</title>
-<meta name="description" content="MCP endpoint for the inference price board: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed and Surplus Intelligence over JSON-RPC 2.0.">
+<title>Install the inference price board in your agent (MCP)</title>
+<meta name="description" content="Install page for the inference price board's MCP server: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed and Surplus Intelligence. Keyless, free, read-only. Copy-paste config for Claude, Cursor, VS Code and Windsurf.">
 <style>:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2a3340;--txt:#e6edf3;--dim:#93a1b1;--accent2:#79c0ff}
 *{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
 body{padding:14px 12px 40px;max-width:760px;margin:0 auto}
@@ -284,31 +589,58 @@ h1{font-size:21px;line-height:1.2;margin:2px 0 6px}h2{font-size:15px;margin:0 0 
 a{color:var(--accent2);text-decoration:none}a:hover{text-decoration:underline}
 .muted{color:var(--dim)}.tiny{font-size:12px}
 .mono,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
-pre{overflow-x:auto;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px;margin:6px 0 0}
+pre{overflow-x:auto;background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px;margin:6px 0 0;max-width:100%;white-space:pre-wrap;overflow-wrap:anywhere}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px}
+.key{display:inline-block;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:12px;color:var(--dim)}
 footer{margin-top:26px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}</style>
 </head>
 <body>
 <p class="tiny"><a href="/">← price board</a> · <a href="/stats">statistics</a> · <a href="/changes">changes</a> · <a href="/calculator">calculator</a> · <a href="/llms.txt">llms.txt</a></p>
-<h1>MCP for agents</h1>
-<p class="muted">This URL is a Model Context Protocol server over JSON-RPC 2.0 (Streamable HTTP, JSON responses, no SSE). Point an MCP client at <span class="mono">${esc(d.endpoint)}</span> and it can ask the price board directly: what a model costs on each venue, the cheapest models, the day's price changes, the daily index and DIEM counts. No key, CORS <span class="mono">*</span>.</p>
+<h1>Put the price board in your agent</h1>
+<p class="muted">A Model Context Protocol server over Streamable HTTP (JSON-RPC 2.0, JSON responses, no SSE). Your agent can ask it what a model costs on each venue, the cheapest models, the day's price changes, the daily price index and DIEM counts. <span class="key">keyless</span> <span class="key">free</span> <span class="key">read-only</span></p>
 <div class="panel">
-  <h2>Call it with curl</h2>
-  <pre>${esc(d.examples.curl)}</pre>
-  <p class="tiny muted">POST one JSON-RPC 2.0 message (or a batch array). A notification such as notifications/initialized gets HTTP 202 with no body. GET (this page) returns the description as JSON unless a browser asks for HTML.</p>
+  <h2>Endpoint</h2>
+  <pre>${esc(endpoint)}</pre>
+  <p class="tiny muted">No API key, no sign-up, nothing to install on the server side. CORS <span class="mono">*</span>. Answers are cached 10 minutes (<span class="mono">?fresh=1</span> bypasses it). Every price is USD per 1M tokens; blended = 0.75 x input + 0.25 x output; a failed source read is null (unavailable), never 0.</p>
+</div>
+<div class="panel">
+  <h2>Claude Desktop / Claude Code</h2>
+  <p class="tiny muted">Claude Code, one command:</p>
+  <pre>claude mcp add --transport http inference-price-board ${esc(endpoint)}</pre>
+  <p class="tiny muted">Claude Desktop (or any client that only launches stdio servers) — bridge to the remote URL with <span class="mono">mcp-remote</span>:</p>
+  <pre>npx -y mcp-remote ${esc(endpoint)}</pre>
+  <p class="tiny muted">…or as a Claude Desktop config entry (<span class="mono">claude_desktop_config.json</span>):</p>
+  <pre>${esc(claudeDesktopJson)}</pre>
+</div>
+<div class="panel">
+  <h2>Cursor / VS Code / Windsurf</h2>
+  <p class="tiny muted">A remote MCP server entry with the http transport (Cursor: <span class="mono">.cursor/mcp.json</span>; VS Code: <span class="mono">.vscode/mcp.json</span>; Windsurf: <span class="mono">mcp_config.json</span>):</p>
+  <pre>${esc(httpClientJson)}</pre>
+</div>
+<div class="panel">
+  <h2>Raw curl: initialize</h2>
+  <pre>${esc(curlInit)}</pre>
+  <p class="tiny muted">Response:</p>
+  <pre>${esc(JSON.stringify(initResult, null, 1))}</pre>
+</div>
+<div class="panel">
+  <h2>Raw curl: tools/call</h2>
+  <pre>${esc(curlCall)}</pre>
+  <p class="tiny muted">Response${fetchedAt ? ` (a real result, read ${esc(fetchedAt)})` : ''}:</p>
+  <pre>${esc(JSON.stringify(callResult, null, 1))}</pre>
+  <p class="tiny muted">A batch is an array of messages; a notification such as <span class="mono">notifications/initialized</span> gets HTTP 202 with no body. Methods: ${esc(d.methods.join(', '))}. Errors: -32700 parse, -32600 invalid request, -32601 unknown method, -32602 bad params. A bad tool name, bad args or an unknown model is a <span class="mono">tools/call</span> result with <span class="mono">isError:true</span> and an honest message.</p>
 </div>
 <div class="panel">
   <h2>Tools (${d.tools.length})</h2>
-  <p class="tiny muted">${esc(d.tool_names.join(', '))}</p>
+  <p class="tiny muted">${esc(d.tool_names.join(', '))} — <span class="mono">tools/list</span> returns these with their full JSON Schema <span class="mono">inputSchema</span>.</p>
 </div>
-${toolRows}
+${toolPanels}
 <div class="panel">
-  <h2>Example tools/call</h2>
-  <pre>${esc(example)}</pre>
-  <p class="tiny muted">Methods: ${esc(d.methods.join(', '))}. Errors: -32700 parse, -32600 invalid request, -32601 unknown method, -32602 bad params. A bad tool or bad args is a tools/call result with isError:true and an honest message. Protocol versions: ${esc(d.protocol_versions_supported.join(', '))}.</p>
+  <h2>For directories and registries</h2>
+  <p class="tiny muted">Server card: <a href="/.well-known/mcp.json" class="mono">/.well-known/mcp.json</a> (also at <a href="/.well-known/mcp/server-card.json" class="mono">/.well-known/mcp/server-card.json</a>). Machine-readable docs: <a href="/llms.txt" class="mono">/llms.txt</a>. The whole board: <a href="${esc(base)}/">${esc(base)}/</a>. Protocol versions: ${esc(d.protocol_versions_supported.join(', '))}.</p>
 </div>
 <footer>
-  <p>${esc(d.units)}. Read-only. Nothing here is investment advice; DIEM is counts only, never a price.</p>
+  <p>Keyless, free, read-only. ${esc(d.units)}. Nothing here is investment advice; DIEM is counts only, never a price.</p>
   <p>JSON: <a href="/api/prices" class="mono">/api/prices</a> · <a href="/api/stats" class="mono">/api/stats</a> · <a href="/llms.txt" class="mono">/llms.txt</a> · board: <a href="${esc(base)}/">${esc(base)}/</a></p>
 </footer>
 </body>

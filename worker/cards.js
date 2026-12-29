@@ -11,11 +11,13 @@ import { fmtNum, fmtUsd } from './stats.js';
 import {
   drawListToSvg, pngFromDrawList, fitText, wrapText, measureWidth, asciiText,
 } from './draw.js';
+import { embedGalleryHtml } from './chart.js';
 
-export const CARD_NAMES = ['overview', 'index', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread'];
+export const CARD_NAMES = ['overview', 'index', 'brief', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread'];
 export const CARD_TITLES = {
   overview: 'The board at a glance',
   index: 'The daily inference price index',
+  brief: 'The daily brief',
   gaps: 'Biggest price gaps today',
   diem: 'DIEM staked',
   cheapest: 'Cheapest to run',
@@ -30,6 +32,7 @@ const CARD_ALIASES = {
   'daily-index': 'index', 'price-index': 'index', 'inference-index': 'index', 'inference-price-index': 'index',
   'diem-staked': 'diem', 'cheapest-to-run': 'cheapest', 'sellers': 'antseed', 'where-cheapest': 'sources',
   'cache-savings': 'cache', 'caching': 'cache', 'prompt-cache': 'cache', 'model-spread': 'spread',
+  'daily-brief': 'brief', 'brief-card': 'brief', 'daily-card': 'brief',
 };
 
 const W = 1200;
@@ -370,6 +373,123 @@ function cardIndex(s, at, over = null) {
   });
 }
 
+/** v15: the daily brief card — the day's price-change counts and the single biggest move, from the
+ *  same two stored snapshots GET /api/daily-brief reads (`stats.brief`). The direction word comes
+ *  from the old -> new pair printed beside it, never typed in. No brief (or one that cannot be
+ *  compared) draws the honest "no data yet" state: never a 0 and never an invented move. */
+function cardBrief(s, at, over = null) {
+  const b = s.brief ?? null;
+  const isN = (v) => v !== null && v !== undefined && Number.isFinite(Number(v));
+  const body = [];
+  const title = 'The daily brief';
+  if (!b || b.unavailable) {
+    body.push(
+      T(56, 296, 'no data yet', 54, { weight: 700, color: C.dim, maxW: W - 112 }),
+      T(56, 344, b?.reason ? String(b.reason) : 'two stored UTC days are needed to compare prices', 21, { color: C.dim, maxW: W - 112 }),
+      T(56, 380, 'one snapshot is stored on the first read of each UTC day', 19, { color: C.dim2, maxW: W - 112 }),
+    );
+    return frame({ title, subtitle: 'price changes, latest stored day against the previous stored day', accent: C.blue, body, at, foot: 'computed only from the stored snapshots - a failed read is never a 0', split: matchedSplit(s), over });
+  }
+  const c = b.counts ?? {};
+  const ch = isN(c.changes) ? Number(c.changes) : null;
+  const models = isN(c.models) ? Number(c.models) : null;
+  const cut = isN(c.cut) ? Number(c.cut) : null;
+  const raised = isN(c.raised) ? Number(c.raised) : null;
+  const day = String(b.day ?? '');
+  const prevDay = String(b.prev_day ?? '');
+  const subtitle = `${day} vs ${prevDay} - USD per 1M tokens, Venice / OpenRouter / AntSeed / Surplus`;
+  body.push(
+    T(56, 286, ch === null ? '—' : fmtNum(ch, 0), 78, { weight: 700, color: ch ? C.blue : C.dim, maxW: 520 }),
+    T(56, 328, ch === null ? 'price changes' : `price change${ch === 1 ? '' : 's'} across ${models === null ? '—' : fmtNum(models, 0)} model${models === 1 ? '' : 's'}`, 21, { color: C.dim, maxW: 520 }),
+  );
+  if (ch) {
+    const cutTxt = cut === null ? '—' : fmtNum(cut, 0);
+    const raisedTxt = raised === null ? '—' : fmtNum(raised, 0);
+    const halves = [];
+    if (isN(c.halved) && Number(c.halved) > 0) halves.push(`${fmtNum(c.halved, 0)} halved`);
+    if (isN(c.doubled) && Number(c.doubled) > 0) halves.push(`${fmtNum(c.doubled, 0)} doubled`);
+    body.push(
+      T(56, 384, `cut ${cutTxt}  ·  raised ${raisedTxt}`, 22, { weight: 600, color: C.txt, maxW: 540 }),
+      T(56, 414, `${halves.length ? halves.join(' · ') + ' · ' : ''}${day.slice(5)} vs ${prevDay.slice(5)}`, 19, { color: C.dim, maxW: 540 }),
+    );
+  } else {
+    body.push(T(56, 384, `no price change between ${prevDay || 'the previous day'} and ${day}`, 22, { weight: 600, color: C.txt, maxW: 540 }));
+  }
+  // counts by venue: one stacked bar plus the counts, for the venues that were compared
+  const bv = b.by_venue ?? {};
+  const rowsV = ['venice', 'openrouter', 'antseed', 'surplus'].map((k) => ({ k, label: k, n: isN(bv[k]) ? Number(bv[k]) : null })).filter((r) => r.n !== null);
+  const posV = rowsV.filter((r) => r.n > 0);
+  const sumV = posV.reduce((a, r) => a + r.n, 0);
+  if (posV.length && sumV > 0) {
+    body.push(T(56, 456, `CHANGES BY VENUE, ${fmtNum(sumV, 0)} IN ALL`, 16, { color: C.dim, spacing: 1.2, maxW: 540 }));
+    const BAR_X = 56; const BAR_W = 540; const BAR_Y = 468; const BAR_H = 14;
+    body.push(R(BAR_X, BAR_Y, BAR_W, BAR_H, C.panel, { r: 7 }));
+    let x = BAR_X;
+    for (const r of posV) {
+      const w = Math.max(6, round((r.n / sumV) * BAR_W, 1));
+      const ww = Math.min(w, BAR_X + BAR_W - x);
+      if (ww <= 0) break;
+      body.push(R(round(x, 1), BAR_Y, round(ww, 1), BAR_H, SRC[r.k] ?? C.blue, { r: 4, opacity: 0.9 }));
+      x += w;
+    }
+    const pieces = rowsV.map((r) => `${r.label} ${fmtNum(r.n, 0)}`);
+    const oneLine = pieces.join('  ·  ');
+    const lines = measureWidth(oneLine, 19, { weight: 600 }) <= 540
+      ? [oneLine]
+      : [pieces.slice(0, 2).join('  ·  '), pieces.slice(2).join('  ·  ')].filter(Boolean);
+    lines.slice(0, 2).forEach((line, i) => body.push(T(56, 512 + i * 24, line, 19, { weight: 600, color: C.txt, maxW: 540 })));
+  } else if (ch) {
+    body.push(T(56, 456, 'CHANGES BY VENUE', 16, { color: C.dim, spacing: 1.2, maxW: 540 }), T(56, 490, 'no venue had a comparable change', 19, { color: C.dim, maxW: 540 }));
+  }
+  // v15: the gap count on the same two stored snapshots (models with at least two priced sources
+  // stored, and the median gap between the cheapest and the priciest of them). A gap the snapshot
+  // could not measure is "not measured", never 0.
+  const gp = b.gaps ?? null;
+  if (gp && !gp.unavailable && isN(gp.models_with_gap)) {
+    const n = Number(gp.models_with_gap);
+    const med = isN(gp.median_gap_pct) ? `${pct1(gp.median_gap_pct)}` : '—';
+    const dlt = isN(gp.median_delta_pts) ? ` (${Number(gp.median_delta_pts) > 0 ? '+' : ''}${Number(gp.median_delta_pts).toFixed(1)} pts)` : '';
+    // kept short so it always fits the left column: the count of models with a gap, and the median
+    const line = `gaps on ${fmtNum(n, 0)} model${n === 1 ? '' : 's'}  ·  median ${med}${dlt}`;
+    body.push(T(56, 560, line, 18, { color: C.dim, maxW: 540 }));
+  }
+  // right panel: the single biggest move, with the old -> new pair its word came from
+  body.push(PANEL(612, 196, 532, 300));
+  const big = b.biggest ?? null;
+  if (big) {
+    const word = big.word === 'cut' ? (big.halved ? 'halved' : 'cut') : (big.doubled ? 'doubled' : 'raised');
+    const col = big.word === 'cut' ? C.accent : C.amber;
+    const from = price(big.from);
+    const to = price(big.to);
+    const pctTxt = isN(big.pct) ? ` (${Number(big.pct) > 0 ? '+' : ''}${pct1(big.pct)})` : '';
+    body.push(
+      T(640, 234, 'BIGGEST MOVE', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+      T(640, 276, String(big.slug ?? '—'), 26, { weight: 600, color: C.txt, maxW: 476 }),
+      T(640, 310, `${sideLabel({ source: big.source, spot: big.spot === true })} ${String(big.field ?? '')} ${from} -> ${to}${pctTxt}`, 21, { weight: 600, color: col, maxW: 476 }),
+      T(640, 346, `${big.field === 'output' ? 'output' : 'input'} ${word}: ${from} -> ${to}`, 19, { color: C.dim, maxW: 476 }),
+    );
+    const diffLine = `${String(prevDay || 'prev').slice(5)} ${from}  ->  ${String(day || 'today').slice(5)} ${to}`;
+    body.push(T(640, 420, diffLine, 21, { weight: 600, color: C.txt, maxW: 476 }));
+    body.push(T(640, 456, `"${word}" is read from this pair`, 17, { color: C.dim2, maxW: 476 }));
+  } else {
+    body.push(
+      T(640, 234, 'BIGGEST MOVE', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+      T(640, 280, 'no price change', 26, { weight: 600, color: C.txt, maxW: 476 }),
+      T(640, 316, 'to report for this day', 21, { color: C.dim, maxW: 476 }),
+    );
+  }
+  return frame({
+    title,
+    subtitle,
+    accent: C.blue,
+    body,
+    at,
+    foot: 'computed only from the two stored snapshots - every direction word comes from the old -> new pair beside it',
+    split: matchedSplit(s),
+    over,
+  });
+}
+
 function cardDiem(s, at, over = null) {
   const d = s.diem ?? {};
   const body = [];
@@ -628,7 +748,7 @@ function cardSpread(s, at, row, over = null) {
   });
 }
 
-const RENDER = { overview: cardOverview, index: cardIndex, gaps: cardGaps, diem: cardDiem, cheapest: cardCheapest, antseed: cardAntseed, surplus: cardSurplus, sources: cardSources, cache: cardCache, spread: cardSpread };
+const RENDER = { overview: cardOverview, index: cardIndex, brief: cardBrief, gaps: cardGaps, diem: cardDiem, cheapest: cardCheapest, antseed: cardAntseed, surplus: cardSurplus, sources: cardSources, cache: cardCache, spread: cardSpread };
 
 /** Card name (or alias, with or without .svg/.png) -> canonical name, or null when unknown. */
 export function resolveCardName(name) {
@@ -664,16 +784,19 @@ export async function statCardPng(name, stats, opts = {}) {
   return { png, width: list.width, height: list.height, title: list.title, slug: opts.slug ?? null };
 }
 
-/** The gallery page listing every card with its preview (HTML, self-contained). */
+/** The gallery page listing every card with its preview (HTML, self-contained), plus the v13
+ *  embeddable section: the badges and the two live SVG charts with copy-paste Markdown + HTML
+ *  snippets that link back to the board (absolute URLs from `origin` when given). */
 export function cardsIndexHtml({ fetchedAt = null, origin = '' } = {}) {
   const when = fetchedAt ? `${String(fetchedAt).replace('T', ' ').slice(0, 16)} UTC` : '';
   const items = CARD_NAMES.map((n) => `<figure class="card"><a href="/card/${n}.svg"><img src="/card/${n}.svg" alt="${esc(CARD_TITLES[n])}" loading="lazy" width="1200" height="630"></a><figcaption><b>${esc(n)}</b> — ${esc(CARD_TITLES[n])}<br><a href="/card/${n}.svg">/card/${n}.svg</a> · <a href="/card/${n}.png">/card/${n}.png</a>${n === 'spread' ? '<br><span class="mono">/card/spread.png?slug=&lt;slug&gt;</span> — one model, bars for venice / openrouter / antseed / surplus' : ''}</figcaption></figure>`).join('\n');
+  const embeds = embedGalleryHtml({ origin });
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Stat cards — inference price board</title>
+<title>Stat cards and embeddable charts — inference price board</title>
 <style>
 :root{--bg:#070b11;--panel:#0f1725;--line:#1e2c3f;--txt:#e9eff7;--dim:#8b9db3;--accent:#7ee787;--accent2:#79c0ff}
 *{box-sizing:border-box}body{margin:0 auto;max-width:1040px;padding:18px 14px 48px;background:var(--bg);color:var(--txt);font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
@@ -685,15 +808,26 @@ figure img{display:block;width:100%;height:auto;border-radius:10px;border:1px so
 figcaption{font-size:13px;color:var(--dim);padding:9px 4px 2px}figcaption b{color:var(--txt)}
 .mono{font-family:ui-monospace,Menlo,monospace}
 .note{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;font-size:13px;color:var(--dim);margin-top:14px}
+h2{font-size:21px;letter-spacing:-.01em;margin:30px 0 4px}
+h3{font-size:15px;margin:0 0 2px}
+.embed{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-top:12px}
+.embed img{display:block;max-width:100%;height:auto}
+.badgerow{margin:8px 0 4px;background:#0b1320;border:1px solid var(--line);border-radius:10px;padding:10px}
+pre{background:#0b1320;border:1px solid var(--line);border-radius:10px;padding:10px;overflow-x:auto;font-size:12px;margin:6px 0 0}
+.tiny{font-size:12.5px}.muted{color:var(--dim)}
 </style>
 </head>
 <body>
-<p><a href="/">← the price board</a></p>
+<p><a href="/">← the price board</a> · <a href="/stats">stats</a> · <a href="/changes">changes</a> · <a href="/calculator">calculator</a> · <a href="/llms.txt">llms.txt</a></p>
 <h1>Stat cards for X</h1>
 <p class="sub">Every stat is a 1200 × 630 card rendered from the same live read as the board${when ? ` (data as of ${esc(when)})` : ''}, as an SVG at <span class="mono">/card/&lt;name&gt;.svg</span> and a PNG at <span class="mono">/card/&lt;name&gt;.png</span> (image/png, 10-min cache) so it can be posted without an image model. The spread card takes a model: <span class="mono">/card/spread.png?slug=&lt;slug&gt;</span>. Every card shows the read time, its sources and never draws a failed read as 0.</p>
 <div class="cards">
 ${items}
 </div>
+
+<h2 id="embed">Embeddable charts and badges</h2>
+<p class="sub">Live SVGs that update by themselves: embed them in a README or a site with <span class="mono">&lt;img src&gt;</span> inside an <span class="mono">&lt;a href&gt;</span> that links back to the board. No key, no script, no external font — inline SVG text only. A window with no recorded day draws a grey “no data yet” panel, never a zero line. <span class="mono">?theme=dark</span> for dark pages; <span class="mono">?days=1..90</span> (default 14) for the window; <span class="mono">image/svg+xml</span>, 5-minute cache.</p>
+${embeds}
 <div class="note">Also in JSON: <a href="/api/stats">/api/stats</a> (the same numbers), <a href="/api/board">/api/board</a>, and <a href="/llms.txt">/llms.txt</a> for agents. Names: ${CARD_NAMES.map((n) => `<span class="mono">${n}</span>`).join(', ')}.</div>
 </body>
 </html>`;

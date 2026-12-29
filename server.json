@@ -1,0 +1,17 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.automato-live/price-board",
+  "description": "Live AI inference prices per 1M tokens for the same model on Venice, OpenRouter, AntSeed and Surplus Intelligence, plus the daily price index, the day's price changes and DIEM supply/staked counts. Read-only, keyless, free.",
+  "version": "1.0.0",
+  "websiteUrl": "https://app-runway.automato.workers.dev/",
+  "repository": {
+    "url": "https://github.com/automato-live/price-board",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://app-runway.automato.workers.dev/mcp"
+    }
+  ]
+}

@@ -67,6 +67,12 @@ export function normalizePath(pathname) {
     return { path: SAFE_SEG.test(slug) ? `/m/${slug.toLowerCase()}` : '/m/*', path_group: 'page' };
   }
   if (p === '/mcp') return { path: '/mcp', path_group: 'mcp' };
+  // v14: the MCP server card keeps its own path (counted in `other`, like the chart embeds)
+  if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json') return { path: p, path_group: 'other' };
+  // v13: the embeddable charts keep their own path name so top_paths shows them, counted in `other`
+  // (the /api/usage payload fields are unchanged)
+  const chart = /^\/chart\/(gap|changes)\.svg$/.exec(p);
+  if (chart) return { path: `/chart/${chart[1]}.svg`, path_group: 'other' };
   if (p === '/feed.xml') return { path: '/feed.xml', path_group: 'feed' };
   if (p === '/llms.txt') return { path: '/llms.txt', path_group: 'llms' };
   if (p === '/sitemap.xml') return { path: '/sitemap.xml', path_group: 'sitemap' };
@@ -147,8 +153,14 @@ export function summarizeUsage(input, { today, days } = {}) {
     const hits = num(r.hits);
     const grp = String(r?.path_group ?? '');
     const rec = map.get(day);
+    // v14: MCP attribution rows (which tool, which JSON-RPC method, which client) are inside a
+    // POST /mcp, not extra requests: they never enter the request total
     if (grp === 'mcp_tool') {
       rec.mcp_tool_calls += hits;
+      if (hits > 0) rec.recorded = true;
+      continue;
+    }
+    if (grp === 'mcp_method' || grp === 'mcp_client') {
       if (hits > 0) rec.recorded = true;
       continue;
     }
@@ -176,6 +188,15 @@ export function summarizeUsage(input, { today, days } = {}) {
     .map((r) => ({ tool: String(r?.tool ?? r?.path ?? ''), calls: num(r?.hits), last_day: r?.last_day ?? null }))
     .filter((t) => t.tool && t.calls > 0)
     .sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool));
+  // v14: which JSON-RPC methods and which clients (initialize params.clientInfo.name) reached /mcp
+  const methods = (Array.isArray(input?.methodRows) ? input.methodRows : [])
+    .map((r) => ({ method: String(r?.method ?? r?.path ?? ''), calls: num(r?.hits), last_day: r?.last_day ?? null }))
+    .filter((m) => m.method && m.calls > 0)
+    .sort((a, b) => b.calls - a.calls || a.method.localeCompare(b.method));
+  const clients = (Array.isArray(input?.clientRows) ? input.clientRows : [])
+    .map((r) => ({ client: String(r?.client ?? r?.path ?? ''), calls: num(r?.hits), last_day: r?.last_day ?? null }))
+    .filter((c) => c.client && c.calls > 0)
+    .sort((a, b) => b.calls - a.calls || a.client.localeCompare(b.client));
   return {
     day: today,
     window_days: dayList.length,
@@ -202,6 +223,8 @@ export function summarizeUsage(input, { today, days } = {}) {
     },
     top_referers_14d: refs(input?.refererRangeRows),
     mcp_tool_calls: { total: tools.reduce((s, t) => s + t.calls, 0), tools },
+    mcp_methods: { total: methods.reduce((s, m) => s + m.calls, 0), methods },
+    mcp_clients: { total: clients.reduce((s, c) => s + c.calls, 0), clients },
     note: USAGE_NOTE,
   };
 }

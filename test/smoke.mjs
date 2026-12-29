@@ -47,6 +47,7 @@ function fakeD1(opts = {}) {
   let surplusLast = null;
   const cronRuns = []; // v8: the scheduled job's rows
   const reqLog = new Map(); // v12: request_log upserts
+  const dailyChanges = new Map(); // v13: daily_changes rows
   const indexCols = new Set(opts.indexSchema === 'v6' ? IDX_V6_COLS : IDX_COLS);
   const sqlError = (msg) => { throw new Error(msg); };
   const listCols = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
@@ -58,6 +59,7 @@ function fakeD1(opts = {}) {
       bind(...a) { args = a; return s; },
       async first() {
         if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
+        if (/SELECT day FROM daily_changes WHERE day = \?/.test(sql)) return dailyChanges.has(args[0]) ? { day: args[0] } : null;
         if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
         if (/^SELECT (.+) FROM price_index WHERE day = \?$/.test(sql)) {
           const cols = listCols(sql.match(/^SELECT (.+) FROM price_index/)[1]);
@@ -76,6 +78,10 @@ function fakeD1(opts = {}) {
         if (/SELECT day, json FROM snapshots ORDER BY day DESC LIMIT \?/.test(sql)) {
           const list = [...rows.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
           return { results: list.map((r) => ({ day: r.day, json: r.json })) };
+        }
+        if (/FROM daily_changes/.test(sql)) {
+          const list = [...dailyChanges.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 90);
+          return { results: list };
         }
         if (/^SELECT (.+) FROM price_index( ORDER BY day DESC LIMIT \?)?$/.test(sql)) {
           const cols = listCols(sql.match(/^SELECT (.+) FROM price_index/)[1]);
@@ -132,6 +138,22 @@ function fakeD1(opts = {}) {
           }
           return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
         }
+        // v14: the JSON-RPC methods and client names recorded under path_group mcp_method / mcp_client
+        const mc = /SELECT path AS (method|client), SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = '(mcp_method|mcp_client)'/.exec(sql);
+        if (mc) {
+          const [from, to] = args;
+          const grp = mc[2];
+          const key = mc[1];
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || r.path_group !== grp) continue;
+            const cur = g.get(r.path) ?? { [key]: r.path, hits: 0, last_day: null };
+            cur.hits += r.hits;
+            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
+            g.set(r.path, cur);
+          }
+          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
+        }
         return { results: [] };
       },
       async run() {
@@ -144,6 +166,12 @@ function fakeD1(opts = {}) {
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS daily_changes/.test(sql)) return { success: true };
+        if (/INSERT OR IGNORE INTO daily_changes/.test(sql)) {
+          const [day, changes, models, rose, cut, against_day] = args;
+          if (!dailyChanges.has(day)) dailyChanges.set(day, { day, changes, models, rose, cut, against_day });
+          return { success: true };
+        }
         if (/INSERT INTO request_log \(day, path_group, path, referer_host, ua_class, hits, updated_at\) VALUES/.test(sql)) {
           const [day, path_group, path, referer_host, ua_class, hits] = args;
           const key = `${day}|${path_group}|${path}|${referer_host}|${ua_class}`;
@@ -177,7 +205,7 @@ function fakeD1(opts = {}) {
     };
     return s;
   };
-  return { rows, index, indexCols, cronRuns, reqLog, prepare: stmt, async batch(stmts) { const out = []; for (const s of stmts) out.push(await s.run()); return out; }, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; }, get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; } };
+  return { rows, index, indexCols, cronRuns, reqLog, dailyChanges, prepare: stmt, async batch(stmts) { const out = []; for (const s of stmts) out.push(await s.run()); return out; }, get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; }, get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; } };
 }
 
 globalThis.fetch = async (url, init = {}) => {
@@ -215,13 +243,14 @@ const routes = [
   '/api/diem', '/api/antseed', '/api/surplus', '/api/health', '/api/prices.csv', '/llms.txt', '/feed.xml',
   '/m/gemini-4-carbon', '/m/z-ai-glm-5-3',
   '/api/stats', '/api/gaps?n=5', '/api/sellers?n=5', '/cards',
-  '/card/overview.svg', '/card/index.svg', '/card/gaps.svg', '/card/diem.svg', '/card/cheapest.svg',
+  '/card/overview.svg', '/card/index.svg', '/card/brief.svg', '/card/gaps.svg', '/card/diem.svg', '/card/cheapest.svg',
   '/card/antseed.svg', '/card/surplus.svg', '/card/sources.svg', '/card/cache.svg', '/card/spread.svg',
-  '/card/overview.png', '/card/index.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
+  '/card/overview.png', '/card/index.png', '/card/brief.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
   '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
   '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
   '/stats', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
   '/api/movers', '/sitemap.xml', '/changes', '/changes?date=2020-01-01', '/calculator',
+  '/chart/gap.svg', '/chart/changes.svg', '/chart/gap.svg?days=7&theme=dark', '/chart/changes.svg?days=90',
 ];
 let fails = 0;
 for (const r of routes) {
@@ -359,7 +388,7 @@ assert.equal(stats.cache_savings.pairs, 2, 'gemini cache price on Venice and Ope
 assert.equal(stats.cache_savings.median_saved_pct, 95);
 const unknownCard = await call('/card/nope.svg');
 assert.equal(unknownCard.res.status, 404);
-assert.ok(Array.isArray(unknownCard.body.cards) && unknownCard.body.cards.length === 10, '404 lists the cards');
+assert.ok(Array.isArray(unknownCard.body.cards) && unknownCard.body.cards.length === 11, '404 lists the cards');
 assert.ok(unknownCard.body.cards_png.includes('/card/gaps.png'), '404 lists the PNG cards');
 console.log(`cards: gaps ${card.text.length}b, diem ${diemCard.text.length}b, overview ${ov.text.length}b, cheapest ${cheapestCard.text.length}b; unknown -> 404 with list`);
 
@@ -893,6 +922,220 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   assert.ok(nf12.body.endpoints.includes('/api/usage'), 'the 404 list names /api/usage');
   console.log(`v12 usage: /api/usage ${usage.text.length}b, ${usage.body.days_recorded} recorded day(s), today total ${usage.body.today.total} (card ${usage.body.today.card_hits}, badge ${usage.body.today.badge_hits}, embed ${usage.body.today.embed_hits}), mcp tool calls ${usage.body.mcp_tool_calls.total}; /calculator ${calcPage.text.length}b with the stack bill`);
 }
+// ── v13: embeddable, self-updating SVG charts (/chart/gap.svg, /chart/changes.svg) ──
+{
+  const gap = await call('/chart/gap.svg?days=14');
+  assert.equal(gap.res.status, 200);
+  assert.equal(gap.res.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert.equal(gap.res.headers.get('cache-control'), 'public, max-age=300');
+  assert.ok(gap.text.startsWith('<svg xmlns="http://www.w3.org/2000/svg"') && gap.text.includes('viewBox="0 0 480 180"'));
+  assert.ok(gap.text.includes('app-runway.automato.workers.dev'), 'attribution inside the gap chart');
+  assert.ok(!/NaN|undefined/.test(gap.text));
+  // the first day has an index row written by this smoke run: the chart draws it, not the empty panel
+  assert.ok(!gap.text.includes('no data yet'), 'the gap chart has the day just recorded');
+  assert.ok(gap.text.includes('median gap') && gap.text.includes('matched models'), 'inline text labels');
+  const gapDark = await call('/chart/gap.svg?days=14&theme=dark');
+  assert.ok(gapDark.text.includes('fill="#161b22"'), 'theme=dark');
+  const gapClamp = await call('/chart/gap.svg?days=999');
+  assert.ok(gapClamp.text.includes('of 90 days'), 'days clamped to 90');
+  const gapBad = await call('/chart/gap.svg?days=14.5');
+  assert.ok(gapBad.text.includes('of 14 days'), 'non-integer days falls back to 14');
+  // changes: the first stored day has no earlier day to compare against -> a null count, dashed, not 0
+  const ch = await call('/chart/changes.svg?days=14');
+  assert.equal(ch.res.status, 200);
+  assert.equal(ch.res.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert.equal(ch.res.headers.get('cache-control'), 'public, max-age=300');
+  assert.ok(ch.text.includes('app-runway.automato.workers.dev'));
+  assert.ok(ch.text.includes('no data yet'), 'only one day stored: its count is null (nothing to compare), so the honest panel');
+  assert.ok(!ch.text.includes('NaN') && !ch.text.includes('rx="2.5"'), 'no zero bar drawn');
+  // an empty DB: both charts answer 200 with the grey "no data yet" panel, never a zero line
+  const wEmpty = (await import('../worker/index.js?smoke=v13empty')).default;
+  const emptyEnv = { DB: fakeD1() };
+  for (const path of ['/chart/gap.svg', '/chart/changes.svg']) {
+    const r = await wEmpty.fetch(new Request('https://app-price-board.example' + path), emptyEnv, {});
+    const t = await r.text();
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+    assert.ok(t.includes('no data yet') && t.includes('app-runway.automato.workers.dev'), path + ': honest empty state');
+    assert.ok(!t.includes('<polyline') && !t.includes('rx="2.5"'), path + ': no zero data');
+  }
+  // the /cards gallery lists the badges and both charts with copy-paste markdown + html
+  const cards13 = await call('/cards');
+  assert.equal(cards13.res.status, 200);
+  for (const sMark of ['id="embed"', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/badge/site.svg', 'Markdown', 'HTML', 'theme=dark', 'https://app-price-board.example/chart/gap.svg?days=14', 'https://app-price-board.example/stats']) {
+    assert.ok(cards13.text.includes(sMark), '/cards#embed has ' + sMark);
+  }
+  assert.ok(cards13.text.includes('[![daily cross-venue inference price gap](https://app-price-board.example/chart/gap.svg?days=14)](https://app-price-board.example/stats)'), 'the gap chart markdown snippet links back to /stats');
+  assert.ok(cards13.text.includes('&lt;a href=&quot;https://app-price-board.example/changes&quot;&gt;&lt;img src=&quot;https://app-price-board.example/chart/changes.svg?days=14&quot;'), 'the changes chart html snippet is escaped code linking back to /changes');
+  // named in llms.txt, the 404 endpoint list, the board page, /stats, sitemap and /api/stats
+  const ll13 = await call('/llms.txt');
+  for (const s of ['/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/cards#embed', 'no data yet', 'theme=dark', 'daily_changes']) assert.ok(ll13.text.includes(s), 'llms.txt names ' + s);
+  const nf13 = await call('/api/nope');
+  assert.ok(nf13.body.endpoints.includes('/chart/gap.svg?days=14') && nf13.body.endpoints.includes('/chart/changes.svg?days=14'), 'the 404 list names both charts');
+  const sm13 = await call('/sitemap.xml');
+  assert.ok(sm13.text.includes('<loc>https://app-price-board.example/cards</loc>'), 'sitemap lists /cards');
+  const st13 = await call('/api/stats');
+  assert.ok(st13.body.charts && st13.body.charts.gap === '/chart/gap.svg?days=14' && st13.body.charts.changes === '/chart/changes.svg?days=14', '/api/stats names both charts');
+  const stPage13 = await call('/stats');
+  assert.ok(stPage13.text.includes('/cards#embed'), '/stats links to the embed gallery');
+  const board13 = await call('/api/board');
+  assert.ok(board13.res.status === 200);
+  console.log(`v13 charts: /chart/gap.svg ${gap.text.length}b (${gap.text.includes('no data yet') ? 'empty' : 'drawn'}), /chart/changes.svg ${ch.text.length}b, /cards ${cards13.text.length}b with ${(cards13.text.match(/<pre>/g) || []).length} embed snippets; days clamped 1..90, theme=dark, attribution inside both SVGs`);
+}
+// ── v14: the install page, the server card, the registry manifest and per-tool attribution ──
+{
+  const hdrs = { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' };
+  const inst = await worker.fetch(new Request('https://app-price-board.example/mcp', { headers: hdrs }), env, {});
+  const instText = await inst.text();
+  assert.equal(inst.status, 200);
+  assert.ok(inst.headers.get('content-type').includes('text/html'), 'GET /mcp with Accept: text/html is HTML');
+  const dec = instText.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  for (const s of ['npx -y mcp-remote https://app-price-board.example/mcp', '"type": "http"', '"url": "https://app-price-board.example/mcp"', 'claude mcp add --transport http inference-price-board', 'curl -s https://app-price-board.example/mcp', '"method":"initialize"', '"method":"tools/call"', 'keyless', 'read-only', 'Example output', 'Arguments:']) {
+    assert.ok(dec.includes(s), 'the install page has ' + s);
+  }
+  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']) assert.ok(dec.includes('>' + name + '</h2>'), 'install page panel for ' + name);
+  assert.ok(!/<script/i.test(instText) && !/src="https?:/.test(instText), 'no script, no external asset');
+  // a real example output came from the live (stubbed) read, not a made-up number
+  assert.ok(dec.includes('"median_gap_pct"') || dec.includes('"returned"'), 'an example output is a real payload');
+  // JSON stays JSON for a client that asks for it
+  const js = await worker.fetch(new Request('https://app-price-board.example/mcp', { headers: { accept: 'application/json' } }), env, {});
+  const jsBody = await js.json();
+  assert.ok(js.headers.get('content-type').includes('application/json'));
+  assert.equal(jsBody.endpoint, 'https://app-price-board.example/mcp');
+  // the server card + its alias
+  for (const path of ['/.well-known/mcp.json', '/.well-known/mcp/server-card.json']) {
+    const r = await worker.fetch(new Request('https://app-price-board.example' + path), env, {});
+    const c = await r.json();
+    assert.equal(r.status, 200, path + ' 200');
+    assert.equal(c.name, 'inference-price-board');
+    assert.equal(c.url, 'https://app-price-board.example/mcp');
+    assert.equal(c.transport, 'streamable-http');
+    assert.deepEqual(c.auth, { type: 'none', required: false });
+    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']);
+  }
+  // the manifest file in the repo matches the code
+  const { readFileSync } = await import('node:fs');
+  const manifest = JSON.parse(readFileSync(new URL('../server.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.name, 'io.github.automato-live/price-board');
+  assert.deepEqual(manifest.remotes, [{ type: 'streamable-http', url: 'https://app-runway.automato.workers.dev/mcp' }]);
+  // per-tool attribution: a real client handshake, then two tools/call, then the usage read
+  const callW = async (path, init = {}) => {
+    const waits = [];
+    const res = await worker.fetch(new Request('https://app-price-board.example' + path, init), env, { waitUntil: (p) => { waits.push(p); } });
+    const text = await res.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch {}
+    await Promise.all(waits);
+    return { res, text, body };
+  };
+  const postMcp = async (body) => callW('/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify(body) });
+  await postMcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Smoke Client', version: '1' } } });
+  await postMcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 1 } } });
+  await postMcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'price_changes', arguments: {} } });
+  await postMcp({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'bogus_tool', arguments: {} } });
+  await new Promise((r) => setTimeout(r, 30));
+  const u14 = await callW('/api/usage?fresh=1');
+  assert.equal(u14.res.status, 200, '/api/usage 200');
+  const t14 = Object.fromEntries(u14.body.mcp_tool_calls.tools.map((t) => [t.tool, t.calls]));
+  assert.ok(t14.cheapest_models >= 1 && t14.price_changes >= 1, 'tools/call attributed per tool name');
+  assert.ok(t14.invalid >= 1, 'a bad tool name is counted as invalid, never dropped');
+  assert.ok(u14.body.mcp_tool_calls.total >= 3);
+  const m14 = Object.fromEntries(u14.body.mcp_methods.methods.map((m) => [m.method, m.calls]));
+  assert.ok(m14['tools/call'] >= 3 && m14.initialize >= 1, 'methods attributed');
+  assert.ok(u14.body.mcp_clients.clients.some((c) => c.client === 'smoke-client' && c.calls >= 1), 'the client name is attributed');
+  assert.ok(u14.body.today.total === u14.body.today.page_views + u14.body.today.api_calls + u14.body.today.mcp_calls + u14.body.today.card_hits + u14.body.today.badge_hits + u14.body.today.feed_hits + u14.body.today.llms_hits + u14.body.today.sitemap_hits + u14.body.today.tool_calls + u14.body.today.other, 'attribution rows are never extra requests');
+  console.log(`v14 mcp install: /mcp HTML ${instText.length}b with ${(dec.match(/<pre>/g) || []).length} code blocks; /.well-known/mcp.json + alias + server.json (io.github.automato-live/price-board); attribution: ${u14.body.mcp_tool_calls.total} tool calls (${JSON.stringify(t14)}), ${u14.body.mcp_methods.total} methods, ${u14.body.mcp_clients.total} client`);
+}
+// ── v15: the self-writing daily brief (GET /api/daily-brief) and the brief card (/card/brief.*) ──
+{
+  // the brief is computed only from the two stored snapshots: today's live read vs the seeded yday
+  const brief = await call('/api/daily-brief');
+  assert.equal(brief.res.status, 200, 'the brief is 200 with two stored days');
+  assert.equal(brief.res.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.equal(brief.res.headers.get('cache-control'), 'public, max-age=300');
+  const b = brief.body;
+  assert.equal(b.day, today, 'the latest stored day');
+  assert.equal(b.prev_day, yday, 'against the previous stored day');
+  assert.equal(b.diff_checked, true, 'the direction words came from the stored diff');
+  assert.ok(b.counts.changes >= 1 && b.counts.models >= 1, 'the stored diff has at least one move');
+  assert.ok(b.biggest && b.biggest.from !== undefined && b.biggest.to !== undefined, 'the biggest move carries its old and new price');
+  assert.equal(b.biggest.slug, 'gemini-4-carbon');
+  assert.equal(b.biggest.source, 'venice');
+  assert.equal(b.biggest.from, 4.5);
+  assert.equal(b.biggest.to, 5);
+  assert.equal(b.biggest.word, 'raised', '4.5 -> 5 is raised, never cut');
+  assert.equal(b.biggest.direction, 'raised');
+  assert.equal(b.biggest.halved, false);
+  assert.ok(/raised/.test(b.headline) && !/cut|halved/.test(b.headline), `headline says raised: ${b.headline}`);
+  assert.ok(b.text.length <= 250, `text ${b.text.length} <= 250`);
+  assert.ok(b.text.includes('https://app-runway.automato.workers.dev'), 'the text carries the board link');
+  assert.ok(b.text.includes('4.5') && b.text.includes('5'), 'the text carries the old and new price');
+  assert.ok(/raised/.test(b.text) && !/cut|halved/.test(b.text), `text says raised: ${b.text}`);
+  for (const d of b.directions_from) {
+    assert.ok((d.to > d.from && d.word === 'raised') || (d.to < d.from && d.word === 'cut'), `${d.slug} ${d.source} ${d.field}: ${d.from} -> ${d.to} says ${d.word}`);
+  }
+  assert.equal(b.by_venue.venice >= 1, true, 'by_venue counts the venice move');
+  // v15: top movers and the gap count, both from the same two stored snapshots
+  assert.ok(Array.isArray(b.top_movers) && b.top_movers.length >= 1, 'top_movers is a list');
+  assert.equal(b.top_movers_n, b.top_movers.length);
+  assert.equal(b.top_movers[0].slug, b.biggest.slug, 'the top mover is the biggest move');
+  assert.ok(b.top_movers.every((m) => m.from !== undefined && m.to !== undefined), 'every top mover carries its old and new price');
+  assert.ok(b.gaps && b.gaps.unavailable === undefined, 'the gap block is measured');
+  assert.equal(typeof b.gaps.models_with_gap, 'number');
+  assert.equal(b.gaps.models_with_gap >= 1, true, 'the stored pair has at least one model with two priced sources');
+  assert.ok(Number.isFinite(b.gaps.median_gap_pct), 'the median gap % is a number');
+  assert.ok(b.gaps.note.includes('$0'), 'the gap note says a $0 offer never makes a gap');
+  // the second read is the cached brief; ?fresh=1 bypasses the cache
+  const again = await call('/api/daily-brief');
+  assert.equal(again.body.cached, true, 'cached on the second read');
+  assert.equal(again.body.text, b.text);
+  const fresh = await call('/api/daily-brief?fresh=1');
+  assert.equal(fresh.body.cached, false, '?fresh=1 bypasses the cache');
+  // an empty D1: one stored day at most, so 503 unavailable:true — never a brief of zeros
+  const w15 = (await import(`../worker/index.js?smoke=v15`)).default;
+  const emptyEnv15 = { DB: fakeD1() };
+  const none = await w15.fetch(new Request('https://app-price-board.example/api/daily-brief'), emptyEnv15, {});
+  const noneBody = await none.json();
+  assert.equal(none.status, 503, 'no stored snapshot: 503');
+  assert.equal(none.headers.get('cache-control'), 'no-store');
+  assert.equal(noneBody.unavailable, true);
+  assert.equal(noneBody.diff_checked, false);
+  assert.equal(noneBody.counts, undefined, 'never a zero count');
+  assert.equal(noneBody.text, undefined, 'never a made-up post');
+  assert.ok(/daily brief unavailable/.test(noneBody.error));
+  // a snapshots table that cannot be read: the same 503, never a 200 of zeros
+  const brokenDb = { prepare() { const st = { bind() { return st; }, async first() { throw new Error('D1 down'); }, async all() { throw new Error('D1 down'); }, async run() { return { success: true }; } }; return st; }, async batch() { return []; } };
+  const broken = await w15.fetch(new Request('https://app-price-board.example/api/daily-brief'), { DB: brokenDb }, {});
+  const brokenBody = await broken.json();
+  assert.equal(broken.status, 503);
+  assert.equal(brokenBody.unavailable, true);
+  assert.equal(brokenBody.counts, undefined);
+  assert.ok(/could not be read/.test(brokenBody.error));
+  // the brief card: SVG + PNG of the same brief, and the honest "no data yet" when there is no pair
+  const briefSvg = await call('/card/brief.svg');
+  assert.equal(briefSvg.res.status, 200);
+  assert.equal(briefSvg.res.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert.ok(briefSvg.text.startsWith('<svg xmlns="http://www.w3.org/2000/svg"') && briefSvg.text.includes('viewBox="0 0 1200 630"'));
+  assert.ok(briefSvg.text.includes('The daily brief'));
+  assert.ok(briefSvg.text.includes(today) && briefSvg.text.includes(yday), 'names the two days compared');
+  assert.ok(briefSvg.text.includes('4.5') && briefSvg.text.includes('5'), 'prints the old and new price');
+  assert.ok(briefSvg.text.includes('raised'), 'and the direction word its pair supports');
+  assert.ok(!/halved|doubled/.test(briefSvg.text), 'never the wrong direction word');
+  assert.ok(!/NaN|undefined/.test(briefSvg.text));
+  const briefPng = await checkPng('/card/brief.png');
+  const briefEmpty = await w15.fetch(new Request('https://app-price-board.example/card/brief.svg'), emptyEnv15, {});
+  const briefEmptyText = await briefEmpty.text();
+  assert.equal(briefEmpty.status, 200);
+  assert.ok(briefEmptyText.includes('no data yet'), 'the brief card with no pair says no data yet');
+  assert.ok(!/>0<\/text>/.test(briefEmptyText), 'no 0 drawn for a missing brief');
+  // named where the API is described
+  const ll15 = await call('/llms.txt');
+  for (const s of ['/api/daily-brief', '/card/brief.svg', '/card/brief.png', 'diff_checked']) assert.ok(ll15.text.includes(s), 'llms.txt names ' + s);
+  const nf15 = await call('/api/nope');
+  assert.ok(nf15.body.endpoints.includes('/api/daily-brief') && nf15.body.endpoints.includes('/card/brief.png'), 'the 404 list names the brief and its card');
+  console.log(`v15 daily brief: ${b.day} vs ${b.prev_day}, ${b.counts.changes} changes / ${b.counts.models} models (cut ${b.counts.cut}, raised ${b.counts.raised}, halved ${b.counts.halved}, doubled ${b.counts.doubled}); biggest ${b.biggest.slug} ${b.biggest.source} ${b.biggest.from} -> ${b.biggest.to} = ${b.biggest.word}; text ${b.text.length} chars: "${b.text}"; /card/brief.svg ${briefSvg.text.length}b, /card/brief.png ${briefPng.length}b, empty brief card -> no data yet, empty DB -> 503 unavailable`);
+}
+
 const page = await call('/');
 console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);
 console.log(fails ? `\n${fails} route(s) failed` : '\nall routes answered');

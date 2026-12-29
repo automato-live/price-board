@@ -1,0 +1,561 @@
+// worker/brief.js — v15: the self-writing daily brief (GET /api/daily-brief, /card/brief.svg|png).
+//
+// The brief is computed ONLY from the two stored snapshots of consecutive UTC days (D1 table
+// `snapshots`): the latest stored day against the previous stored day. It never reads a live price
+// list, and it never takes a hand-typed number, so the direction word in the post ("cut", "halved",
+// "raised", "doubled") is derived from the same old -> new pair the JSON carries, and a test can
+// assert the words match the numbers.
+//
+// Direction rules (per price move, old -> new, USD per 1M tokens):
+//   new < old            -> 'cut'      (and 'halved' when new <= old / 2, i.e. at most half the old price)
+//   new >= 2 * old       -> 'doubled'  (a move that doubled: new is at least twice old)
+//   new > old            -> 'raised'
+//   new === old          -> not a change at all (skipped, never counted)
+//   old or new missing   -> skipped, never counted (a source that was not read is not a move)
+// A move that doubled is still a rise: `word` is 'raised' for every rise and `halved` is carried as a
+// flag beside it, so "raised" is never printed for a price that went down and "cut" is never printed
+// for a price that went up. `direction` holds the single strongest word for the move:
+// 'halved' | 'cut' | 'doubled' | 'raised'.
+//
+// Pure functions only: no network, no D1, no env. The worker passes in the two snapshots.
+
+export const BRIEF_CACHE_SECONDS = 300; // 5 minutes
+export const BRIEF_TEXT_MAX = 250; // the ready-to-post text is at most this many characters
+export const BRIEF_BOARD_URL = 'https://app-runway.automato.workers.dev';
+export const BRIEF_SOURCES = ['venice', 'openrouter', 'antseed', 'surplus'];
+export const BRIEF_TOP_MOVERS = 5; // how many of the day's biggest moves the brief lists
+
+const numOrNull = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+const round = (n, d = 4) => (Number.isFinite(n) ? Math.round(n * 10 ** d) / 10 ** d : null);
+const pct1 = (n) => (Number.isFinite(n) ? `${Math.round(n * 10) / 10}%` : null);
+
+/** A price as a short plain string: 0.45 -> "0.45", 0.225 -> "0.225", 5 -> "5", 0.0004 -> "0.0004". */
+export function fmtPrice(n) {
+  const v = numOrNull(n);
+  if (v === null) return null;
+  if (v === 0) return '0';
+  const abs = Math.abs(v);
+  const d = abs < 0.01 ? 4 : abs < 1 ? 3 : 2;
+  let s = v.toFixed(d);
+  s = s.replace(/0+$/, '');
+  const [i, f = ''] = s.split('.');
+  // at least two decimals, so 4.5 and 5 read as 4.50 and 5.00 side by side
+  s = `${i}.${f.padEnd(2, '0')}`;
+  return s;
+}
+
+/**
+ * One price move's direction, derived from the old and new number only.
+ * Returns null when there is no move to speak of: a missing price (either side), a non-number, or
+ * an unchanged price (new === old). Never guesses a direction for a price that did not move.
+ *   { direction, word, halved, doubled, from, to, delta, pct }
+ *   direction: 'halved' | 'cut' | 'doubled' | 'raised'   (the strongest true word)
+ *   word:      'cut' | 'raised'                          (the plain verb for the move)
+ */
+export function moveDirection(from, to) {
+  const a = numOrNull(from);
+  const b = numOrNull(to);
+  if (a === null || b === null) return null; // a missing side is not a change
+  if (a === b) return null; // equal prices are not a change
+  // a change that is visible at the precision the prices are printed at (0.0001 per 1M tokens):
+  // a float that differs only below that is not a price move anyone can see, so it is not one
+  if (Math.abs(b - a) < 1e-9) return null;
+  const delta = round(b - a, 6);
+  const pct = a > 0 ? round(((b - a) / a) * 100, 1) : null;
+  if (b < a) {
+    // a cut; halved only when the new price is at most half the old one (the numbers say so)
+    const halved = a > 0 && b <= a / 2 + 1e-12;
+    return { direction: halved ? 'halved' : 'cut', word: 'cut', halved, doubled: false, from: a, to: b, delta, pct };
+  }
+  // b > a: a rise; doubled only when the new price is at least twice the old one
+  const doubled = a > 0 && b >= 2 * a - 1e-12;
+  return { direction: doubled ? 'doubled' : 'raised', word: 'raised', halved: false, doubled, from: a, to: b, delta, pct };
+}
+
+/** The four price pairs one snapshot row carries, in the same order diffSnapshots compares them. */
+export function snapshotPairs(row) {
+  const out = {};
+  const pair = (arr) => {
+    if (!Array.isArray(arr) || arr.length < 2) return null;
+    const input = numOrNull(arr[0]);
+    const output = numOrNull(arr[1]);
+    if (input === null || output === null) return null;
+    return { input, output };
+  };
+  out.venice = pair(row?.v);
+  out.openrouter = pair(row?.o);
+  out.antseed = pair(row?.a);
+  out.surplus = pair(row?.x);
+  return out;
+}
+
+/**
+ * Every price change between two stored snapshots, one entry per (model, source, field), computed
+ * straight from the two snapshot rows (the same rows diffSnapshots compares), so the brief's numbers
+ * and direction words come from the same old -> new pair it prints. A model that appears on one side
+ * only, or a source that was not read on both days, contributes nothing: it is skipped, not counted.
+ * Returns { changes, skipped } where skipped counts pairs that could not be compared (a missing side).
+ */
+export function briefChanges(prev, cur) {
+  const changes = [];
+  let skipped = 0;
+  if (!prev || !cur) return { changes, skipped };
+  const prevByKey = new Map();
+  for (const r of prev.rows ?? []) if (r && r.k) prevByKey.set(r.k, r);
+  for (const r of cur.rows ?? []) {
+    if (!r || !r.k) continue;
+    const p = prevByKey.get(r.k);
+    if (!p) continue; // a model that was not on the earlier day: not a price change
+    const a = snapshotPairs(p);
+    const b = snapshotPairs(r);
+    for (const source of BRIEF_SOURCES) {
+      const before = a[source];
+      const after = b[source];
+      if (!before || !after) { skipped++; continue; } // a source not read on both days is skipped, never counted
+      for (const field of ['input', 'output']) {
+        const d = moveDirection(before[field], after[field]);
+        if (!d) continue; // equal prices are not a change
+        changes.push({
+          slug: r.s ?? r.k,
+          source,
+          field,
+          from: d.from,
+          to: d.to,
+          delta: d.delta,
+          pct: d.pct,
+          dir: d.to > d.from ? 'up' : 'down',
+          word: d.word,
+          direction: d.direction,
+          halved: d.halved,
+          doubled: d.doubled,
+          spot: source === 'surplus' ? true : undefined,
+        });
+      }
+    }
+  }
+  // biggest first: |USD change| per 1M tokens, ties by |%|, then slug/source/field (stable order)
+  changes.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta)
+    || Math.abs(y.pct ?? 0) - Math.abs(x.pct ?? 0)
+    || String(x.slug).localeCompare(String(y.slug))
+    || String(x.source).localeCompare(String(y.source))
+    || String(x.field).localeCompare(String(y.field)));
+  return { changes, skipped };
+}
+
+// ── v15: the gap count, from the stored snapshot rows only ──
+// A gap is the spread between the cheapest and the priciest source for one model on one stored day:
+// blended USD per 1M (0.75 x input + 0.25 x output, the board's own blend), as a % of the priciest.
+// It needs at least two priced sources in that snapshot. A free ($0) offer and a free row (f: 1) are
+// not prices and never make a gap; a source that was not stored for the model is not a price either.
+export const BRIEF_BLEND = { input: 0.75, output: 0.25 };
+const pairBlend = (p) => round(p.input * BRIEF_BLEND.input + p.output * BRIEF_BLEND.output, 6);
+
+const medianOf = (list) => {
+  const a = list.filter((v) => Number.isFinite(v)).sort((x, y) => x - y);
+  if (!a.length) return null;
+  const m = Math.floor(a.length / 2);
+  return a.length % 2 ? a[m] : round((a[m - 1] + a[m]) / 2, 1);
+};
+
+/**
+ * Every model that has a price gap in one stored snapshot, and the day's gap count.
+ * Returns { unavailable: true, reason } when the snapshot carries no rows at all (a missing snapshot
+ * is not a day of zero gaps), else { models_with_gap, compared, median_gap_pct, widest, gaps }.
+ */
+export function snapshotGaps(snap) {
+  const rows = Array.isArray(snap?.rows) ? snap.rows : null;
+  if (!rows || rows.length === 0) return { unavailable: true, reason: 'this stored snapshot carries no rows' };
+  const gaps = [];
+  let compared = 0;
+  for (const r of rows) {
+    if (!r || !r.k) continue;
+    if (r.f === 1) continue; // a free row is a free offer, not a price
+    const pairs = snapshotPairs(r);
+    const offers = [];
+    for (const source of BRIEF_SOURCES) {
+      const p = pairs[source];
+      if (!p) continue;
+      if (p.input === 0 && p.output === 0) continue; // a $0 offer is free, never a gap
+      offers.push({ source, blend: pairBlend(p) });
+    }
+    if (offers.length < 2) continue; // one price is not a gap
+    compared++;
+    offers.sort((x, y) => x.blend - y.blend);
+    const cheapest = offers[0];
+    const priciest = offers[offers.length - 1];
+    if (!(priciest.blend > 0)) continue;
+    const gap_pct = round(((priciest.blend - cheapest.blend) / priciest.blend) * 100, 1);
+    if (gap_pct === null || !Number.isFinite(gap_pct)) continue;
+    gaps.push({ slug: r.s ?? r.k, sources: offers.length, gap_pct, cheapest, priciest });
+  }
+  gaps.sort((a, b) => b.gap_pct - a.gap_pct || String(a.slug).localeCompare(String(b.slug)));
+  return {
+    models_with_gap: gaps.length,
+    compared,
+    median_gap_pct: medianOf(gaps.map((g) => g.gap_pct)),
+    widest: gaps[0] ?? null,
+    gaps,
+  };
+}
+
+/**
+ * The day's gap count against the previous stored day's, both read from the two snapshots only:
+ * { models_with_gap, prev_models_with_gap, delta, median_gap_pct, prev_median_gap_pct,
+ *   median_delta_pts, widest }. A side with no rows is null (unavailable), never 0.
+ */
+export function briefGaps(cur, prev) {
+  const a = snapshotGaps(cur);
+  const b = snapshotGaps(prev);
+  const curOk = !a.unavailable;
+  const prevOk = !b.unavailable;
+  if (!curOk && !prevOk) {
+    return { unavailable: true, reason: 'neither stored snapshot carries rows to measure a gap on', models_with_gap: null, prev_models_with_gap: null, delta: null, median_gap_pct: null, prev_median_gap_pct: null, median_delta_pts: null, widest: null };
+  }
+  const m = curOk ? a.models_with_gap : null;
+  const pm = prevOk ? b.models_with_gap : null;
+  const med = curOk ? a.median_gap_pct : null;
+  const pmed = prevOk ? b.median_gap_pct : null;
+  return {
+    models_with_gap: m,
+    prev_models_with_gap: pm,
+    delta: m !== null && pm !== null ? m - pm : null,
+    median_gap_pct: med,
+    prev_median_gap_pct: pmed,
+    median_delta_pts: med !== null && pmed !== null ? round(med - pmed, 1) : null,
+    widest: curOk ? a.widest : null,
+    note: 'a gap = blended USD per 1M (0.75 x input + 0.25 x output) between the cheapest and the priciest source stored for one model, as a % of the priciest; at least two priced sources are needed; a $0 offer and a free row never make a gap; a source not stored for the model is not a price',
+  };
+}
+
+/**
+ * The whole brief for one pair of stored days: the headline move, the counts by venue, the models
+ * changed, the biggest single move (with its old and new price), the day and prev_day, and the
+ * ready-to-post `text` (<= 250 characters) built from those numbers plus the board link.
+ *
+ * `diff_checked: true` says the direction words were derived from the old -> new pairs carried in
+ * `biggest` and in `directions_from`, so a test can assert they match.
+ * Returns { unavailable: true, reason } when the two snapshots cannot be compared at all (no earlier
+ * day stored, no readable rows): never a brief of zeros.
+ */
+export function dailyBrief({ cur = null, prev = null } = {}) {
+  if (!cur || !cur.day) return { unavailable: true, diff_checked: false, reason: 'no stored snapshot for the latest day' };
+  if (!prev || !prev.day) {
+    return {
+      unavailable: true,
+      diff_checked: false,
+      reason: 'no earlier stored snapshot to compare against: this is the first stored day',
+      day: cur.day,
+      prev_day: null,
+    };
+  }
+  const { changes, skipped } = briefChanges(prev, cur);
+  const bySource = {};
+  for (const s of BRIEF_SOURCES) bySource[s] = 0;
+  for (const c of changes) bySource[c.source] = (bySource[c.source] ?? 0) + 1;
+  const models = new Set(changes.map((c) => c.slug));
+  const cut = changes.filter((c) => c.word === 'cut').length;
+  const raised = changes.filter((c) => c.word === 'raised').length;
+  const halved = changes.filter((c) => c.halved).length;
+  const doubled = changes.filter((c) => c.doubled).length;
+  const biggest = changes[0] ?? null;
+  const day = cur.day;
+  const prev_day = prev.day ?? null;
+
+  const summary = {
+    day,
+    prev_day,
+    changes: changes.length,
+    models: models.size,
+    cut,
+    raised,
+    halved,
+    doubled,
+    by_source: bySource,
+    compared_sources: BRIEF_SOURCES.filter((s) => (cur.rows ?? []).some((r) => snapshotPairs(r)[s]) && (prev.rows ?? []).some((r) => snapshotPairs(r)[s])),
+    skipped,
+  };
+
+  // the single biggest move: the largest |USD per 1M| change, with the pair its word came from
+  const big = briefMove(biggest);
+
+  // the day's dominant move: which venue moved most, in which direction, and how many of its
+  // changes went that way. The headline leads with it (a day where Venice halved 21 of its 42
+  // changes reads "Venice cut prices on 21 of 42 changed models", never a rise that happened once).
+  const dominant = dominantMove(changes, bySource);
+  summary.dominant = dominant;
+  // the biggest move that agrees with the dominant direction: the example the text prints beside
+  // the headline, so the text never pairs "Venice halved 21 of 41 models" with a price that doubled
+  const sameDir = dominant
+    ? changes.filter((c) => c.source === dominant.venue && (dominant.word === 'halved' ? c.halved : dominant.word === 'doubled' ? c.doubled : c.word === dominant.dir))[0] ?? null
+    : null;
+  const example = sameDir ? briefMove(sameDir) : null;
+
+  const headline = briefHeadline(summary, big);
+  const text = briefText({ day, summary, big, example });
+  const perVenue = {};
+  for (const s of BRIEF_SOURCES) perVenue[s] = bySource[s];
+  // the day's top movers: the largest |USD per 1M| moves, each with the old -> new pair its word
+  // came from (changes is already sorted biggest first), so a reader sees more than the single top one
+  const topMovers = changes.slice(0, BRIEF_TOP_MOVERS).map(briefMove);
+  // the gap count, measured on the same two stored snapshots (never on a live read)
+  const gaps = briefGaps(cur, prev);
+
+  return {
+    day,
+    prev_day,
+    headline,
+    counts: {
+      changes: summary.changes,
+      models: summary.models,
+      cut: summary.cut,
+      raised: summary.raised,
+      halved: summary.halved,
+      doubled: summary.doubled,
+    },
+    by_venue: perVenue,
+    compared_sources: summary.compared_sources,
+    dominant,
+    skipped,
+    biggest: big,
+    top_movers: topMovers,
+    top_movers_n: topMovers.length,
+    gaps,
+    // the direction words in `headline` and `text` come from these old -> new pairs (never typed by hand)
+    diff_checked: true,
+    directions_from: changes.map((c) => ({ slug: c.slug, source: c.source, field: c.field, from: c.from, to: c.to, word: c.word, direction: c.direction })),
+    text,
+    text_chars: text.length,
+    board_url: BRIEF_BOARD_URL,
+    note: 'computed only from the two stored snapshots (the latest stored UTC day against the previous stored day); every direction word comes from the old -> new pair beside it; equal prices, a missing source and a model absent on one day are skipped, never counted',
+  };
+}
+
+const VENUE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', surplus: 'Surplus' };
+
+/**
+ * The day's dominant move: the venue with the most changes, whether those changes mostly went down
+ * or up, and how many of that venue's changed models moved that way. null when nothing moved.
+ * The headline's verb comes from here (cut / halved / raised / doubled), so a day that mostly cut
+ * never leads with the one price that rose.
+ */
+/** One change as the payload's move shape (the old -> new pair its direction word came from). */
+function briefMove(c) {
+  if (!c) return null;
+  return {
+    slug: c.slug,
+    source: c.source,
+    field: c.field,
+    from: c.from,
+    to: c.to,
+    delta: c.delta,
+    pct: c.pct,
+    dir: c.dir,
+    word: c.word,
+    direction: c.direction,
+    halved: c.halved,
+    doubled: c.doubled,
+    // only a Surplus live spot ask is a spot price; the other venues are never flagged
+    ...(c.spot === true ? { spot: true } : {}),
+  };
+}
+
+export function dominantMove(changes, bySource = null) {
+  const list = Array.isArray(changes) ? changes : [];
+  if (!list.length) return null;
+  const counts = {};
+  for (const v of BRIEF_SOURCES) counts[v] = 0;
+  if (bySource && typeof bySource === 'object') for (const v of BRIEF_SOURCES) counts[v] = Number(bySource[v] ?? 0);
+  if (!bySource) for (const c of list) counts[c.source] = (counts[c.source] ?? 0) + 1;
+  // the venue with the most changes (ties: the alphabetically first, so the headline is stable)
+  let venue = null;
+  let n = -1;
+  for (const v of BRIEF_SOURCES) {
+    const k = Number(counts[v] ?? 0);
+    if (k > n) { n = k; venue = v; }
+  }
+  const mine = list.filter((c) => c.source === venue);
+  const cut = mine.filter((c) => c.word === 'cut').length;
+  const raised = mine.filter((c) => c.word === 'raised').length;
+  const halved = mine.filter((c) => c.halved).length;
+  const doubled = mine.filter((c) => c.doubled).length;
+  const dir = cut >= raised ? 'cut' : 'raised';
+  const modelsAll = new Set(mine.map((c) => c.slug)).size;
+  // the strongest true word for the dominant direction: halved only when at least half of the
+  // venue's changes in that direction are halvings, doubled only when at least half are doublings
+  const inDir = dir === 'cut' ? cut : raised;
+  const strong = dir === 'cut' ? halved : doubled;
+  const word = strong > 0 && strong * 2 >= inDir ? (dir === 'cut' ? 'halved' : 'doubled') : dir;
+  // the models that moved the way the word says: for "halved" that is the halvings only, so the
+  // headline "Venice halved 21 of 41 changed models" is exactly the halvings
+  const movers = mine.filter((c) => (word === 'halved' ? c.halved : word === 'doubled' ? c.doubled : c.word === dir));
+  const modelsThatWay = new Set(movers.map((c) => c.slug)).size;
+  return { venue, changes: mine.length, cut, raised, halved, doubled, dir, word, models_that_way: modelsThatWay, changes_that_way: movers.length, models: modelsAll };
+}
+
+/**
+ * The one-line headline. Leads with the day's dominant move when there is one ("Venice cut prices on
+ * 21 of 42 changed models"), falls back to the biggest single move, then to the counts, then to an
+ * honest "no price changes" line. Never a word the numbers do not support: "cut"/"halved" only when
+ * the dominant (or biggest) move went down, "raised"/"doubled" only when it went up.
+ */
+export function briefHeadline(summary, big) {
+  const s = summary ?? {};
+  const changes = Number(s.changes ?? 0);
+  const models = Number(s.models ?? 0);
+  if (!changes) {
+    return `No price changes between ${s.prev_day ?? 'the previous day'} and ${s.day ?? 'today'}`;
+  }
+  const moves = `${changes} price change${changes === 1 ? '' : 's'} across ${models} model${models === 1 ? '' : 's'}`;
+  const d = s.dominant ?? null;
+  // the dominant venue's move, when it covers at least half the day's changes: this is what a
+  // reader cares about (a day where Venice halved 31 of 41 changed models is not "Venice doubled
+  // one model")
+  if (d && d.changes >= 2 && d.changes * 2 >= changes) {
+    const venue = VENUE_LABEL[d.venue] ?? d.venue;
+    const tail = d.changes < changes ? `: ${moves}` : '';
+    return `${venue} ${dominantVerb(d.word)} ${d.models_that_way} of ${d.models} changed model${d.models === 1 ? '' : 's'}${tail}`;
+  }
+  if (!big) return moves;
+  const venue = VENUE_LABEL[big.source] ?? big.source;
+  const from = fmtPrice(big.from);
+  const to = fmtPrice(big.to);
+  const pct = big.pct === null || big.pct === undefined ? '' : ` (${big.pct > 0 ? '+' : ''}${pct1(big.pct)})`;
+  const word = moveWord(big);
+  return `${venue} ${dominantVerb(word)} ${big.slug} ${big.field} ${from} -> ${to}${pct} per 1M: ${moves}`;
+}
+
+/**
+ * The strongest direction word a move supports, taken from its own old -> new pair when both
+ * numbers are there (so a move object that carries only `word: 'cut'` on a halving still prints
+ * "halved"), falling back to the flags it carries, never to a word the pair contradicts.
+ */
+export function moveWord(m) {
+  if (!m) return null;
+  const d = moveDirection(m.from, m.to);
+  if (d) return d.direction;
+  if (m.halved) return 'halved';
+  if (m.doubled) return 'doubled';
+  return m.direction ?? m.word ?? null;
+}
+
+/** The verb for a direction word: cut -> "cut prices on", raised -> "raised prices on". */
+function dominantVerb(word) {
+  if (word === 'cut') return 'cut prices on';
+  if (word === 'halved') return 'halved';
+  if (word === 'doubled') return 'doubled';
+  if (word === 'raised') return 'raised prices on';
+  return 'moved prices on';
+}
+
+/**
+ * The ready-to-post text, at most BRIEF_TEXT_MAX characters (250). Built from the day's numbers and
+ * the board link. When the dominant move leads, the headline is the first sentence; the biggest
+ * single move (with its old -> new pair) is the second when it fits; the counts close the line.
+ * Shorter candidates are tried in a fixed order so the numbers that stay are always the real ones.
+ */
+export function briefText({ day, summary, big, example = null }) {
+  const s = summary ?? {};
+  const changes = Number(s.changes ?? 0);
+  const models = Number(s.models ?? 0);
+  const link = BRIEF_BOARD_URL;
+  const dayBit = day ? String(day).slice(5) : null;
+  if (!changes) {
+    const line = dayBit
+      ? `${dayBit}: no price changes on the board between ${s.prev_day ? String(s.prev_day).slice(5) : 'the previous day'} and ${dayBit}.`
+      : 'No price changes on the board.';
+    return joinText([line, link]);
+  }
+  const moves = `${changes} price change${changes === 1 ? '' : 's'} across ${models} model${models === 1 ? '' : 's'}`;
+  const d = s.dominant ?? null;
+  const dom = d && d.changes >= 2 && d.changes * 2 >= changes
+    ? `${VENUE_LABEL[d.venue] ?? d.venue} ${dominantVerb(d.word)} ${d.models_that_way} of ${d.models} changed model${d.models === 1 ? '' : 's'}`
+    : null;
+  // the example printed beside the headline: the biggest move in the dominant direction when the
+  // dominant move leads (never a move the other way), else the single biggest move overall
+  const ex = dom ? (example ?? null) : big;
+  const venue = ex ? (VENUE_LABEL[ex.source] ?? ex.source) : null;
+  const from = ex ? fmtPrice(ex.from) : null;
+  const to = ex ? fmtPrice(ex.to) : null;
+  const pct = ex && ex.pct !== null && ex.pct !== undefined ? ` (${ex.pct > 0 ? '+' : ''}${pct1(ex.pct)})` : '';
+  const exWord = ex ? moveWord(ex) : null;
+  const bigLine = ex ? `${venue} ${dominantVerb(exWord)} ${ex.slug} ${ex.field} ${from} -> ${to}${pct} per 1M` : null;
+  const bigShort = ex ? `${venue} ${dominantVerb(exWord)} ${ex.slug} ${from} -> ${to}` : null;
+  const candidates = [];
+  if (dom && bigLine) {
+    candidates.push(`${dom}. ${bigLine} tokens${dayBit ? `, ${dayBit}` : ''}. ${moves}. ${link}`);
+    candidates.push(`${dom}. ${bigLine}${dayBit ? `, ${dayBit}` : ''}. ${moves}. ${link}`);
+    candidates.push(`${dom}. ${bigLine}. ${moves}. ${link}`);
+    candidates.push(`${dom}. ${bigShort}. ${moves}. ${link}`);
+  }
+  if (bigLine) {
+    candidates.push(`${bigLine} tokens${dayBit ? `, ${dayBit}` : ''}. ${moves}. ${link}`);
+    candidates.push(`${bigLine}${dayBit ? `, ${dayBit}` : ''}. ${moves}. ${link}`);
+    candidates.push(`${bigLine}. ${moves}. ${link}`);
+  }
+  if (dom) {
+    candidates.push(`${dom}${dayBit ? `, ${dayBit}` : ''}. ${moves}. ${link}`);
+    candidates.push(`${dom}. ${moves}. ${link}`);
+  }
+  if (bigShort) candidates.push(`${bigShort}. ${moves}. ${link}`);
+  candidates.push(`${moves}${dayBit ? `, ${dayBit}` : ''}. ${link}`);
+  candidates.push(`${moves}. ${link}`);
+  for (const c of candidates) if (c.length <= BRIEF_TEXT_MAX) return c;
+  const last = `${moves}. ${link}`;
+  return last.length <= BRIEF_TEXT_MAX ? last : last.slice(0, BRIEF_TEXT_MAX);
+}
+
+const joinText = (pieces) => {
+  const out = pieces.join(' ').replace(/\s+/g, ' ').trim();
+  return out.length <= BRIEF_TEXT_MAX ? out : out.slice(0, BRIEF_TEXT_MAX);
+};
+
+// ── v15: checking a post's text against the stored diff (used by the once-a-day post claim) ──
+const DIRECTION_WORDS = ['cut', 'cutting', 'raised', 'halved', 'doubled'];
+const WORD_TO_DIRECTION = { cut: 'cut', cutting: 'cut', raised: 'raised', halved: 'halved', doubled: 'doubled' };
+
+/**
+ * Check a ready-to-post text against the brief it claims to describe: every direction word in the
+ * text must be one the stored diff supports (a day whose biggest move halved cannot say "doubled"),
+ * and every price printed in the text must be an old or new price the brief carries. Returns
+ * { ok, problems } — ok:false with a reason per mismatch, so a post is refused rather than sent
+ * with a wrong direction. A text with no direction word at all is ok only when nothing moved.
+ */
+export function checkTextAgainstBrief(brief, text) {
+  const problems = [];
+  const s = String(text ?? '');
+  if (!brief || brief.unavailable) return { ok: false, problems: ['the brief is unavailable: there is no stored diff to check the text against'] };
+  const dirs = new Set((brief.directions_from ?? []).map((d) => d.direction));
+  const words = new Set((brief.directions_from ?? []).map((d) => d.word));
+  // the headline and the text the brief itself built are the two shapes a post can take
+  const allowed = new Set([brief.headline, brief.text].filter(Boolean));
+  if (allowed.has(s)) return { ok: true, problems: [] };
+  for (const m of s.matchAll(/\b(cut|cutting|raised|halved|doubled)\b/gi)) {
+    const w = m[1].toLowerCase();
+    const d = WORD_TO_DIRECTION[w];
+    // "halved"/"doubled" need that exact flag in the diff; "cut"/"raised" need any move that way
+    const okWord = w === 'halved' ? dirs.has('halved')
+      : w === 'doubled' ? dirs.has('doubled')
+        : words.has('cut') || words.has('raised') ? words.has(d) || dirs.has(d) || (d === 'cut' && (words.has('cut') || dirs.has('cut') || dirs.has('halved')))
+          : false;
+    if (!okWord) problems.push(`the text says "${m[1]}" but the stored diff has no such move`);
+  }
+  // every price printed must be one the brief carries as an old or new price
+  const prices = new Set();
+  for (const d of brief.directions_from ?? []) { prices.add(fmtPrice(d.from)); prices.add(fmtPrice(d.to)); }
+  for (const m of s.matchAll(/\$?(\d+(?:\.\d+)?)/g)) {
+    const p = m[1];
+    if (Number(p) < 0.0001) continue; // a count, not a price
+    const cands = [p, fmtPrice(Number(p)), Number(p).toFixed(2), Number(p).toFixed(3), Number(p).toFixed(4)].filter(Boolean);
+    if (cands.some((c) => prices.has(c))) continue;
+    // a day (2026-12-29), a count or a percentage is not a price: only complain about $ amounts
+    if (m[0].startsWith('$')) problems.push(`the text prints $${p}, which is not an old or new price in the stored diff`);
+  }
+  if (!brief.counts?.changes && DIRECTION_WORDS.some((w) => new RegExp(`\\b${w}\\b`, 'i').test(s))) {
+    problems.push('the text has a direction word but nothing changed in the stored diff');
+  }
+  return { ok: problems.length === 0, problems };
+}

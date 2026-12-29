@@ -92,6 +92,7 @@ function fakeD1(opts = {}) {
   let surplusLast = null;
   const cronRuns = []; // v8: the scheduled job's rows
   const reqLog = new Map(); // v12: (day|path_group|path|referer_host|ua_class) -> hits
+  const dailyChanges = new Map(); // v13: day -> { day, changes, models, rose, cut, against_day }
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
   // the table's columns: v7 by default, or a v6 table from before the spot columns existed
@@ -106,6 +107,7 @@ function fakeD1(opts = {}) {
       bind(...a) { args = a; return s; },
       async first() {
         if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
+        if (/SELECT day FROM daily_changes WHERE day = \?/.test(sql)) return dailyChanges.has(args[0]) ? { day: args[0] } : null;
         if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
         if (/^SELECT (.+) FROM price_index WHERE day = \?$/.test(sql)) {
           const cols = listCols(sql.match(/^SELECT (.+) FROM price_index/)[1]);
@@ -131,6 +133,10 @@ function fakeD1(opts = {}) {
           const limit = /LIMIT \?/.test(sql) ? (args[0] ?? 60) : null;
           const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, limit ?? undefined);
           return { results: list.map((r) => project(r, cols)) };
+        }
+        if (/SELECT day, changes, models, rose, cut, against_day FROM daily_changes ORDER BY day DESC LIMIT \?/.test(sql)) {
+          const list = [...dailyChanges.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 90);
+          return { results: list.map((r) => ({ ...r })) };
         }
         // v12: the /api/usage reads over the in-memory request_log
         if (/FROM request_log WHERE day >= \? AND day <= \? GROUP BY day, path_group/.test(sql)) {
@@ -181,6 +187,22 @@ function fakeD1(opts = {}) {
           }
           return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
         }
+        // v14: the JSON-RPC methods and client names recorded under path_group mcp_method / mcp_client
+        const mc = /SELECT path AS (method|client), SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = '(mcp_method|mcp_client)'/.exec(sql);
+        if (mc) {
+          const [from, to] = args;
+          const grp = mc[2];
+          const key = mc[1];
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || r.path_group !== grp) continue;
+            const cur = g.get(r.path) ?? { [key]: r.path, hits: 0, last_day: null };
+            cur.hits += r.hits;
+            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
+            g.set(r.path, cur);
+          }
+          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
+        }
         return { results: [] };
       },
       async run() {
@@ -205,6 +227,12 @@ function fakeD1(opts = {}) {
         }
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS daily_changes/.test(sql)) return { success: true };
+        if (/INSERT OR IGNORE INTO daily_changes \(day, changes, models, rose, cut, against_day, created_at\) VALUES/.test(sql)) {
+          const [day, changes, models, rose, cut, against_day] = args;
+          if (!dailyChanges.has(day)) dailyChanges.set(day, { day, changes, models, rose, cut, against_day });
+          return { success: true };
+        }
         if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) {
           if (opts.requestLogFails) sqlError('request_log write failed');
           return { success: true };
@@ -246,7 +274,7 @@ function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, cronRuns, reqLog, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, reqLog, dailyChanges, prepare: stmt,
     // D1's batch(): run every statement in one round trip (the worker's usage flush uses it)
     async batch(stmts) {
       if (opts.batchFails) throw new Error('batch failed');
@@ -951,7 +979,7 @@ await test('v3: /card/<name>.svg renders every card as SVG; unknown names 404 wi
   const unknown = await call(worker, env, '/card/nope.svg');
   assert.equal(unknown.res.status, 404);
   assert.equal(unknown.body.error, 'no such card');
-  assert.equal(unknown.body.cards.length, 10);
+  assert.equal(unknown.body.cards.length, 11);
   assert.ok(unknown.body.cards.includes('/card/cache.svg'));
   assert.ok(unknown.body.cards.includes('/card/spread.svg'), 'the spread card is listed');
   assert.ok(unknown.body.cards.includes('/card/index.svg'), 'the daily price index card is listed');
@@ -959,7 +987,7 @@ await test('v3: /card/<name>.svg renders every card as SVG; unknown names 404 wi
   const gallery = await call(worker, env, '/cards');
   assert.equal(gallery.res.status, 200);
   assert.ok(gallery.res.headers.get('content-type').includes('text/html'));
-  for (const n of ['overview', 'index', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread']) {
+  for (const n of ['overview', 'index', 'brief', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread']) {
     assert.ok(gallery.text.includes(`/card/${n}.svg`), `gallery svg ${n}`);
     assert.ok(gallery.text.includes(`/card/${n}.png`), `gallery png ${n}`);
   }
@@ -1028,7 +1056,7 @@ await test('v4: /card/<name>.png serves the same card as PNG (1200x630, 10-min c
   assert.equal(noPng.res.status, 404);
   assert.equal(noPng.body.error, 'no such card');
   const stats = await call(worker, env, '/api/stats');
-  assert.ok(stats.body.cards_png.includes('/card/gaps.png') && stats.body.cards_png.length === 10, '/api/stats lists the PNG cards');
+  assert.ok(stats.body.cards_png.includes('/card/gaps.png') && stats.body.cards_png.length === 11, '/api/stats lists the PNG cards');
   assert.ok(stats.body.cards_png.includes('/card/index.png'), '/api/stats lists the index card');
   assert.equal(stats.body.spread_card_png, '/card/spread.png?slug=<slug>');
 });
@@ -1069,7 +1097,7 @@ await test('v3: llms.txt and the 404 endpoint list name the new routes', async (
   const worker = await freshWorker();
   const env = { DB: fakeD1() };
   const { text } = await call(worker, env, '/llms.txt');
-  for (const s of ['/api/stats', '/api/sellers', '/api/gaps', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', 'overview, index, gaps, diem, cheapest, antseed, surplus, sources, cache, spread', 'cache_savings']) {
+  for (const s of ['/api/stats', '/api/sellers', '/api/gaps', '/card/<name>.svg', '/card/<name>.png', '/card/spread.png?slug=', '/cards', 'overview, index, brief, gaps, diem, cheapest, antseed, surplus, sources, cache, spread', 'cache_savings']) {
     assert.ok(text.includes(s), `llms.txt names ${s}`);
   }
   const nf = await call(worker, env, '/api/nope');
@@ -1506,7 +1534,8 @@ await test('v6: /sitemap.xml lists home, /stats, /llms.txt and every /m/<slug>, 
     assert.ok(text.includes(`<loc>https://app-price-board.example/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
   }
   const locs = text.match(/<loc>([^<]+)<\/loc>/g) || [];
-  assert.equal(locs.length, 6 + slugs.length, 'home, /stats, /changes, /calculator, /mcp, /llms.txt and one entry per model row');
+  assert.equal(locs.length, 9 + slugs.length, 'home, /stats, /changes, /calculator, /api/daily-brief, /cards, /mcp, /.well-known/mcp.json, /llms.txt and one entry per model row');
+  assert.ok(text.includes('<loc>https://app-price-board.example/.well-known/mcp.json</loc>'), 'sitemap lists the MCP server card');
   assert.equal(new Set(locs).size, locs.length, 'no duplicate loc');
   assert.equal((text.match(new RegExp(`<lastmod>${today}</lastmod>`, 'g')) || []).length, locs.length, 'every url lastmod today');
   assert.ok(!text.includes('NaN') && !text.includes('undefined'));
@@ -2067,6 +2096,191 @@ await test('v10: /calculator is linked from the board header, /stats, /changes, 
   assert.ok(sm.text.includes('<loc>https://app-price-board.example/calculator</loc>'), 'sitemap lists /calculator');
   const nf = await call(worker, env, '/api/nope');
   assert.ok(nf.body.endpoints.includes('/calculator'), 'the 404 endpoint list names /calculator');
+});
+
+// ── v13: embeddable charts (/chart/gap.svg, /chart/changes.svg) and the daily_changes table ──
+
+await test('v13: /chart/gap.svg draws the stored daily price_index rows (200, image/svg+xml, 5-min cache)', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const DAY = 86400000;
+  const dayOf = (k) => new Date(Date.now() - k * DAY).toISOString().slice(0, 10);
+  db.index.set(dayOf(2), { day: dayOf(2), median_gap_pct: 70, avg_gap_pct: 69, matched: 120, free_rows: 1, source_wins: '{}', cheapest_blend_usd: 0.0002, median_cheapest_usd: 0.04, diem_staked: 29500, total_models: '{}', created_at: `${dayOf(2)}T00:10:00.000Z`, updated_at: null, spot_ok: 1, surplus_markets: 50, surplus_spot_matched: 10 });
+  db.index.set(dayOf(1), { day: dayOf(1), median_gap_pct: 72.5, avg_gap_pct: 70, matched: 130, free_rows: 1, source_wins: '{}', cheapest_blend_usd: 0.0002, median_cheapest_usd: 0.04, diem_staked: 29550, total_models: '{}', created_at: `${dayOf(1)}T00:10:00.000Z`, updated_at: null, spot_ok: 1, surplus_markets: 50, surplus_spot_matched: 10 });
+  const { res, text } = await call(worker, env, '/chart/gap.svg?days=4');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert.equal(res.headers.get('cache-control'), 'public, max-age=300');
+  assert.equal(res.headers.get('access-control-allow-origin'), '*');
+  assert.ok(text.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(text.includes('viewBox="0 0 480 180"'));
+  assert.ok(text.includes('72.5%') && text.includes('130'), 'the latest recorded gap and matched count inline');
+  assert.ok(text.includes('app-runway.automato.workers.dev'), 'attribution inside the SVG');
+  assert.ok(text.includes('2 of 4 days recorded'), 'two stored days; today and the oldest day are missing (a break, not a 0)');
+  assert.ok(!text.includes('no data yet'));
+  assert.ok(!/NaN|undefined/.test(text));
+  // the chart route is read-only: it reads D1 and never fetches upstream or writes a snapshot/index row
+  assert.equal(db.index.has(dayOf(0)), false, 'the chart route wrote no index row');
+  assert.equal(db.rows.size, 0, 'the chart route wrote no snapshot');
+  // theme=dark and days clamping through the route
+  const dark = await call(worker, env, '/chart/gap.svg?days=4&theme=dark');
+  assert.ok(dark.text.includes('fill="#161b22"'));
+  const clamped = await call(worker, env, '/chart/gap.svg?days=500');
+  assert.ok(clamped.text.includes('of 90 days'), 'days=500 clamps to 90');
+  const bad = await call(worker, env, '/chart/gap.svg?days=abc');
+  assert.ok(bad.text.includes('of 14 days'), 'days=abc falls back to 14');
+  const zero = await call(worker, env, '/chart/gap.svg?days=0');
+  assert.equal(zero.res.status, 200);
+  assert.ok(zero.text.includes('last 1 day') && !zero.text.includes('last 1 days'), 'days=0 clamps to 1 (and today has no row yet: honest panel)');
+});
+
+await test('v13: the daily job stores the day\'s change count once in daily_changes (null on the first day, never 0)', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  // first day ever: nothing earlier to compare against -> a row with a NULL count
+  await call(worker, env, '/api/stats');
+  assert.ok(db.dailyChanges.has(today), 'daily_changes row written with the snapshot');
+  assert.equal(db.dailyChanges.get(today).changes, null, 'the first day has no earlier day to compare: null, never 0');
+  assert.equal(db.dailyChanges.get(today).against_day, null);
+  // a second request the same day does not rewrite it
+  const before = { ...db.dailyChanges.get(today) };
+  await call(worker, env, '/api/stats');
+  assert.deepEqual(db.dailyChanges.get(today), before);
+  assert.equal(db.dailyChanges.size, 1);
+  // the changes chart with only a null-count day draws the honest panel, not a zero bar
+  const ch = await call(worker, env, '/chart/changes.svg?days=7');
+  assert.equal(ch.res.status, 200);
+  assert.equal(ch.res.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert.ok(ch.text.includes('no data yet'));
+  assert.ok(!ch.text.includes('rx="2.5"'));
+});
+
+await test('v13: daily_changes counts are exact from the snapshots; an earlier day with a price move gets its count backfilled', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const DAY = 86400000;
+  const dayOf = (k) => new Date(Date.now() - k * DAY).toISOString().slice(0, 10);
+  const prevDay = dayOf(1);
+  // a stored snapshot for yesterday with a venice price for gemini-4-carbon at $5/$25
+  const snapRow = (s, v, o, a) => ({ s, k: s.replace(/[^a-z0-9]/g, ''), v, o, a });
+  db.rows.set(prevDay, { day: prevDay, json: JSON.stringify({ day: prevDay, rows: [snapRow('gemini-4-carbon', [5, 25], [4, 20], null)], counts: {}, surplus: { spot_ok: true, markets: 2 } }), created_at: `${prevDay}T00:05:00.000Z` });
+  // today's live read (the fixture) has gemini-4-carbon on venice at $5/$25, openrouter $4/$20 -> no change on carbon;
+  // z-ai-glm-5-3 and openai-gpt-6-astra are new against yesterday, which is added (not a price change)
+  await call(worker, env, '/api/stats');
+  const today = dayOf(0);
+  const row = db.dailyChanges.get(today);
+  assert.ok(row, 'today has a daily_changes row');
+  assert.equal(row.against_day, prevDay);
+  assert.equal(typeof row.changes, 'number', 'a compared day has an exact numeric count');
+  assert.equal(row.changes, 0, 'no price change on the one shared model');
+  // yesterday got backfilled from its own snapshot: the first stored day has no earlier day -> null
+  const yRow = db.dailyChanges.get(prevDay);
+  assert.ok(yRow, 'the earlier stored day was backfilled');
+  assert.equal(yRow.changes, null, 'the earliest stored day has nothing earlier: null, never 0');
+  // now a stored two-days-ago snapshot with a DIFFERENT venice price for carbon: yesterday's count is exact
+  const db2 = fakeD1();
+  const env2 = { DB: db2 };
+  const d2 = dayOf(2);
+  db2.rows.set(d2, { day: d2, json: JSON.stringify({ day: d2, rows: [snapRow('gemini-4-carbon', [9, 25], [4, 20], null)], counts: {}, surplus: { spot_ok: true, markets: 2 } }), created_at: `${d2}T00:05:00.000Z` });
+  db2.rows.set(prevDay, { day: prevDay, json: JSON.stringify({ day: prevDay, rows: [snapRow('gemini-4-carbon', [5, 25], [4, 20], null)], counts: {}, surplus: { spot_ok: true, markets: 2 } }), created_at: `${prevDay}T00:05:00.000Z` });
+  await call(await freshWorker(), env2, '/api/stats');
+  assert.equal(db2.dailyChanges.get(prevDay).changes, 1, 'yesterday: venice carbon input 9 -> 5 = 1 price change, backfilled exactly');
+  assert.equal(db2.dailyChanges.get(prevDay).models, 1);
+  assert.equal(db2.dailyChanges.get(prevDay).against_day, d2);
+  assert.equal(db2.dailyChanges.get(d2).changes, null, 'the earliest day stays null');
+  // the changes chart now draws a bar for yesterday's count (1) and today's (0, a real zero)
+  const ch = await call(await freshWorker(), env2, '/chart/changes.svg?days=4');
+  assert.equal(ch.res.status, 200);
+  assert.ok(!ch.text.includes('no data yet'));
+  assert.ok(ch.text.includes('2 of 4 days recorded'));
+  assert.ok(ch.text.includes('stroke-dasharray="3 3"'), 'the two days before the snapshots are dashed');
+  assert.ok(ch.text.includes('app-runway.automato.workers.dev'));
+});
+
+await test('v13: /chart/gap.svg and /chart/changes.svg on an empty or failed D1 answer 200 with "no data yet", never a zero', async () => {
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  for (const path of ['/chart/gap.svg', '/chart/changes.svg']) {
+    const { res, text } = await call(worker, env, path);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+    assert.equal(res.headers.get('cache-control'), 'public, max-age=300');
+    assert.ok(text.includes('no data yet'));
+    assert.ok(text.includes('app-runway.automato.workers.dev'));
+    assert.ok(!text.includes('<polyline') && !text.includes('rx="2.5"'), 'no zero line, no zero bar');
+  }
+  // no DB bound at all
+  const noDb = await call(worker, {}, '/chart/gap.svg');
+  assert.equal(noDb.res.status, 200);
+  assert.ok(noDb.text.includes('no data yet'));
+  // a D1 whose reads all throw: still 200 and the honest panel
+  const broken = { prepare() { const s = { bind() { return s; }, async first() { throw new Error('D1 down'); }, async all() { throw new Error('D1 down'); }, async run() { return { success: true }; } }; return s; } };
+  for (const path of ['/chart/gap.svg', '/chart/changes.svg']) {
+    const { res, text } = await call(worker, { DB: broken }, path);
+    assert.equal(res.status, 200);
+    assert.ok(text.includes('no data yet'));
+  }
+});
+
+await test('v13: /cards#embed lists the badges and both charts with markdown + html snippets; named in llms.txt, /api/stats, sitemap, /stats and the board', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const cards = await call(worker, env, '/cards');
+  assert.equal(cards.res.status, 200);
+  for (const s of ['id="embed"', '/badge/site.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', 'Markdown', 'HTML', 'theme=dark', 'https://app-price-board.example/chart/gap.svg?days=14', 'https://app-price-board.example/stats', 'https://app-price-board.example/changes', 'https://app-price-board.example/']) {
+    assert.ok(cards.text.includes(s), `/cards#embed has ${s}`);
+  }
+  assert.ok(cards.text.includes('[![daily cross-venue inference price gap](https://app-price-board.example/chart/gap.svg?days=14)](https://app-price-board.example/stats)'), 'gap chart markdown snippet links back to /stats');
+  assert.ok(cards.text.includes('[![inference price changes per day](https://app-price-board.example/chart/changes.svg?days=14)](https://app-price-board.example/changes)'), 'changes chart markdown snippet links back to /changes');
+  const llms = await call(worker, env, '/llms.txt');
+  for (const s of ['/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/cards#embed', 'no data yet', 'theme=dark', 'daily_changes', '1..90']) assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
+  const stats = await call(worker, env, '/api/stats');
+  assert.equal(stats.body.charts.gap, '/chart/gap.svg?days=14');
+  assert.equal(stats.body.charts.changes, '/chart/changes.svg?days=14');
+  assert.equal(stats.body.charts.embed_page, '/cards#embed');
+  const sm = await call(worker, env, '/sitemap.xml');
+  assert.ok(sm.text.includes('<loc>https://app-price-board.example/cards</loc>'));
+  const statsPage = await call(worker, env, '/stats');
+  assert.ok(statsPage.text.includes('/cards#embed'), '/stats links to the embed gallery');
+  const nf = await call(worker, env, '/api/nope');
+  assert.ok(nf.body.endpoints.includes('/chart/gap.svg?days=14') && nf.body.endpoints.includes('/chart/changes.svg?days=14'));
+  const { readFileSync } = await import('node:fs');
+  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.ok(boardHtml.includes('href="/cards#embed"'), 'the board header links to the embed gallery');
+  assert.ok(boardHtml.includes('GET /chart/gap.svg?days=14') && boardHtml.includes('GET /chart/changes.svg?days=14'), 'the board API list names both charts');
+  assert.ok(boardHtml.includes('GET /cards'), 'the board API list still names /cards');
+});
+
+await test('v13: the charts do not change /mcp, /calculator or /api/usage', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  // /mcp GET still describes the 5 tools
+  const mcp = await call(worker, env, '/mcp');
+  assert.equal(mcp.res.status, 200);
+  assert.equal(mcp.body.tools.length, 5);
+  // /calculator still answers 200 with its script
+  const calc = await call(worker, env, '/calculator');
+  assert.equal(calc.res.status, 200);
+  assert.ok(calc.text.includes('Stack bill: several models at once'));
+  // /api/usage still answers 200 with the 14-day window
+  const usage = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(usage.res.status, 200);
+  assert.equal(usage.body.days.length, 14);
+  // a chart hit is counted in request_log as its own path (never as a page view or an embed)
+  await call(worker, env, '/chart/gap.svg');
+  await new Promise((r) => setTimeout(r, 30));
+  const usage2 = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(usage2.res.status, 200);
+  assert.ok(usage2.body.today.other >= 1, 'a chart hit is counted (grouped as other, not page/card/badge)');
 });
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

@@ -306,6 +306,22 @@ function fakeD1(opts = {}) {
           }
           return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
         }
+        // v14: the JSON-RPC methods and client names recorded under path_group mcp_method / mcp_client
+        const mc = /SELECT path AS (method|client), SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = '(mcp_method|mcp_client)'/.exec(sql);
+        if (mc) {
+          const [from, to] = args;
+          const grp = mc[2];
+          const key = mc[1];
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || r.path_group !== grp) continue;
+            const cur = g.get(r.path) ?? { [key]: r.path, hits: 0, last_day: null };
+            cur.hits += r.hits;
+            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
+            g.set(r.path, cur);
+          }
+          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
+        }
         return { results: [] };
       },
       async run() {
@@ -445,12 +461,19 @@ await test('worker: an MCP tools/call is counted per tool name, and is not an ex
   await post({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'no_such_tool', arguments: {} } });
   const u = await call(worker, env, '/api/usage');
   assert.equal(u.res.status, 200);
-  assert.equal(u.body.mcp_tool_calls.total, 3, 'two get_model_price + one diem; the unknown tool is not counted');
+  // v14: every tools/call in the body is attributed by name; an unknown name is counted as 'invalid'
+  // (never dropped: a zero is only a zero when the read says so)
+  assert.equal(u.body.mcp_tool_calls.total, 4, 'two get_model_price + one diem + one unknown tool as invalid');
   const tools = Object.fromEntries(u.body.mcp_tool_calls.tools.map((t) => [t.tool, t.calls]));
-  assert.deepEqual(tools, { get_model_price: 2, diem: 1 });
+  assert.deepEqual(tools, { get_model_price: 2, diem: 1, invalid: 1 });
   assert.equal(u.body.today.mcp_calls, 4, '4 POST /mcp requests (the unknown tool is still a request)');
   assert.equal(u.body.today.total, 4, 'tool calls are not counted as extra requests');
   assert.ok(u.body.mcp_tool_calls.tools.every((t) => t.last_day === new Date().toISOString().slice(0, 10)));
+  // v14: the JSON-RPC methods and the clients that named themselves
+  const methods = Object.fromEntries(u.body.mcp_methods.methods.map((m) => [m.method, m.calls]));
+  assert.deepEqual(methods, { 'tools/call': 4 }, 'each tools/call message counted once by method');
+  assert.deepEqual(u.body.mcp_clients, { total: 0, clients: [] }, 'no initialize: no client name, and no made-up one');
+  assert.equal(u.body.today.total, 4, 'attribution rows are never extra requests');
 });
 
 await test('worker: a failed DB write never changes a response or a status code, and the usage read is unavailable, never 0', async () => {
@@ -529,6 +552,133 @@ await test('worker: /api/usage is named in llms.txt, the 404 endpoint list and t
   const { readFileSync } = await import('node:fs');
   const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
   assert.ok(boardHtml.includes('/api/usage'), 'the board API list names /api/usage');
+});
+
+// ── Part 3: v14 — per-tool attribution, JSON-RPC methods and client names ──
+
+await test('v14: summarizeUsage reports mcp_methods and mcp_clients, and none of them count as requests', () => {
+  const today = '2026-12-29';
+  const days = usageDayWindow(today, 14);
+  const s = summarizeUsage({
+    dayRows: [
+      { day: today, path_group: 'mcp', hits: 2 },
+      { day: today, path_group: 'mcp_tool', hits: 5 },
+      { day: today, path_group: 'mcp_method', hits: 7 },
+      { day: today, path_group: 'mcp_client', hits: 2 },
+    ],
+    toolRows: [{ tool: 'diem', hits: 3, last_day: today }, { tool: 'invalid', hits: 2, last_day: today }],
+    methodRows: [{ method: 'tools/call', hits: 5, last_day: today }, { method: 'initialize', hits: 2, last_day: today }],
+    clientRows: [{ client: 'claude-ai', hits: 2, last_day: today }],
+  }, { today, days });
+  assert.equal(s.today.mcp_calls, 2, 'the request total is the POSTs only');
+  assert.equal(s.today.total, 2, 'attribution rows (tool/method/client) are never requests');
+  assert.equal(s.mcp_tool_calls.total, 5);
+  assert.deepEqual(s.mcp_tool_calls.tools.map((t) => [t.tool, t.calls]), [['diem', 3], ['invalid', 2]]);
+  assert.equal(s.mcp_methods.total, 7);
+  assert.deepEqual(s.mcp_methods.methods.map((m) => [m.method, m.calls]), [['tools/call', 5], ['initialize', 2]]);
+  assert.equal(s.mcp_clients.total, 2);
+  assert.deepEqual(s.mcp_clients.clients, [{ client: 'claude-ai', calls: 2, last_day: today }]);
+  assert.equal(s.today.recorded, true);
+  // an empty read: both new blocks are empty, never a made-up client
+  const e = summarizeUsage(null, { today });
+  assert.deepEqual(e.mcp_methods, { total: 0, methods: [] });
+  assert.deepEqual(e.mcp_clients, { total: 0, clients: [] });
+});
+
+await test('v14: an unknown path group of attribution kind never leaks into the request totals', () => {
+  const today = '2026-12-29';
+  const days = usageDayWindow(today, 14);
+  // only attribution rows arrived (no mcp request row): the day is recorded, the request total is 0
+  const s = summarizeUsage({ dayRows: [{ day: today, path_group: 'mcp_method', hits: 3 }] }, { today, days });
+  assert.equal(s.today.total, 0);
+  assert.equal(s.today.mcp_calls, 0);
+  assert.equal(s.today.recorded, true, 'attribution rows mean the day was recorded');
+});
+
+await test('v14 worker: tools/call per tool, invalid names, JSON-RPC methods and the client name are all recorded', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const post = async (body) => {
+    const waits = [];
+    const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }, body: JSON.stringify(body),
+    }), env, { waitUntil: (p) => { waits.push(p); } });
+    await res.text();
+    await Promise.all(waits);
+    return res;
+  };
+  // a real client handshake: initialize names the client, then tools/list, then two tools/call
+  await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Claude AI', version: '1.0' } } });
+  await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  await post({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'diem', arguments: {} } });
+  await post({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 1 } } });
+  // a batch of two tools/call + a notification: both tools counted, the notification is a method
+  await post([
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'price_index', arguments: {} } },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'price_changes', arguments: {} } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+  ]);
+  // a bad name, a non-string name and a probe method: all attributed honestly
+  await post({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'nope', arguments: {} } });
+  await post({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 42, arguments: {} } });
+  await post({ jsonrpc: '2.0', id: 9, method: 'resources/list' });
+  // a body that is not JSON at all: the request is still counted as /mcp, no tool/method rows
+  const raw = await worker.fetch(new Request('https://app-price-board.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"jsonrpc":' }), env, { waitUntil: (p) => p });
+  assert.equal(raw.status, 400, 'malformed JSON is still a 400');
+  await raw.text();
+  await new Promise((r) => setTimeout(r, 30));
+  const u = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(u.res.status, 200);
+  const tools = Object.fromEntries(u.body.mcp_tool_calls.tools.map((t) => [t.tool, t.calls]));
+  assert.deepEqual(tools, { diem: 1, cheapest_models: 1, price_index: 1, price_changes: 1, invalid: 2 }, 'every tools/call attributed; a bad or non-string name is invalid');
+  assert.equal(u.body.mcp_tool_calls.total, 6);
+  const methods = Object.fromEntries(u.body.mcp_methods.methods.map((m) => [m.method, m.calls]));
+  assert.deepEqual(methods, { 'tools/call': 6, initialize: 1, 'tools/list': 1, 'notifications/initialized': 1, other: 1 }, 'six tools/call messages (one per call, batch included); the probe method collapses to other');
+  assert.deepEqual(u.body.mcp_clients.clients.map((c) => [c.client, c.calls]), [['claude-ai', 1]], 'the client name is lowercased into a safe label');
+  assert.equal(u.body.today.mcp_calls, 9, '9 POST /mcp requests (the bad JSON one too)');
+  assert.equal(u.body.today.total, 9, 'tool, method and client rows are not extra requests');
+});
+
+await test('v14 worker: a client name with odd characters is reduced to a safe label, and never stored raw', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: '  My  Client/1.2 (weird;chars)!! ' } } }),
+  }), env, { waitUntil: (p) => p });
+  await res.text();
+  await new Promise((r) => setTimeout(r, 30));
+  const rows = [...env.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_client');
+  assert.equal(rows.length, 1);
+  assert.ok(/^[a-z0-9._-]+$/.test(rows[0].path), `the client label is safe: ${rows[0].path}`);
+  assert.ok(rows[0].path.length <= 40);
+  assert.ok(rows[0].path.startsWith('my-client-1.2'), rows[0].path);
+});
+
+await test('v14 worker: a failed request_log write still leaves the MCP response and status untouched', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1({ requestLogFails: true }) };
+  const waits = [];
+  const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'diem', arguments: {} } }),
+  }), env, { waitUntil: (p) => { waits.push(p); } });
+  assert.equal(res.status, 200);
+  const j = await res.json();
+  assert.equal(j.jsonrpc, '2.0');
+  assert.ok(j.result && Array.isArray(j.result.content), 'the tools/call result is intact');
+  await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+});
+
+await test('v14: the server card paths are grouped as other, not as a page view or an API call', () => {
+  for (const p of ['/.well-known/mcp.json', '/.well-known/mcp/server-card.json']) {
+    const g = normalizePath(p);
+    assert.equal(g.path, p, `${p} keeps its own path`);
+    assert.equal(g.path_group, 'other', `${p} is not a page view`);
+  }
 });
 
 console.log(`\n${passed} usage tests passed${process.exitCode ? ' (with failures)' : ''}`);
