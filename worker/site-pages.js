@@ -10,6 +10,7 @@ import { p1m, pct1 } from './pages.js';
 import { embedGalleryHtml } from './chart.js';
 import { indexHistorySvg, diemLineSvg } from './charts.js';
 import { CARD_NAMES, CARD_TITLES } from './cards.js';
+import { SPOT_NOTE } from './lib.js';
 
 const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
 const srcCls = (s) => (s === 'venice' ? 'v' : s === 'openrouter' ? 'o' : s === 'antseed' ? 'a' : 's');
@@ -95,7 +96,8 @@ ${tile('AntSeed', fmtNum(byV.antseed ?? 0), 'changes')}
 ${tile('Surplus', fmtNum(byV.surplus ?? 0), 'changes')}
 ${tile('Gaps', br.gaps && br.gaps.models_with_gap !== null && br.gaps.models_with_gap !== undefined ? fmtNum(br.gaps.models_with_gap) : '—', br.gaps && br.gaps.median_gap_pct !== null && br.gaps.median_gap_pct !== undefined ? `median ${pct1(br.gaps.median_gap_pct)}` : 'not measured')}
 </div>` : ''}
-  ${movers.length ? `<h3 style="margin-top:12px">Biggest moves</h3><div class="scroll"><table><thead><tr><th class="left">Model</th><th class="left">Venue</th><th>Old</th><th>New</th><th class="left">Moved</th></tr></thead><tbody>${movers.map((m) => `<tr><td class="left"><a href="/m/${encodeURIComponent(m.slug ?? '')}">${esc(m.name ?? m.slug ?? '—')}</a></td><td class="left">${esc(m.venue ?? m.source ?? '—')}${m.field ? ` <span class="tiny muted">${esc(m.field)}</span>` : ''}</td><td>${esc(p1m(m.from))}</td><td>${esc(p1m(m.to))}</td><td class="left"><span class="pill ${m.word === 'raised' ? 'warn' : 'ok'}">${esc(m.word ?? '—')}</span></td></tr>`).join('')}</tbody></table></div>` : ''}
+  ${movers.length ? `<h3 style="margin-top:12px">Biggest moves</h3><div class="scroll"><table><thead><tr><th class="left">Model</th><th class="left">Venue</th><th>Old</th><th>New</th><th class="left">Moved</th></tr></thead><tbody>${movers.map((m) => `<tr><td class="left"><a href="/m/${encodeURIComponent(m.slug ?? '')}">${esc(m.name ?? m.slug ?? '—')}</a></td><td class="left">${esc(m.venue ?? m.source ?? '—')}${m.spot === true ? ' <span class="pill warn">spot</span>' : ''}${m.field ? ` <span class="tiny muted">${esc(m.field)}</span>` : ''}</td><td>${esc(p1m(m.from))}</td><td>${esc(p1m(m.to))}</td><td class="left"><span class="pill ${m.word === 'raised' ? 'warn' : 'ok'}">${esc(m.word ?? '—')}</span></td></tr>`).join('')}</tbody></table></div>` : ''}
+  ${movers.some((m) => m.spot === true) ? `<p class="tiny muted" id="spot-note" style="margin:6px 0 0">${esc(br.spot_note ?? SPOT_NOTE)}</p>` : ''}
   <p class="tiny muted" style="margin-top:10px">Computed from the two stored daily snapshots only (never a live read), so every direction word comes from the old → new pair printed beside it. <a href="/changes">Every price change →</a> · JSON: <a href="/api/daily-brief" class="mono">/api/daily-brief</a></p>
 </section>`;
   } else {
@@ -201,7 +203,7 @@ export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
     ['GET /api/history?slug=&lt;slug&gt;', 'Price per venue by UTC day, from the stored snapshots.'],
     ['GET /api/watchlist?slugs=a,b,c', 'The board rows for a slug list.'],
     ['GET /api/changes', 'What changed vs the last stored UTC day snapshot, with the coverage gates (<span class="mono">gates</span>) and <span class="mono">last_changed</span> — per (model, source) row: the day its price last moved, <span class="mono">days_flat</span>, and <span class="mono">unchanged_since</span> for a flat row, so a price that has not moved is never read as today\'s evidence.'],
-    ['GET /api/daily-brief', 'The self-writing daily brief from the two latest stored snapshots: headline, text, top movers, gaps, coverage and the <span class="mono">post</span> block. 5-minute cache; <span class="mono">?fresh=1</span> bypasses it; 503 <span class="mono">unavailable:true</span> with fewer than two stored days.'],
+    ['GET /api/daily-brief', 'The self-writing daily brief from the two latest stored snapshots: headline, text, top movers, gaps, coverage and the <span class="mono">post</span> block. <span class="mono">spot_note</span> defines a <span class="mono">spot: true</span> flag (spot = the live Surplus spot best ask from <span class="mono">/api/markets</span>, which varies per offer and is not a posted list price) and <span class="mono">definitions</span> defines every other field in plain words. The same <span class="mono">spot_note</span> rides on every payload that can show a spot flag. 5-minute cache; <span class="mono">?fresh=1</span> bypasses it; 503 <span class="mono">unavailable:true</span> with fewer than two stored days.'],
     ['GET /api/alerts', 'The same diff as JSON, shaped for alerts.'],
     ['GET /api/movers?n=12', 'Biggest movers since yesterday: the largest price change per 1M tokens.'],
     ['GET /api/cheapest?n=20', 'Matched, priced models ranked by cheapest blended price.'],
@@ -212,7 +214,7 @@ export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
     ['GET /api/antseed', 'AntSeed network summary.'],
     ['GET /api/surplus', 'Surplus Intelligence reference matrix and live spot stats.'],
     ['GET /api/health', 'What is fresh and what failed, plus <span class="mono">cron</span>: the daily job\'s last run.'],
-    ['GET /api/usage', 'The board\'s own traffic from its request log: per day for 14 days, today\'s top paths and referer hosts, MCP tool calls by name and <span class="mono">by_client</span> (client -> tool -> calls, from the request\'s Mcp-Session-Id; a call with no known session is <span class="mono">unattributed</span>), MCP methods and client names.'],
+    ['GET /api/usage', 'The board\'s own traffic from its request log: per day for 14 days, today\'s top paths and referer hosts, MCP tool calls by name and <span class="mono">by_client</span> (client -> tool -> calls, from the request\'s Mcp-Session-Id; a call with no known session is <span class="mono">unattributed</span>), MCP methods and client names. v22: <span class="mono">mcp_tool_calls.sessions</span> {total, dependent, independent, unknown, unknown_pre_v22, unknown_no_data, unattributed_calls} and <span class="mono">.calls</span> {total, dependent, independent, unknown, unattributed} — a session is <span class="mono">dependent</span> (a conversation) when one of its tools/call messages passed an argument (a model slug, source name, venue or model id) that had appeared in the result of an EARLIER tools/call in the same session, otherwise <span class="mono">independent</span> (a list or a probe); a session with no post-v22 entity data is <span class="mono">unknown</span>, never independent, and a call with no session id or a session id the server never issued is <span class="mono">unattributed</span>, never classified. <span class="mono">sessions_line</span> is the same counts in one sentence and <span class="mono">definitions</span> defines every term.'],
     ['GET /api/prices.csv', 'The table as CSV.'],
   ];
   const rows = endpoints.map(([ep, desc]) => `<tr><td class="left mono nowrap">${ep}</td><td class="left wrap-ok">${desc}</td></tr>`).join('');

@@ -1376,5 +1376,232 @@ await test('worker: a low-coverage pair alarms on /api/daily-brief, /api/changes
   assert.equal(data.gap.suppressed, true);
 });
 
+// ── v21 (#5240, Horizon Pulse): what "spot": true means, stated right beside the blend/gap note ──
+await test('v21 spot_note: the brief defines spot next to the gap/blend note, and every spot mover is explained by it', async () => {
+  // the note is one exported constant (worker/lib.js SPOT_NOTE) so the JSON, the card, the page and
+  // the MCP tool can never say different things
+  const { SPOT_NOTE } = await import('../worker/lib.js');
+  assert.equal(typeof SPOT_NOTE, 'string');
+  assert.ok(/^spot = /.test(SPOT_NOTE), 'starts with "spot = "');
+  assert.ok(/Surplus Intelligence/.test(SPOT_NOTE) && /\/api\/markets/.test(SPOT_NOTE), 'names the venue and the endpoint');
+  assert.ok(/varies per offer/.test(SPOT_NOTE), 'says it varies per offer');
+  assert.ok(/not a posted list price/.test(SPOT_NOTE), 'says it is not a posted list price');
+  assert.ok(/non-spot row is a posted list price/.test(SPOT_NOTE), 'says what a non-spot row is');
+  assert.ok(/public price list/.test(SPOT_NOTE), 'names where a posted list price comes from');
+  assert.equal(SPOT_NOTE, SPOT_NOTE.trim(), 'one line, no trailing space');
+
+  // the pure brief: spot_note on the payload and inside the gaps block (next to the gap/blend note)
+  const b = dailyBrief({ cur: CUR, prev: PREV });
+  assert.equal(b.spot_note, SPOT_NOTE, 'the brief carries spot_note');
+  assert.equal(b.gaps.spot_note, SPOT_NOTE, 'and gaps.spot_note sits beside gaps.note (the blend/gap rule)');
+  assert.ok(/a gap = blended/.test(b.gaps.note), 'the gap note is still the blend/gap rule');
+  assert.notEqual(b.gaps.note, b.gaps.spot_note, 'the two notes are distinct');
+  // CUR/PREV move the surplus spot ask 0.004 -> 0.002: that move is flagged spot, and the note explains it
+  const spotMoves = b.top_movers.filter((m) => m.spot === true);
+  assert.ok(spotMoves.length >= 1, 'the fixture has a spot top mover');
+  for (const m of spotMoves) assert.equal(m.source, 'surplus', 'only a surplus move is flagged spot');
+  const nonSpot = b.top_movers.filter((m) => m.spot !== true);
+  for (const m of nonSpot) assert.notEqual(m.source, 'surplus', 'a surplus move is always flagged spot');
+  // a day with no surplus move at all still carries the definition (the note is not conditional)
+  const noSpot = dailyBrief({
+    cur: { day: '2026-12-29', rows: [{ k: 'x', s: 'x', v: [2, 4], o: null, a: null, x: null }] },
+    prev: { day: '2026-12-28', rows: [{ k: 'x', s: 'x', v: [1, 2], o: null, a: null, x: null }] },
+  });
+  assert.equal(noSpot.spot_note, SPOT_NOTE, 'spot_note is on every brief, spot move or not');
+  assert.equal(noSpot.top_movers.some((m) => m.spot === true), false, 'no spot move in that fixture');
+  assert.equal(noSpot.gaps.spot_note, SPOT_NOTE);
+});
+
+await test('v21 spot_note: /api/daily-brief, /api/changes, /api/movers and the MCP price_changes tool all carry the same definition', async () => {
+  stubFetch();
+  const { SPOT_NOTE } = await import('../worker/lib.js');
+  const worker = await freshWorker();
+  const { db } = seededDb();
+  const env = { DB: db };
+  const brief = await call(worker, env, '/api/daily-brief?fresh=1');
+  assert.equal(brief.res.status, 200);
+  assert.equal(brief.body.spot_note, SPOT_NOTE, '/api/daily-brief carries spot_note');
+  assert.equal(brief.body.gaps.spot_note, SPOT_NOTE, 'next to the blend/gap note inside gaps');
+  // the seeded pair moves the surplus spot ask 0.004 -> 0.002 as well as the venice input: the
+  // spot move is in top_movers and flagged spot; the venice move is not flagged
+  assert.ok(brief.body.top_movers.some((m) => m.spot === true && m.source === 'surplus'));
+  const veniceMove = brief.body.top_movers.find((m) => m.source === 'venice');
+  assert.ok(veniceMove && veniceMove.spot === undefined, 'a non-spot mover carries no spot flag');
+  // /api/changes: the same sentence on the response
+  const changes = await call(worker, env, '/api/changes');
+  assert.equal(changes.res.status, 200);
+  assert.equal(changes.body.spot_note, SPOT_NOTE, '/api/changes carries spot_note');
+  // /api/movers: the same sentence
+  const movers = await call(worker, env, '/api/movers');
+  assert.equal(movers.res.status, 200);
+  assert.equal(movers.body.spot_note, SPOT_NOTE, '/api/movers carries spot_note');
+  // the MCP price_changes tool: the same sentence, and every change row keeps its spot flag
+  const mcp = await call(worker, env, '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'price_changes', arguments: {} } }) });
+  const payload = JSON.parse(mcp.text);
+  const tool = payload.result ?? payload;
+  const data = tool.structuredContent ?? JSON.parse(tool.content?.[0]?.text ?? '{}');
+  assert.equal(data.spot_note, SPOT_NOTE, 'the MCP price_changes result carries spot_note');
+  assert.ok(Array.isArray(data.changes) && data.changes.length >= 1);
+  for (const c of data.changes) assert.equal(typeof c.spot, 'boolean', 'every change row carries spot: true|false');
+  assert.ok(data.changes.some((c) => c.spot === true), 'the surplus spot change is flagged true');
+  // the tool description states the definition too (a client that reads tools/list sees it)
+  const list = await call(worker, env, '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
+  const listed = (JSON.parse(list.text)?.result?.tools ?? []).find((t) => t.name === 'price_changes');
+  assert.ok(/spot_note/.test(listed.description) && /varies per offer/.test(listed.description), 'price_changes description names spot_note');
+});
+
+await test('v21 spot_note: every other JSON surface that carries a `spot` flag carries the same definition (REST + MCP get_model_price / cheapest_models)', async () => {
+  stubFetch();
+  const { SPOT_NOTE } = await import('../worker/lib.js');
+  const worker = await freshWorker();
+  const { db } = seededDb();
+  const env = { DB: db };
+  // REST payloads whose rows/entries can carry `spot: true|false`
+  for (const p of ['/api/prices', '/api/model?slug=gemini-4-carbon', '/api/cheapest', '/api/gaps', '/api/alerts', '/api/stats', '/api/board', '/api/watchlist?slugs=gemini-4-carbon']) {
+    const r = await call(worker, env, p);
+    assert.equal(r.res.status, 200, `${p} answers 200`);
+    assert.equal(r.body.spot_note, SPOT_NOTE, `${p} carries spot_note`);
+  }
+  // the board's surplus block: the read-status note is `spot_read_note`, never `spot_note` (one name,
+  // one meaning: spot_note is the definition everywhere)
+  const prices = await call(worker, env, '/api/prices');
+  assert.equal(prices.body.surplus.spot_note, undefined, 'surplus.spot_note is gone — spot_note means the definition only');
+  assert.ok('spot_read_note' in prices.body.surplus, 'the split-read note is kept as surplus.spot_read_note');
+  assert.equal(typeof prices.body.rows[0].cheapest.spot, 'boolean', 'a cheapest side still carries its spot flag');
+  // the two MCP tools that share the shape (a `spot: true` on cheapest_including_spot / a ranked model)
+  for (const [name, args, expected] of [
+    ['get_model_price', { model: 'gemini-4-carbon' }, (d) => d.fetched_at],
+    ['cheapest_models', { n: 2 }, (d) => d.models],
+  ]) {
+    const mcp = await call(worker, env, '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+    const payload = JSON.parse(mcp.text);
+    const tool = payload.result ?? payload;
+    const data = tool.structuredContent ?? JSON.parse(tool.content?.[0]?.text ?? '{}');
+    assert.equal(data.spot_note, SPOT_NOTE, `MCP ${name} carries spot_note`);
+    assert.ok(expected(data), `MCP ${name} still returns its payload`);
+  }
+  const list = await call(worker, env, '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
+  const tools = JSON.parse(list.text)?.result?.tools ?? [];
+  for (const name of ['get_model_price', 'cheapest_models']) {
+    const t = tools.find((x) => x.name === name);
+    assert.ok(/spot_note/.test(t.description) && /varies per offer/.test(t.description), `${name} description names spot_note`);
+  }
+});
+
+await test('v21 definitions: the brief defines every field a stranger cannot parse, spot included', async () => {
+  stubFetch();
+  const { SPOT_NOTE } = await import('../worker/lib.js');
+  const { BRIEF_DEFINITIONS } = await import('../worker/brief.js');
+  assert.equal(typeof BRIEF_DEFINITIONS, 'object');
+  assert.equal(BRIEF_DEFINITIONS.spot, SPOT_NOTE, 'the spot definition is inside definitions too');
+  // every field a move entry / the payload carries has a plain-words definition
+  for (const k of ['spot', 'source', 'field', 'from', 'to', 'delta', 'pct', 'dir', 'word', 'direction', 'halved', 'doubled', 'changes', 'skipped', 'by_venue', 'gaps', 'dominant', 'named_models', 'nameable_models', 'directions_from', 'diff_checked']) {
+    assert.ok(typeof BRIEF_DEFINITIONS[k] === 'string' && BRIEF_DEFINITIONS[k].length > 8, `definitions.${k} is a plain sentence`);
+  }
+  const b = dailyBrief({ cur: CUR, prev: PREV });
+  assert.deepEqual(b.definitions, BRIEF_DEFINITIONS, 'the pure brief carries definitions');
+  const worker = await freshWorker();
+  const { db } = seededDb();
+  const env = { DB: db };
+  const brief = await call(worker, env, '/api/daily-brief?fresh=1');
+  assert.equal(brief.res.status, 200);
+  assert.equal(brief.body.definitions.spot, SPOT_NOTE, '/api/daily-brief carries definitions on the wire');
+  assert.ok(!/NaN|undefined/.test(JSON.stringify(brief.body.definitions)));
+});
+
+await test('v21 spot_note: the brief card, the /changes page and the landing page brief print the spot definition where spot is shown', async () => {
+  stubFetch();
+  const { SPOT_NOTE } = await import('../worker/lib.js');
+  const { cardDrawList, statCardSvg } = await import('../worker/cards.js');
+  const { measureWidth } = await import('../worker/draw.js');
+  const worker = await freshWorker();
+  const { db } = seededDb();
+  const env = { DB: db };
+  // ── the card: a day whose biggest move IS a spot ask draws the definition under the move ──
+  // (the seeded pair's biggest move is venice; this fixture halves the surplus spot ask only)
+  const spotBrief = dailyBrief({
+    cur: { day: '2026-12-29', rows: [{ k: 'g', s: 'gemini-4-carbon', v: [1, 2], o: [4, 20], a: null, x: [0.002, 0.02], f: 0 }] },
+    prev: { day: '2026-12-28', rows: [{ k: 'g', s: 'gemini-4-carbon', v: [1, 2], o: [4, 20], a: null, x: [0.004, 0.02], f: 0 }] },
+  });
+  assert.equal(spotBrief.biggest.spot, true, 'fixture: the biggest move is a spot ask');
+  const at = '2026-12-29T06:00:00Z';
+  const list = cardDrawList('brief', { fetched_at: at, brief: spotBrief }, { at });
+  const texts = list.items.filter((i) => i.t === 'text').map((i) => i.text);
+  const joined = texts.join(' ');
+  assert.ok(joined.includes('surplus spot input'), 'the card labels the move surplus spot');
+  // wrapText drops a trailing ';' at a line break, so compare the drawn words with separators folded
+  const flat = (t) => t.replace(/[;]/g, ' ').replace(/\s+/g, ' ').trim();
+  assert.ok(flat(joined).includes(flat(SPOT_NOTE)), `the card draws the whole spot note: ${joined}`);
+  const spotIdx = joined.indexOf('spot = the live Surplus');
+  assert.ok(spotIdx >= 0 && !joined.slice(spotIdx, spotIdx + 260).includes('...'), 'the spot note is drawn whole, not cut with ...');
+  // every line of the note is a real line on the card, under the move it explains (no line runs off the card).
+  // Text is measured by its anchor, the way it is drawn: end-anchored labels (the "automato" mark, the
+  // date) end at x, so their left edge is x - width, never x + width.
+  const rightEdge = (it) => {
+    const w = measureWidth(it.text, it.size, { weight: it.weight ?? 400, spacing: it.spacing ?? 0 });
+    return it.anchor === 'end' ? it.x : it.anchor === 'middle' ? it.x + w / 2 : it.x + w;
+  };
+  for (const it of list.items) if (it.t === 'text') assert.ok(rightEdge(it) <= 1150.01, `card text fits: ${it.text} ends at ${rightEdge(it).toFixed(1)}`);
+  // the spot note lines are 13px text inside the right panel (x=640), so they must also end inside 1144
+  const noteLines = list.items.filter((it) => it.t === 'text' && it.x === 640 && it.size === 13 && it.text.length > 0 && SPOT_NOTE.includes(it.text.split(' ').slice(0, 3).join(' ')));
+  assert.ok(noteLines.length >= 2, `the note is drawn as wrapped lines: ${noteLines.length}`);
+  for (const it of noteLines) assert.ok(rightEdge(it) <= 1144.01, `spot note line fits: ${it.text}`);
+  const svgSpot = statCardSvg('brief', { fetched_at: at, brief: spotBrief }, { at });
+  assert.ok(!/NaN|undefined/.test(svgSpot));
+  // a day whose biggest move is NOT a spot ask: no spot label, no spot note (the note is shown where spot is shown)
+  const noSpotBrief = dailyBrief({
+    cur: { day: '2026-12-29', rows: [{ k: 'g', s: 'gemini-4-carbon', v: [0.225, 25], o: [4, 20], a: null, x: null, f: 0 }] },
+    prev: { day: '2026-12-28', rows: [{ k: 'g', s: 'gemini-4-carbon', v: [0.45, 25], o: [4, 20], a: null, x: null, f: 0 }] },
+  });
+  assert.notEqual(noSpotBrief.biggest.spot, true);
+  const noSpotText = cardDrawList('brief', { fetched_at: at, brief: noSpotBrief }, { at }).items.filter((i) => i.t === 'text').map((i) => i.text).join(' ');
+  assert.ok(!noSpotText.includes('spot = the live Surplus'), 'no spot note when the move shown is not a spot ask');
+  // a low-coverage day whose one row-backed move is a spot ask draws the note too
+  const mk = (n, extra, fresh, x) => [
+    ...Array.from({ length: n }, (_, i) => ({ k: 'm' + i, s: 'm-' + i, v: [1, 2], o: [4, 8], a: null, x: i === 0 ? x : null, f: 0 })),
+    ...Array.from({ length: extra }, (_, i) => ({ k: 'old' + i, s: 'old-' + i, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
+    ...Array.from({ length: fresh }, (_, i) => ({ k: 'new' + i, s: 'new-' + i, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
+  ];
+  const lowSpot = dailyBrief({ cur: { day: '2026-12-29', rows: mk(85, 0, 15, [0.002, 0.02]) }, prev: { day: '2026-12-28', rows: mk(85, 15, 0, [0.004, 0.02]) } });
+  assert.equal(lowSpot.low_coverage, true);
+  assert.equal(lowSpot.biggest.spot, true, 'fixture: the row-backed move is a spot ask');
+  const lowText = cardDrawList('brief', { fetched_at: at, brief: lowSpot }, { at }).items.filter((i) => i.t === 'text').map((i) => i.text).join(' ');
+  assert.ok(lowText.includes('LOW COVERAGE') && lowText.includes('NO DAY TOTAL'), 'the low-coverage card still draws its own panels');
+  assert.ok(lowText.includes('spot = the live Surplus Intelligence spot best ask'), 'and the spot note under the spot move');
+  assert.ok(lowText.includes('public price list'), 'whole, not cut');
+  // ── the /changes page: the seeded pair has a surplus spot change, so the page prints the note ──
+  const page = await call(worker, env, '/changes');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.text.includes('id="spot-note"'), 'the /changes page prints the spot note');
+  // the page is HTML, so the note is escaped there (venue&#39;s) — compare what a reader sees
+  const unesc = (t) => t.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+  assert.ok(unesc(page.text).includes(SPOT_NOTE), 'with the shared sentence');
+  assert.ok(page.text.includes('venue&#39;s public price list'), 'the note is escaped for HTML, never injected raw');
+  assert.ok(!/NaN|undefined/.test(page.text));
+  // the /changes page of a day with no spot change does not print the note
+  const db2 = fakeD1();
+  const yday = DAY(1);
+  const dbyday = DAY(2);
+  const rows = (v) => [{ k: 'g', s: 'gemini-4-carbon', v, o: [4, 20], a: null, x: null, f: 0 }, { k: 'f', s: 'filler', v: [1, 2], o: [1, 2], a: null, x: null, f: 0 }];
+  db2.rows.set(dbyday, { day: dbyday, json: JSON.stringify({ day: dbyday, rows: rows([0.45, 25]) }), created_at: dbyday + 'T05:00:00.000Z' });
+  db2.rows.set(yday, { day: yday, json: JSON.stringify({ day: yday, rows: rows([0.225, 25]) }), created_at: yday + 'T05:00:00.000Z' });
+  const w2 = await freshWorker();
+  const pageNoSpot = await call(w2, { DB: db2 }, '/changes');
+  assert.equal(pageNoSpot.res.status, 200);
+  assert.ok(!pageNoSpot.text.includes('id="spot-note"'), 'no spot note on a day with no spot change');
+  // ── the landing page brief: the seeded top movers include a spot move, so the panel prints the note once ──
+  const landing = await call(worker, env, '/?fresh=1');
+  assert.equal(landing.res.status, 200);
+  const panel = landing.text.slice(landing.text.indexOf('id="brief"'), landing.text.indexOf('id="links"'));
+  assert.ok(panel.includes('id="spot-note"'), 'the landing brief panel prints the spot note');
+  assert.ok(panel.includes('spot = the live Surplus Intelligence spot best ask'), 'with the shared sentence');
+  assert.ok(panel.includes('<span class="pill warn">spot</span>'), 'and flags the spot row in the movers table');
+  // the page that has no spot move does not print the note
+  const landingNoSpot = await call(w2, { DB: db2 }, '/?fresh=1');
+  assert.equal(landingNoSpot.res.status, 200);
+  const panelNoSpot = landingNoSpot.text.slice(landingNoSpot.text.indexOf('id="brief"'), landingNoSpot.text.indexOf('id="links"'));
+  assert.ok(!panelNoSpot.includes('id="spot-note"'), 'no spot note on a brief with no spot mover');
+});
+
 console.log(`\n${passed} brief tests passed${failed ? ` (${failed} failed)` : ''}`);
 if (failed) process.exitCode = 1;

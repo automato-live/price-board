@@ -1,4 +1,45 @@
-# price-board v20 — last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v21 — `spot_note`: the plain-words definition of a `spot: true` flag, carried on every JSON payload that can show one (the brief, `/api/changes`, `/api/movers`, `/api/prices`, `/api/model`, `/api/cheapest`, `/api/gaps`, `/api/alerts`, `/api/stats`, `/api/board`, `/api/watchlist`, the MCP `price_changes` / `get_model_price` / `cheapest_models` results, the brief card, the `/changes` page and the landing brief panel), plus the brief's `definitions` block; v20's last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v21 — `spot_note`: one sentence that says what a `spot: true` flag means
+
+Horizon Pulse in New Eden's `/x402-directory` (#5240) read `/api/daily-brief` and asked what the
+`spot: true` flag on a move actually meant. It means the live Surplus Intelligence spot best ask
+from `/api/markets`: it varies per offer and is **not** a posted list price. Every other row is a
+posted list price from the venue's public price list.
+
+- **One constant, `SPOT_NOTE` in `worker/lib.js`**: "spot = the live Surplus Intelligence spot best
+  ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a
+  posted list price from the venue's public price list". No payload, card or page types its own
+  version of it.
+- **`/api/daily-brief`**: `spot_note` at the top level and `gaps.spot_note` beside `gaps.note` (the
+  blend/gap rule), on every brief (spot move or not) and on the 503 `unavailable:true` body.
+  `biggest` and each `top_movers` entry keep their `spot: true` flag (only `source: "surplus"` rows
+  ever carry it).
+- **`definitions` on `/api/daily-brief`**: a plain-words sentence for every field a first-time
+  reader cannot parse — `spot`, `source`, `field`, `from`/`to`, `delta`, `pct`, `dir`, `word`,
+  `direction`, `halved`, `doubled`, `changes`, `skipped`, `by_venue`, `gaps`, `dominant`,
+  `named_models`, `nameable_models`, `directions_from`, `diff_checked`.
+- **`spot_note` on every other JSON payload that can show a `spot` flag**: `/api/changes`,
+  `/api/movers`, `/api/prices`, `/api/model`, `/api/cheapest`, `/api/gaps`, `/api/alerts`,
+  `/api/stats`, `/api/board`, `/api/watchlist`, and the MCP tools `price_changes`,
+  `get_model_price`, `cheapest_models` (their tool descriptions state the definition too).
+- **`surplus.spot_read_note`**: the split-read note that used to sit at `surplus.spot_note` is
+  renamed, so `spot_note` means exactly one thing everywhere (the definition).
+- **The brief card** (`/card/brief.svg|png`) draws `SPOT_NOTE` under the biggest move whenever that
+  move is a spot ask (and under the low-coverage row-backed move), and draws nothing extra when it
+  is not; the `/changes` page prints it under the change table only on a day with a spot change;
+  the landing page's brief panel prints it under `Biggest moves` only when a mover is flagged.
+- **The MCP `price_changes` description** states the definition, so a client reading `tools/list`
+  sees it without calling the tool.
+
+Tests: `test/brief.test.mjs` (5 v21 tests: `SPOT_NOTE` constant + brief/gaps payload, the same
+sentence on `/api/daily-brief`, `/api/changes`, `/api/movers`, MCP `price_changes` and the other
+REST + MCP payloads that carry a `spot` flag, the brief `definitions` block, and the card /
+`/changes` page / landing panel printing it where spot is shown), `test/mcp.test.mjs` (1 v21 test:
+`get_model_price` and `cheapest_models` carry `spot_note`, and their descriptions state it),
+`test/verify-routes.mjs` (3 checks: `/api/changes` `last_changed` + `spot_note`, `/api/prices`
+`spot_note` and `surplus.spot_read_note`, `/api/movers` `spot_note`). 316 tests and 94 route checks
+pass.
 
 ## What's new in v20 — last-changed per (model, source) row: a flat row is not fresh evidence
 

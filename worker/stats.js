@@ -4,10 +4,10 @@
 // served at /api/stats and the page. Pure functions, no network, no env.
 // Missing or failed reads are null (rendered as "—" or "unavailable"), never 0.
 
-import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots, ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE, lastChangedFor, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE } from './lib.js';
+import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots, ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE, lastChangedFor, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE, SPOT_NOTE } from './lib.js';
 import { snapshotGaps } from './brief.js';
 
-export { ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE, lastChangedFor, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE };
+export { ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE, lastChangedFor, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE, SPOT_NOTE };
 
 /** How many last-changed rows the /api/changes and /changes page carry (stalest first). */
 export const LAST_CHANGED_ROWS = 100;
@@ -1064,6 +1064,8 @@ export function dayChanges({ day = null, prev = null, cur = null, rows = [], sna
     last_changed: lastChangedBlock(lc, { limit: lastChangedLimit }),
     last_changed_rule: LAST_CHANGED_RULE,
     last_changed_note: LAST_CHANGED_NOTE,
+    // v21 (#5240, Horizon Pulse): what a change row flagged spot means (same sentence as the brief)
+    spot_note: SPOT_NOTE,
     note,
   };
 }

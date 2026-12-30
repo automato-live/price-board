@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import {
   USAGE_WINDOW_DAYS, USAGE_CACHE_SECONDS, GROUP_FIELDS, COUNT_FIELDS,
   usageDayWindow, normalizePath, refererHost, uaClass, emptyDayCounts, summarizeUsage,
+  MCP_ENTITY_CAP, entityToken, extractEntities, mcpCallEntities, parseEntityList,
+  classifyMcpSessions, mcpSessionSummary, mcpSessionsLine, mcpSessionUnavailable, MCP_SESSION_DEFINITIONS,
 } from '../worker/usage.js';
 
 let passed = 0;
@@ -187,7 +189,21 @@ await test('summarizeUsage: an empty read is all recorded:false with zero totals
   assert.equal(s.today.total, 0);
   assert.equal(s.totals_14d.total, 0);
   // v19: the two original fields are intact; by_client is empty and unattributed is 0
-  assert.deepEqual(s.mcp_tool_calls, { total: 0, tools: [], by_client: {}, unattributed: 0 });
+  // v22: sessions / calls are zero (no session called a tool), with the definitions and the line
+  assert.equal(s.mcp_tool_calls.total, 0);
+  assert.deepEqual(s.mcp_tool_calls.tools, []);
+  assert.deepEqual(s.mcp_tool_calls.by_client, {});
+  assert.equal(s.mcp_tool_calls.unattributed, 0);
+  assert.deepEqual(
+    { total: s.mcp_tool_calls.sessions.total, dependent: s.mcp_tool_calls.sessions.dependent, independent: s.mcp_tool_calls.sessions.independent, unknown: s.mcp_tool_calls.sessions.unknown, unattributed_calls: s.mcp_tool_calls.sessions.unattributed_calls },
+    { total: 0, dependent: 0, independent: 0, unknown: 0, unattributed_calls: 0 },
+  );
+  assert.deepEqual(
+    { total: s.mcp_tool_calls.calls.total, dependent: s.mcp_tool_calls.calls.dependent, independent: s.mcp_tool_calls.calls.independent, unknown: s.mcp_tool_calls.calls.unknown },
+    { total: 0, dependent: 0, independent: 0, unknown: 0 },
+  );
+  assert.equal(s.mcp_tool_calls.sessions_line, 'no MCP session has called a tool in the last 14 days');
+  assert.ok(s.mcp_tool_calls.definitions.dependent && s.mcp_tool_calls.definitions.independent && s.mcp_tool_calls.definitions.unknown && s.mcp_tool_calls.definitions.rule);
   assert.deepEqual(s.today.top_paths, []);
   assert.deepEqual(s.today.top_referers, []);
   for (const f of COUNT_FIELDS) assert.equal(s.totals_14d[f], 0, `totals_14d.${f} is 0 for an empty read`);
@@ -235,6 +251,10 @@ function fakeD1(opts = {}) {
   const reqLog = new Map();
   // v19: the MCP session table (session_id -> { client, day }), written by an initialize
   const sessions = new Map();
+  // v22: the mcp_calls table (one row per tools/call with its entity tokens); mcpCallsReady flips
+  // when the CREATE TABLE has run, like the real table (a read before the create throws)
+  const mcpCalls = [];
+  let mcpCallsReady = false;
   const indexCols = new Set(['day', 'median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'source_wins', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'total_models', 'created_at', 'updated_at', 'spot_ok', 'surplus_markets', 'surplus_spot_matched']);
   const listCols = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
   const checkCols = (cols) => { for (const c of cols) if (!indexCols.has(c)) throw new Error(`no such column: ${c}`); };
@@ -346,6 +366,17 @@ function fakeD1(opts = {}) {
           }
           return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
         }
+        // v22: the per-call entity rows and the session ids the conversation-vs-list split reads
+        if (/^SELECT id, day, ts, session_id, client, tool, arg_entities, result_entities, result_ok FROM mcp_calls/.test(sql)) {
+          if (opts.mcpCallsReadFails) throw new Error('mcp_calls unreadable');
+          if (!mcpCallsReady) throw new Error('no such table: mcp_calls');
+          const [from, to] = args;
+          return { results: mcpCalls.filter((r) => r.day >= from && r.day <= to).sort((a, b) => a.id - b.id).slice(0, 5000) };
+        }
+        if (/^SELECT session_id, day, client FROM mcp_sessions WHERE day >= \? AND day <= \?/.test(sql)) {
+          const [from, to] = args;
+          return { results: [...sessions.entries()].filter(([, s]) => s.day >= from && s.day <= to).map(([session_id, s]) => ({ session_id, day: s.day, client: s.client })) };
+        }
         return { results: [] };
       },
       async run() {
@@ -356,6 +387,21 @@ function fakeD1(opts = {}) {
         if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) { if (opts.requestLogFails) throw new Error('no such table'); return { success: true }; }
         if (/CREATE TABLE IF NOT EXISTS mcp_sessions/.test(sql)) { if (opts.sessionFails) throw new Error('no such table'); return { success: true }; }
+        // v22: the mcp_calls table (its create is retried after a failure, like mcp_sessions)
+        if (/CREATE TABLE IF NOT EXISTS mcp_calls/.test(sql)) {
+          if (opts.mcpCallsDdlFails > 0) { opts.mcpCallsDdlFails--; throw new Error('mcp_calls DDL failed (transient)'); }
+          if (opts.mcpCallsFails) throw new Error('mcp_calls unavailable');
+          mcpCallsReady = true;
+          return { success: true };
+        }
+        if (/CREATE INDEX IF NOT EXISTS mcp_calls_session/.test(sql)) { if (opts.mcpCallsFails) throw new Error('mcp_calls unavailable'); return { success: true }; }
+        if (/INSERT INTO mcp_calls \(day, ts, session_id, client, tool, arg_entities, result_entities, result_ok\) VALUES/.test(sql)) {
+          if (opts.mcpCallsFails) throw new Error('mcp_calls write failed');
+          if (!mcpCallsReady) throw new Error('no such table: mcp_calls');
+          const [day, ts, session_id, client, tool, arg_entities, result_entities, result_ok] = args;
+          mcpCalls.push({ id: mcpCalls.length + 1, day, ts, session_id, client, tool, arg_entities, result_entities, result_ok });
+          return { success: true };
+        }
         if (/INSERT INTO mcp_sessions \(session_id, day, client, created_at, updated_at\) VALUES/.test(sql)) {
           if (opts.sessionFails) throw new Error('mcp_sessions write failed');
           const [session_id, day, client] = args;
@@ -396,7 +442,7 @@ function fakeD1(opts = {}) {
     return s;
   };
   return {
-    reqLog, sessions, prepare: stmt,
+    reqLog, sessions, mcpCalls, prepare: stmt,
     async batch(stmts) {
       if (opts.requestLogFails) throw new Error('batch failed');
       const out = [];
@@ -845,6 +891,437 @@ await test('v19 worker: two clients calling the same tool are counted apart, and
   assert.ok(j.result && Array.isArray(j.result.content), 'the tools/call result is intact when the session store fails');
   const rows = [...envReadFail.DB.reqLog.values()].filter((x) => x.path_group === 'mcp_tool');
   assert.ok(rows.length >= 1 && rows.every((x) => x.ua_class === 'unattributed'), 'a failed lookup is unattributed, never guessed');
+});
+
+// ── v22: conversation vs list — did a client ever use what a tools/call returned? ──
+
+await test('v22 entityToken / extractEntities: slug-shaped tokens only, no free text, a JSON content block is walked, preferred keys first, capped at 40', () => {
+  assert.equal(entityToken('gemini-4-carbon'), 'gemini-4-carbon');
+  assert.equal(entityToken('  Venice  '), 'venice', 'lowercased and trimmed');
+  assert.equal(entityToken('anthropic/claude-opus-4.5'), 'anthropic/claude-opus-4.5');
+  assert.equal(entityToken('surplus-spot'), 'surplus-spot');
+  assert.equal(entityToken('Gemini 4 Carbon'), '', 'a display name with a space is not an entity');
+  assert.equal(entityToken('2026-12-31'), '', 'a date is not an entity');
+  assert.equal(entityToken('2026-12-31T00:00:00.000Z'), '', 'a timestamp is not an entity');
+  assert.equal(entityToken('https://openrouter.ai/models/x'), '', 'a URL is not an entity');
+  assert.equal(entityToken('0x67b3dd7fa57811a07d19898926f8c11adfdae0d8'), '', 'a hex address is not an entity');
+  assert.equal(entityToken('note'), '', 'a field name is not an entity');
+  assert.equal(entityToken('12345'), '', 'digits only are not an entity');
+  assert.equal(entityToken('ab'), '', 'too short');
+  assert.equal(entityToken('a'.repeat(61)), '', 'too long');
+  assert.equal(entityToken(5), '', 'a non-string is not an entity');
+  // preferred keys first: the slug before the URL and the display name, the source before the note
+  const payload = {
+    fetched_at: '2026-12-31T00:00:00.000Z',
+    note: 'matched models ranked by cheapest price',
+    models: [{ url: 'https://openrouter.ai/models/x', name: 'Gemini 4 Carbon', slug: 'gemini-4-carbon', source: 'openrouter' }],
+  };
+  assert.deepEqual(extractEntities(payload), ['gemini-4-carbon', 'openrouter']);
+  // an MCP content block (the payload carried as JSON text) is walked as the object it is
+  const content = { content: [{ type: 'text', text: JSON.stringify({ models: [{ slug: 'claude-opus-5.6' }] }) }] };
+  assert.deepEqual(extractEntities(content), ['claude-opus-5.6']);
+  // the cap: 40 tokens kept, the rest dropped, so a later argument naming the 41st cannot match
+  const many = { models: Array.from({ length: 60 }, (_, i) => ({ slug: `model-${i}` })) };
+  const got = extractEntities(many);
+  assert.equal(got.length, MCP_ENTITY_CAP);
+  assert.equal(got[0], 'model-0');
+  assert.equal(got[39], 'model-39');
+  assert.equal(got.includes('model-40'), false, 'the 41st slug is dropped by the cap');
+  assert.equal(extractEntities(many, 5).length, 5, 'an explicit cap is honoured');
+  assert.equal(extractEntities(many, 5)[4], 'model-4');
+  // the two sides of one call
+  const c = mcpCallEntities({ model: 'gemini-4-carbon', date: '2026-12-30', n: 3 }, { model: { slug: 'gemini-4-carbon', source: 'venice' } });
+  assert.deepEqual(c.arg_entities, ['gemini-4-carbon']);
+  assert.deepEqual(c.result_entities, ['gemini-4-carbon', 'venice']);
+  assert.deepEqual(mcpCallEntities(null, null), { arg_entities: [], result_entities: [] });
+  assert.deepEqual(parseEntityList('["a-model","A-Model","note",""]'), ['a-model']);
+  assert.deepEqual(parseEntityList('not json'), []);
+  assert.deepEqual(parseEntityList(null), []);
+});
+
+await test('v22 classifyMcpSessions: an argument entity from an earlier result in the same session is DEPENDENT; one that never appeared is INDEPENDENT', () => {
+  const day = '2026-12-31';
+  const rows = [
+    // s1: a list, then a price for a slug the list returned — a conversation
+    { id: 1, day, session_id: 's1', client: 'alpha', tool: 'cheapest_models', arg_entities: '[]', result_entities: JSON.stringify(['gemini-4-carbon', 'claude-opus-5.6']) },
+    { id: 2, day, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: JSON.stringify(['gemini-4-carbon']), result_entities: JSON.stringify(['gemini-4-carbon', 'venice']) },
+    // s2: one probe of a model it named itself — independent (its own result does not count)
+    { id: 3, day, session_id: 's2', client: 'beta', tool: 'get_model_price', arg_entities: JSON.stringify(['z-ai-glm-5.3']), result_entities: JSON.stringify(['z-ai-glm-5.3', 'venice']) },
+    // s3: a list, then a price for a model the list did NOT return — independent
+    { id: 4, day, session_id: 's3', client: 'gamma', tool: 'cheapest_models', arg_entities: '[]', result_entities: JSON.stringify(['gemini-4-carbon']) },
+    { id: 5, day, session_id: 's3', client: 'gamma', tool: 'get_model_price', arg_entities: JSON.stringify(['claude-opus-5.6']), result_entities: JSON.stringify(['claude-opus-5.6']) },
+  ];
+  const c = classifyMcpSessions(rows, [{ session_id: 's1', day, client: 'alpha' }, { session_id: 's2', day, client: 'beta' }, { session_id: 's3', day, client: 'gamma' }]);
+  assert.deepEqual(Object.fromEntries(c.sessions.map((s) => [s.session_id, s.verdict])), { s1: 'dependent', s2: 'independent', s3: 'independent' });
+  const s1 = c.sessions.find((s) => s.session_id === 's1');
+  assert.equal(s1.calls, 2);
+  assert.equal(s1.dependent_calls, 1, 'the list call itself was independent; the follow-up was the conversation');
+  assert.deepEqual(c.calls, { dependent: 1, independent: 4, unattributed: 0, instrumented: 5 });
+  assert.equal(c.instrumented_from, day);
+});
+
+await test('v22 classifyMcpSessions: order is the stored row id — a call whose argument appears only in a LATER result is independent', () => {
+  const day = '2026-12-31';
+  const listFirst = [
+    { id: 1, day, session_id: 's1', client: 'alpha', tool: 'cheapest_models', arg_entities: '[]', result_entities: '["gemini-4-carbon"]' },
+    { id: 2, day, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: '["gemini-4-carbon"]', result_entities: '["gemini-4-carbon"]' },
+  ];
+  // given newest first: the classifier orders by id, so the stored order is the one used
+  assert.equal(classifyMcpSessions([...listFirst].reverse(), []).sessions[0].verdict, 'dependent');
+  // the same two calls stored the other way round: the price call came FIRST, so nothing was learned
+  const priceFirst = [
+    { id: 1, day, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: '["gemini-4-carbon"]', result_entities: '["gemini-4-carbon"]' },
+    { id: 2, day, session_id: 's1', client: 'alpha', tool: 'cheapest_models', arg_entities: '[]', result_entities: '["gemini-4-carbon"]' },
+  ];
+  assert.equal(classifyMcpSessions(priceFirst, []).sessions[0].verdict, 'independent');
+});
+
+await test('v22 classifyMcpSessions: an argument from ANOTHER session\'s result does not count', () => {
+  const day = '2026-12-31';
+  const rows = [
+    { id: 1, day, session_id: 's1', client: 'alpha', tool: 'cheapest_models', arg_entities: '[]', result_entities: '["gemini-4-carbon"]' },
+    { id: 2, day, session_id: 's2', client: 'beta', tool: 'get_model_price', arg_entities: '["gemini-4-carbon"]', result_entities: '["gemini-4-carbon"]' },
+  ];
+  const c = classifyMcpSessions(rows, []);
+  assert.deepEqual(Object.fromEntries(c.sessions.map((s) => [s.session_id, s.verdict])), { s1: 'independent', s2: 'independent' });
+  assert.equal(c.calls.dependent, 0);
+});
+
+await test('v22 classifyMcpSessions: a session with no mcp_calls rows (before v22) is UNKNOWN, never independent; unattributed calls are counted apart', () => {
+  const day = '2026-12-31';
+  const c = classifyMcpSessions(
+    [{ id: 1, day, session_id: '', client: 'unattributed', tool: 'diem', arg_entities: '[]', result_entities: '["venice"]' }],
+    [{ session_id: 'old-1', day, client: 'claude-code' }, { session_id: 'old-2', day: '2026-12-30', client: 'cursor' }],
+  );
+  assert.deepEqual(c.sessions.map((s) => [s.session_id, s.verdict, s.calls]), [['old-1', 'unknown', 0], ['old-2', 'unknown', 0]]);
+  assert.deepEqual(c.calls, { dependent: 0, independent: 0, unattributed: 1, instrumented: 1 });
+  assert.equal(c.instrumented_from, day);
+  // an empty read is all zeros, no crash
+  const e = classifyMcpSessions([], []);
+  assert.deepEqual(e.sessions, []);
+  assert.deepEqual(e.calls, { dependent: 0, independent: 0, unattributed: 0, instrumented: 0 });
+  assert.equal(e.instrumented_from, null);
+});
+
+await test('v22 mcpSessionSummary: sessions/calls blocks, the plain line and the definitions; unknown calls = the tools/call total minus the classified ones', () => {
+  const day = '2026-12-31';
+  const callRows = [
+    { id: 1, day, session_id: 's1', client: 'alpha', tool: 'cheapest_models', arg_entities: '[]', result_entities: '["gemini-4-carbon"]' },
+    { id: 2, day, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: '["gemini-4-carbon"]', result_entities: '["gemini-4-carbon","venice"]' },
+    { id: 3, day, session_id: 's2', client: 'beta', tool: 'diem', arg_entities: '[]', result_entities: '["venice"]' },
+    { id: 4, day, session_id: '', client: 'unattributed', tool: 'diem', arg_entities: '[]', result_entities: '["venice"]' },
+  ];
+  const sessionRows = [{ session_id: 's1', day, client: 'alpha' }, { session_id: 's2', day, client: 'beta' }, { session_id: 'old', day, client: 'claude-code' }];
+  // request_log counted 7 tools/call in the window: 4 with entity rows, 3 without (pre-v22 / invalid name)
+  const s = mcpSessionSummary({ callRows, sessionRows, totalCalls: 7 });
+  assert.deepEqual(s.sessions, {
+    total: 3, dependent: 1, independent: 1, unknown: 1, unknown_pre_v22: 1, unknown_no_data: 0,
+    unattributed_calls: 1, instrumented: 2, instrumented_from: day,
+    by_client: {
+      alpha: { dependent: 1, independent: 0, unknown: 0 },
+      beta: { dependent: 0, independent: 1, unknown: 0 },
+      'claude-code': { dependent: 0, independent: 0, unknown: 1 },
+    },
+  });
+  assert.deepEqual(s.calls, { total: 7, dependent: 1, independent: 2, unknown: 4, unattributed: 1, instrumented: 4 });
+  assert.equal(s.sessions_line, '3 sessions: 1 dependent, 1 independent, 1 unknown (before v22 instrumentation); 1 call carried no session id the server knew');
+  assert.equal(s.definitions.dependent, MCP_SESSION_DEFINITIONS.dependent);
+  assert.ok(/earlier/i.test(s.definitions.dependent), 'the dependent definition says earlier result');
+  assert.ok(/independent/i.test(s.definitions.independent), 'the independent definition is spelled out');
+  assert.ok(/never/i.test(s.definitions.unknown), 'unknown is never counted as independent');
+  // the unknown count is never negative, and dependent + independent + unknown always equals the
+  // total: when the call rows outnumber a smaller request_log total, the rows win
+  const s2 = mcpSessionSummary({ callRows, sessionRows, totalCalls: 1 });
+  assert.equal(s2.calls.total, 4, '3 classified calls + 1 unattributed call were recorded');
+  assert.equal(s2.calls.unknown, 1, 'the unattributed call is unknown, never independent');
+  assert.equal(s2.calls.dependent + s2.calls.independent + s2.calls.unknown, s2.calls.total);
+  // the line drops the parenthetical when nothing is unknown
+  assert.equal(mcpSessionsLine({ total: 2, dependent: 1, independent: 1, unknown: 0 }, { unattributed: 0 }), '2 sessions: 1 dependent, 1 independent, 0 unknown');
+  assert.equal(mcpSessionsLine({ total: 0 }, {}), 'no MCP session has called a tool in the last 14 days');
+  // unavailable is an error, never zeros
+  const u = mcpSessionUnavailable('mcp_calls could not be read');
+  assert.equal(u.sessions.unavailable, true);
+  assert.equal(u.sessions.total, null);
+  assert.equal(u.calls.dependent, null);
+  assert.match(u.sessions_line, /unavailable/);
+});
+
+await test('v22 summarizeUsage: mcp_tool_calls carries sessions, calls, sessions_line and definitions; an unreadable mcp_calls is unavailable, never 0', () => {
+  const today = '2026-12-31';
+  const days = usageDayWindow(today, 14);
+  const callRows = [
+    { id: 1, day: today, session_id: 's1', client: 'alpha', tool: 'cheapest_models', arg_entities: '[]', result_entities: '["gemini-4-carbon"]' },
+    { id: 2, day: today, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: '["gemini-4-carbon"]', result_entities: '["gemini-4-carbon"]' },
+  ];
+  const input = {
+    dayRows: [{ day: today, path_group: 'mcp', hits: 3 }, { day: today, path_group: 'mcp_tool', hits: 3 }],
+    toolRows: [{ tool: 'cheapest_models', hits: 1, last_day: today }, { tool: 'get_model_price', hits: 1, last_day: today }, { tool: 'diem', hits: 1, last_day: today }],
+    callRows,
+    sessionRows: [{ session_id: 's1', day: today, client: 'alpha' }],
+  };
+  const s = summarizeUsage(input, { today, days });
+  const m = s.mcp_tool_calls;
+  assert.equal(m.total, 3, 'the existing tool totals are unchanged');
+  assert.deepEqual({ total: m.sessions.total, dependent: m.sessions.dependent, independent: m.sessions.independent, unknown: m.sessions.unknown, unattributed_calls: m.sessions.unattributed_calls }, { total: 1, dependent: 1, independent: 0, unknown: 0, unattributed_calls: 0 });
+  assert.deepEqual({ total: m.calls.total, dependent: m.calls.dependent, independent: m.calls.independent, unknown: m.calls.unknown }, { total: 3, dependent: 1, independent: 1, unknown: 1 });
+  assert.equal(m.sessions_line, '1 session: 1 dependent, 0 independent, 0 unknown');
+  assert.equal(m.definitions.rule, MCP_SESSION_DEFINITIONS.rule);
+  // the attribution rows still never count as requests
+  assert.equal(s.today.total, 3);
+  // the table could not be read: nulls and a reason, never zeros, and the rest of the payload intact
+  const u = summarizeUsage({ ...input, callRows: null, sessionRows: null }, { today, days });
+  assert.equal(u.mcp_tool_calls.sessions.unavailable, true);
+  assert.equal(u.mcp_tool_calls.sessions.total, null);
+  assert.equal(u.mcp_tool_calls.calls.unknown, null);
+  assert.equal(u.mcp_tool_calls.total, 3, 'the tool totals are still reported');
+  assert.equal(u.today.total, 3);
+});
+
+await test('v22 worker: a session that asks for a slug an earlier call returned is DEPENDENT; a one-shot probe is INDEPENDENT; a pre-v22 session is UNKNOWN', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const today = new Date().toISOString().slice(0, 10);
+  // a session from before v22: mcp_sessions knows it, mcp_calls has no rows for it
+  env.DB.sessions.set('sold0000000000000000000000000000', { day: today, client: 'claude-code' });
+  const post = async (body, headers = {}) => {
+    const waits = [];
+    const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body),
+    }), env, { waitUntil: (p) => { waits.push(p); } });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* no body */ }
+    await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+    return { res, json };
+  };
+  const toolCall = (id, sid, name, args) => post({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }, sid ? { 'mcp-session-id': sid } : {});
+  // session A: initialize, list the cheapest models, then ask the price of the first slug it was given
+  const a = (await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Alpha', version: '1' } } })).res.headers.get('mcp-session-id');
+  assert.ok(a, 'initialize issued a session id');
+  const list = await toolCall(2, a, 'cheapest_models', { n: 5 });
+  const listed = JSON.parse(list.json.result.content[0].text);
+  assert.ok(listed.models.length >= 1, 'the list returned at least one priced model');
+  const slug = listed.models[0].slug;
+  await toolCall(3, a, 'get_model_price', { model: slug });
+  // session B: one probe of a model it named itself — no earlier result to have learned it from
+  const b = (await post({ jsonrpc: '2.0', id: 4, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Beta', version: '1' } } })).res.headers.get('mcp-session-id');
+  await toolCall(5, b, 'get_model_price', { model: 'some-other-model' });
+  // a call with no session header at all: unattributed, never classified
+  await toolCall(6, null, 'diem', {});
+  // session C: ONE POST carrying a batch of two tools/call messages — both rows are stored, in order
+  const c = (await post({ jsonrpc: '2.0', id: 7, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Gamma', version: '1' } } })).res.headers.get('mcp-session-id');
+  const batch = await post([
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 3 } } },
+    { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: slug } } },
+  ], { 'mcp-session-id': c });
+  assert.equal(batch.json.length, 2, 'the batch answered both calls');
+  // the rows: one per tools/call that reached a runner, in call order, with the entity tokens
+  assert.equal(env.DB.mcpCalls.length, 6);
+  assert.deepEqual(env.DB.mcpCalls.map((r) => [r.tool, r.session_id, JSON.parse(r.arg_entities)]), [
+    ['cheapest_models', a, []],
+    ['get_model_price', a, [slug]],
+    ['get_model_price', b, ['some-other-model']],
+    ['diem', '', []],
+    ['cheapest_models', c, []],
+    ['get_model_price', c, [slug]],
+  ]);
+  assert.ok(JSON.parse(env.DB.mcpCalls[0].result_entities).includes(slug), 'the list row stored the slugs it returned');
+  assert.equal(env.DB.mcpCalls[3].client, 'unattributed', 'a session-less call is stored unattributed');
+  assert.equal(env.DB.mcpCalls[4].result_ok, 1);
+  const u = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(u.res.status, 200);
+  const m = u.body.mcp_tool_calls;
+  assert.deepEqual({ total: m.sessions.total, dependent: m.sessions.dependent, independent: m.sessions.independent, unknown: m.sessions.unknown, unattributed_calls: m.sessions.unattributed_calls }, { total: 4, dependent: 2, independent: 1, unknown: 1, unattributed_calls: 1 });
+  assert.deepEqual(m.sessions.by_client, {
+    alpha: { dependent: 1, independent: 0, unknown: 0 },
+    beta: { dependent: 0, independent: 1, unknown: 0 },
+    gamma: { dependent: 1, independent: 0, unknown: 0 },
+    'claude-code': { dependent: 0, independent: 0, unknown: 1 },
+  });
+  assert.deepEqual({ total: m.calls.total, dependent: m.calls.dependent, independent: m.calls.independent, unknown: m.calls.unknown, unattributed: m.calls.unattributed }, { total: 6, dependent: 2, independent: 3, unknown: 1, unattributed: 1 });
+  assert.equal(m.sessions_line, '4 sessions: 2 dependent, 1 independent, 1 unknown (before v22 instrumentation); 1 call carried no session id the server knew');
+  assert.equal(m.definitions.dependent, MCP_SESSION_DEFINITIONS.dependent);
+  // the v19 per-client counts are unchanged by the split
+  assert.deepEqual(m.by_client, { alpha: { cheapest_models: 1, get_model_price: 1 }, beta: { get_model_price: 1 }, gamma: { cheapest_models: 1, get_model_price: 1 }, unattributed: { diem: 1 } });
+  assert.equal(u.body.today.mcp_calls, 8, 'the mcp_calls rows are not extra requests (3 initialize + 5 tools/call POSTs)');
+});
+
+await test('v22 worker: a failed mcp_calls write leaves the response untouched, a transient create failure is retried, and an unreadable table is unavailable, never 0', async () => {
+  stubFetch();
+  const post = (worker, env, body, headers = {}) => {
+    const waits = [];
+    return Promise.resolve(worker.fetch(new Request('https://app-price-board.example/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body),
+    }), env, { waitUntil: (p) => { waits.push(p); } })).then(async (res) => {
+      const json = await res.json();
+      await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+      return { res, json };
+    });
+  };
+  const body = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'diem', arguments: {} } };
+  // the table cannot be created: the tools/call answer is a normal 200 result, nothing is stored
+  const w1 = await freshWorker();
+  const env1 = { DB: fakeD1({ mcpCallsFails: true }) };
+  const r1 = await post(w1, env1, body);
+  assert.equal(r1.res.status, 200);
+  assert.ok(r1.json.result && Array.isArray(r1.json.result.content), 'the tools/call result is intact when the mcp_calls write fails');
+  assert.equal(env1.DB.mcpCalls.length, 0);
+  const u1 = await call(w1, env1, '/api/usage?fresh=1');
+  assert.equal(u1.res.status, 200, 'the rest of /api/usage still answers');
+  assert.equal(u1.body.mcp_tool_calls.sessions.unavailable, true, 'an unreadable mcp_calls table is unavailable, never a zero');
+  assert.equal(u1.body.mcp_tool_calls.sessions.total, null);
+  assert.equal(u1.body.mcp_tool_calls.calls.dependent, null);
+  assert.match(u1.body.mcp_tool_calls.sessions_line, /unavailable/);
+  assert.equal(u1.body.mcp_tool_calls.total, 1, 'the tool total from request_log is still reported');
+  // the create fails once (transient): the first call stores nothing, the next one retries the
+  // create and stores its row — the isolate is not written off
+  const w2 = await freshWorker();
+  const env2 = { DB: fakeD1({ mcpCallsDdlFails: 1 }) };
+  await post(w2, env2, body);
+  assert.equal(env2.DB.mcpCalls.length, 0, 'the first write failed with the create');
+  await post(w2, env2, body);
+  assert.equal(env2.DB.mcpCalls.length, 1, 'the next call retried the create and stored its row');
+  // the table exists but cannot be read: unavailable again, never zeros
+  const w3 = await freshWorker();
+  const env3 = { DB: fakeD1({ mcpCallsReadFails: true }) };
+  await post(w3, env3, body);
+  const u3 = await call(w3, env3, '/api/usage?fresh=1');
+  assert.equal(u3.res.status, 200);
+  assert.equal(u3.body.mcp_tool_calls.sessions.unavailable, true);
+  assert.equal(u3.body.mcp_tool_calls.calls.unknown, null);
+});
+
+await test('v22 fix: a session id the server never issued is unattributed (never a session), and a stored call with no entity token is UNKNOWN, never independent', () => {
+  const day = '2026-12-31';
+  const rows = [
+    // an id no initialize here issued: the client label is 'unattributed' — never a real session
+    { id: 1, day, session_id: 'sffffffffffffffffffffffffffffffff', client: 'unattributed', tool: 'cheapest_models', arg_entities: '[]', result_entities: '["gemini-4-carbon"]' },
+    { id: 2, day, session_id: 'sffffffffffffffffffffffffffffffff', client: 'unattributed', tool: 'get_model_price', arg_entities: '["gemini-4-carbon"]', result_entities: '["gemini-4-carbon"]' },
+    // a real session: one stored call that carried no entity token on either side, then a real probe
+    { id: 3, day, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: '[]', result_entities: '[]' },
+    { id: 4, day, session_id: 's1', client: 'alpha', tool: 'diem', arg_entities: '[]', result_entities: '["venice"]' },
+  ];
+  const sessionRows = [{ session_id: 's1', day, client: 'alpha' }];
+  const c = classifyMcpSessions(rows, sessionRows);
+  assert.deepEqual(c.sessions.map((s) => [s.session_id, s.verdict, s.calls, s.unknown_reason]), [['s1', 'independent', 2, null]],
+    'no session is invented for the bogus id, and the no-data call does not make its session unknown');
+  assert.equal(c.calls.unattributed, 2, 'the calls on the bogus id are unattributed');
+  assert.equal(c.calls.dependent, 0, 'and never classified, even though the second named a slug the first returned');
+  assert.equal(c.calls.independent, 1, 'only the call that carried an entity token is classified');
+  assert.equal(c.calls.instrumented, 3, 'the three rows that carried an entity token');
+  assert.equal(c.nodata, 1);
+  const s = mcpSessionSummary({ callRows: rows, sessionRows, totalCalls: 0 });
+  assert.deepEqual({ total: s.sessions.total, dependent: s.sessions.dependent, independent: s.sessions.independent, unknown: s.sessions.unknown, unattributed_calls: s.sessions.unattributed_calls }, { total: 1, dependent: 0, independent: 1, unknown: 0, unattributed_calls: 2 });
+  // with no request_log total the stored rows are the baseline: total = dependent + independent + unknown
+  assert.deepEqual(s.calls, { total: 4, dependent: 0, independent: 1, unknown: 3, unattributed: 2, instrumented: 3 });
+  assert.equal(s.calls.dependent + s.calls.independent + s.calls.unknown, s.calls.total);
+  assert.equal(s.sessions_line, '1 session: 0 dependent, 1 independent, 0 unknown; 2 calls carried no session id the server knew');
+});
+
+await test('v22 fix: a session whose calls carried no entity token is UNKNOWN (no entity data), never independent; the line names the reason', () => {
+  const day = '2026-12-31';
+  const callRows = [
+    { id: 1, day, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: '[]', result_entities: '[]' },
+    { id: 2, day, session_id: 's1', client: 'alpha', tool: 'get_model_price', arg_entities: '[]', result_entities: '[]' },
+  ];
+  const sessionRows = [{ session_id: 's1', day, client: 'alpha' }, { session_id: 'old', day, client: 'claude-code' }];
+  const s = mcpSessionSummary({ callRows, sessionRows, totalCalls: 2 });
+  assert.deepEqual({
+    total: s.sessions.total, dependent: s.sessions.dependent, independent: s.sessions.independent, unknown: s.sessions.unknown,
+    pre: s.sessions.unknown_pre_v22, nodata: s.sessions.unknown_no_data,
+  }, { total: 2, dependent: 0, independent: 0, unknown: 2, pre: 1, nodata: 1 });
+  assert.deepEqual(s.calls, { total: 2, dependent: 0, independent: 0, unknown: 2, unattributed: 0, instrumented: 0 });
+  assert.equal(s.sessions_line, '2 sessions: 0 dependent, 0 independent, 2 unknown (before v22 instrumentation or no entity data)');
+  // only no-data unknown sessions: the line names that reason alone
+  const only = mcpSessionSummary({ callRows, sessionRows: [{ session_id: 's1', day, client: 'alpha' }], totalCalls: 2 });
+  assert.deepEqual({ pre: only.sessions.unknown_pre_v22, nodata: only.sessions.unknown_no_data }, { pre: 0, nodata: 1 });
+  assert.equal(only.sessions_line, '1 session: 0 dependent, 0 independent, 1 unknown (no entity data stored)');
+  // only unattributed calls: no session at all, and the line says so instead of "no session has called a tool"
+  const un = mcpSessionSummary({ callRows: [{ id: 1, day, session_id: '', client: 'unattributed', tool: 'diem', arg_entities: '[]', result_entities: '["venice"]' }], sessionRows: [], totalCalls: 1 });
+  assert.equal(un.sessions.total, 0);
+  assert.equal(un.sessions.unattributed_calls, 1);
+  assert.deepEqual(un.calls, { total: 1, dependent: 0, independent: 0, unknown: 1, unattributed: 1, instrumented: 1 });
+  assert.equal(un.sessions_line, 'no identified MCP session in the last 14 days; 1 call carried no session id the server knew');
+  // unavailable carries the new keys as nulls too (never 0)
+  const u = mcpSessionUnavailable('mcp_calls could not be read');
+  assert.equal(u.sessions.unknown_pre_v22, null);
+  assert.equal(u.sessions.unknown_no_data, null);
+});
+
+await test('v22 worker: a session id the server never issued is stored sessionless and counted unattributed, never a session; the v19 unattributed count agrees', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const post = async (body, headers = {}) => {
+    const waits = [];
+    const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body),
+    }), env, { waitUntil: (p) => { waits.push(p); } });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* no body */ }
+    await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+    return { res, json };
+  };
+  const bogus = { 'mcp-session-id': 'sffffffffffffffffffffffffffffffff' };
+  // two calls on an id no initialize ever issued: the second names a slug the first returned
+  const first = await post({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 5 } } }, bogus);
+  const slug = JSON.parse(first.json.result.content[0].text).models[0].slug;
+  await post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: slug } } }, bogus);
+  assert.equal(env.DB.mcpCalls.length, 2);
+  assert.deepEqual(env.DB.mcpCalls.map((r) => [r.session_id, r.client]), [['', 'unattributed'], ['', 'unattributed']], 'a bogus id is not a session: stored sessionless');
+  assert.ok(JSON.parse(env.DB.mcpCalls[0].result_entities).includes(slug), 'the row still carries its entity tokens');
+  const u = await call(worker, env, '/api/usage?fresh=1');
+  const m = u.body.mcp_tool_calls;
+  assert.equal(m.unattributed, 2, 'the v19 count says unattributed');
+  assert.equal(m.sessions.total, 0, 'no session was invented for the bogus id');
+  assert.equal(m.sessions.unattributed_calls, 2);
+  assert.deepEqual(m.sessions.by_client, {}, 'and no client bucket was invented either');
+  assert.deepEqual({ total: m.calls.total, dependent: m.calls.dependent, independent: m.calls.independent, unknown: m.calls.unknown, unattributed: m.calls.unattributed }, { total: 2, dependent: 0, independent: 0, unknown: 2, unattributed: 2 });
+  assert.equal(m.calls.dependent + m.calls.independent + m.calls.unknown, m.calls.total);
+  assert.equal(m.sessions_line, 'no identified MCP session in the last 14 days; 2 calls carried no session id the server knew');
+  // a real session right after is still attributed and classified
+  const init = await post({ jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Delta', version: '1' } } });
+  const sid = init.res.headers.get('mcp-session-id');
+  assert.ok(sid, 'initialize issued a session id');
+  await post({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 5 } } }, { 'mcp-session-id': sid });
+  await post({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: slug } } }, { 'mcp-session-id': sid });
+  const u2 = await call(worker, env, '/api/usage?fresh=1');
+  const m2 = u2.body.mcp_tool_calls;
+  assert.deepEqual({ total: m2.sessions.total, dependent: m2.sessions.dependent, independent: m2.sessions.independent, unknown: m2.sessions.unknown, unattributed_calls: m2.sessions.unattributed_calls }, { total: 1, dependent: 1, independent: 0, unknown: 0, unattributed_calls: 2 });
+  assert.deepEqual({ total: m2.calls.total, dependent: m2.calls.dependent, independent: m2.calls.independent, unknown: m2.calls.unknown, unattributed: m2.calls.unattributed }, { total: 4, dependent: 1, independent: 1, unknown: 2, unattributed: 2 });
+  assert.equal(m2.sessions_line, '1 session: 1 dependent, 0 independent, 0 unknown; 2 calls carried no session id the server knew');
+});
+
+await test('v22 worker: a transient mcp_calls create failure is not cached — the next /api/usage retries it and reports a measured read, not unavailable', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1({ mcpCallsDdlFails: 1 }) };
+  const u1 = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(u1.res.status, 200, 'the read still answers 200 while mcp_calls is unreadable');
+  assert.equal(u1.body.mcp_tool_calls.sessions.unavailable, true, 'the first read could not create the table: unavailable, never 0');
+  assert.equal(u1.body.mcp_tool_calls.sessions.total, null);
+  const u2 = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(u2.res.status, 200);
+  assert.equal(u2.body.mcp_tool_calls.sessions.unavailable, undefined, 'the create was retried, not cached as failed');
+  assert.equal(u2.body.mcp_tool_calls.sessions.total, 0, 'an empty table is a measured zero-session read');
+  assert.equal(u2.body.mcp_tool_calls.calls.total, 0);
+  assert.equal(u2.body.mcp_tool_calls.sessions_line, 'no MCP session has called a tool in the last 14 days');
+  // and a tools/call on the same isolate now stores its row on the first try
+  const waits = [];
+  const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'diem', arguments: {} } }),
+  }), env, { waitUntil: (p) => { waits.push(p); } });
+  assert.equal(res.status, 200);
+  await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+  assert.equal(env.DB.mcpCalls.length, 1, 'the table exists now: the row was stored');
+  assert.equal(env.DB.mcpCalls[0].session_id, '', 'a sessionless call is stored sessionless');
+  const u3 = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(u3.body.mcp_tool_calls.sessions.unattributed_calls, 1);
+  assert.equal(u3.body.mcp_tool_calls.calls.unknown, 1);
+  assert.equal(u3.body.mcp_tool_calls.calls.dependent, 0);
 });
 
 console.log(`\n${passed} usage tests passed${process.exitCode ? ' (with failures)' : ''}`);

@@ -1356,4 +1356,30 @@ await test('v20: price_changes carries the last_changed block (flat rows print u
   assert.equal(ex.last_changed.counts.flat, 1);
 });
 
+await test('v21: get_model_price and cheapest_models carry spot_note — the shared definition of a `spot: true` flag', async () => {
+  // get_model_price returns a model whose cheapest_including_spot / cheapest can be flagged
+  // `spot: true`; cheapest_models ranks rows with `spot: true|false`. Both results carry the same
+  // one-sentence definition the brief and price_changes carry, and so do their tool descriptions.
+  stubFetch();
+  const { SPOT_NOTE } = await import('../worker/lib.js');
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const g = await callTool(worker, env, 'get_model_price', { model: 'gemini-4-carbon' });
+  assert.equal(g.result.isError, undefined);
+  assert.equal(g.payload.spot_note, SPOT_NOTE, 'get_model_price carries spot_note');
+  assert.ok(typeof g.payload.model.cheapest_including_spot.spot === 'boolean', 'the spot flag it defines is still a boolean');
+  const c = await callTool(worker, env, 'cheapest_models', { n: 3 });
+  assert.equal(c.result.isError, undefined);
+  assert.equal(c.payload.spot_note, SPOT_NOTE, 'cheapest_models carries spot_note');
+  assert.ok(Array.isArray(c.payload.models) && c.payload.models.length >= 1);
+  for (const m of c.payload.models) assert.equal(typeof m.spot, 'boolean', 'every ranked model carries spot: true|false');
+  const list = await postH(worker, env, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  const tools = list.json?.result?.tools ?? [];
+  for (const name of ['get_model_price', 'cheapest_models']) {
+    const t = tools.find((x) => x.name === name);
+    assert.ok(/spot_note/.test(t.description), `${name} description names spot_note`);
+    assert.ok(/varies per offer/.test(t.description) && /not a posted list price/.test(t.description), `${name} description states the definition`);
+  }
+});
+
 console.log(`\n${passed} mcp tests passed${process.exitCode ? ' (with failures)' : ''}`);

@@ -5,6 +5,7 @@
 // v17: rendered inside the site's shared shell (sticky nav, breadcrumbs, footer, design tokens).
 
 import { pageShell, esc as xesc } from './site.js';
+import { SPOT_NOTE } from './lib.js';
 const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
 const pctTxt = (n) => (typeof n === 'number' && Number.isFinite(n) ? `${n > 0 ? '+' : ''}${Math.round(n * 10) / 10}%` : '—');
 
@@ -187,6 +188,7 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
   ${added}
   ${removed}
   <p class="tiny muted">Old and new are USD per 1M tokens. Direction is "rose" or "cut". Each model name links to its page at <span class="mono">/m/&lt;slug&gt;</span>. A failed read is "—" or "unavailable", never 0.</p>
+  ${list.some((m) => m.spot === true) ? `<p class="tiny muted" id="spot-note">${xesc(v.spot_note ?? SPOT_NOTE)}</p>` : ''}
 </section>
 
 ${unchangedSection}

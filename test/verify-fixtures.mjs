@@ -81,6 +81,8 @@ export function fakeD1(opts = {}) {
   const cronRuns = []; // v8: the scheduled job's rows
   const reqLog = new Map(); // v12: (day|path_group|path|referer_host|ua_class) -> hits
   const sessions = new Map(); // v19: session_id -> { day, client } (an initialize's clientInfo.name)
+  const mcpCalls = []; // v22: one row per tools/call with its arg/result entity tokens
+  let mcpCallsReady = false;
   const dailyChanges = new Map(); // v13: day -> { day, changes, models, rose, cut, against_day }
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
@@ -115,6 +117,15 @@ export function fakeD1(opts = {}) {
         return null;
       },
       async all() {
+        // v22: the per-call entity rows and the session ids (conversation vs list in /api/usage)
+        if (/^SELECT id, day, ts, session_id, client, tool, arg_entities, result_entities, result_ok FROM mcp_calls/.test(sql)) {
+          const [from, to] = args;
+          return { results: mcpCalls.filter((r) => r.day >= from && r.day <= to).sort((a, b) => a.id - b.id).slice(0, 5000) };
+        }
+        if (/^SELECT session_id, day, client FROM mcp_sessions WHERE day >= \? AND day <= \?/.test(sql)) {
+          const [from, to] = args;
+          return { results: [...sessions.entries()].filter(([, v]) => v.day >= from && v.day <= to).map(([session_id, v]) => ({ session_id, day: v.day, client: v.client })) };
+        }
         if (/SELECT day, json FROM snapshots ORDER BY day DESC LIMIT \?/.test(sql)) {
           const list = [...rows.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
           return { results: list.map((r) => ({ day: r.day, json: r.json })) };
@@ -245,6 +256,14 @@ export function fakeD1(opts = {}) {
           return { success: true };
         }
         if (/CREATE TABLE IF NOT EXISTS mcp_sessions/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS mcp_calls/.test(sql)) { mcpCallsReady = true; return { success: true }; }
+        if (/CREATE INDEX IF NOT EXISTS mcp_calls_session/.test(sql)) return { success: true };
+        if (/INSERT INTO mcp_calls \(day, ts, session_id, client, tool, arg_entities, result_entities, result_ok\) VALUES/.test(sql)) {
+          if (!mcpCallsReady) sqlError('no such table: mcp_calls');
+          const [day, ts, session_id, client, tool, arg_entities, result_entities, result_ok] = args;
+          mcpCalls.push({ id: mcpCalls.length + 1, day, ts, session_id, client, tool, arg_entities, result_entities, result_ok });
+          return { success: true };
+        }
         if (/INSERT INTO mcp_sessions \(session_id, day, client, created_at, updated_at\) VALUES/.test(sql)) {
           const [session_id, day, client] = args;
           sessions.set(session_id, { day, client });
@@ -287,7 +306,7 @@ export function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, cronRuns, reqLog, sessions, dailyChanges, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, reqLog, sessions, mcpCalls, dailyChanges, prepare: stmt,
     // D1's batch(): run every statement in one round trip (the worker's usage flush uses it)
     async batch(stmts) {
       if (opts.batchFails) throw new Error('batch failed');

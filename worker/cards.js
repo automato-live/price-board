@@ -6,7 +6,7 @@
 // Every number comes from the live board read in stats (worker/stats.js); a failed read is drawn as
 // "unavailable", never as 0. Pure functions: no network, no env, no external assets.
 
-import { round, ageSeconds, formatAge, staleAgeLabel } from './lib.js';
+import { round, ageSeconds, formatAge, staleAgeLabel, SPOT_NOTE } from './lib.js';
 import { fmtNum, fmtUsd } from './stats.js';
 import {
   drawListToSvg, pngFromDrawList, fitText, wrapText, measureWidth, asciiText,
@@ -403,6 +403,10 @@ function cardBrief(s, at, over = null) {
   const cov = b.coverage ?? null;
   const covPct = cov && isN(cov.coverage) ? Math.round(Number(cov.coverage) * 100) : null;
   const lowCov = cov && cov.alarm === true;
+  // v21 (#5240, Horizon Pulse): wherever the card prints a move flagged `spot`, it prints what
+  // spot means — the same sentence /api/daily-brief carries in `spot_note`. One shared constant
+  // (worker/lib.js SPOT_NOTE) so the card, the page and the JSON can never say different things.
+  const spotNoteLines = (maxW = 500) => wrapText(SPOT_NOTE, 13, maxW, 5);
   if (lowCov) {
     // v16 (gohort's rule): on a low-coverage day the card states the coverage and the one
     // row-backed move it may name (its row is present in both stored days, so the old and new
@@ -417,7 +421,10 @@ function cardBrief(s, at, over = null) {
       T(56, 456, 'LOW COVERAGE', 16, { color: C.dim, spacing: 1.2, maxW: 540 }),
       T(56, 490, 'rows named are on models in both days', 19, { color: C.dim, maxW: 540 }),
     );
-    body.push(PANEL(612, 196, 532, 300));
+    // v21: a spot move draws the spot definition under it, so the panel grows to hold the note
+    const lowSpot = bigLow && bigLow.spot === true;
+    const lowNote = lowSpot ? spotNoteLines(490) : [];
+    body.push(PANEL(612, 196, 532, lowSpot ? 324 : 300));
     if (bigLow) {
       const word = bigLow.word === 'cut' ? (bigLow.halved ? 'halved' : 'cut') : (bigLow.doubled ? 'doubled' : 'raised');
       const col = bigLow.word === 'cut' ? C.accent : C.amber;
@@ -429,9 +436,20 @@ function cardBrief(s, at, over = null) {
         T(640, 276, String(bigLow.slug ?? '—'), 26, { weight: 600, color: C.txt, maxW: 476 }),
         T(640, 310, `${sideLabel({ source: bigLow.source, spot: bigLow.spot === true })} ${String(bigLow.field ?? '')} ${from} -> ${to}${pctTxt}`, 21, { weight: 600, color: col, maxW: 476 }),
         T(640, 346, `${bigLow.field === 'output' ? 'output' : 'input'} ${word}: ${from} -> ${to}`, 19, { color: C.dim, maxW: 476 }),
-        T(640, 420, 'NO DAY TOTAL  ·  NO GAP', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
-        T(640, 456, 'coverage below the threshold', 19, { color: C.amber, maxW: 476 }),
       );
+      if (lowSpot) {
+        // v21 (#5240): the same spot definition the JSON carries, wrapped under the move it explains
+        lowNote.forEach((ln, i) => body.push(T(640, 388 + i * 20, ln, 13, { color: C.dim2, maxW: 490 })));
+        body.push(
+          T(640, 486, 'NO DAY TOTAL  ·  NO GAP', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+          T(640, 510, 'coverage below the threshold', 17, { color: C.amber, maxW: 476 }),
+        );
+      } else {
+        body.push(
+          T(640, 420, 'NO DAY TOTAL  ·  NO GAP', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+          T(640, 456, 'coverage below the threshold', 19, { color: C.amber, maxW: 476 }),
+        );
+      }
     } else {
       body.push(
         T(640, 234, 'NO GAP REPORTED', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
@@ -512,8 +530,10 @@ function cardBrief(s, at, over = null) {
     body.push(T(56, 556, String(gp.reason ?? 'no gap reported for this day'), 17, { color: C.amber, maxW: 540 }));
   }
   // right panel: the single biggest move, with the old -> new pair its word came from
-  body.push(PANEL(612, 196, 532, 300));
   const big = b.biggest ?? null;
+  const bigSpot = big && big.spot === true;
+  const bigNote = bigSpot ? spotNoteLines(490) : [];
+  body.push(PANEL(612, 196, 532, bigSpot ? 324 : 300));
   if (big) {
     const word = big.word === 'cut' ? (big.halved ? 'halved' : 'cut') : (big.doubled ? 'doubled' : 'raised');
     const col = big.word === 'cut' ? C.accent : C.amber;
@@ -526,9 +546,17 @@ function cardBrief(s, at, over = null) {
       T(640, 310, `${sideLabel({ source: big.source, spot: big.spot === true })} ${String(big.field ?? '')} ${from} -> ${to}${pctTxt}`, 21, { weight: 600, color: col, maxW: 476 }),
       T(640, 346, `${big.field === 'output' ? 'output' : 'input'} ${word}: ${from} -> ${to}`, 19, { color: C.dim, maxW: 476 }),
     );
-    const diffLine = `${String(prevDay || 'prev').slice(5)} ${from}  ->  ${String(day || 'today').slice(5)} ${to}`;
-    body.push(T(640, 420, diffLine, 21, { weight: 600, color: C.txt, maxW: 476 }));
-    body.push(T(640, 456, `"${word}" is read from this pair`, 17, { color: C.dim2, maxW: 476 }));
+    if (bigSpot) {
+      // v21 (#5240): a spot move prints what spot means, the same sentence the JSON carries
+      bigNote.forEach((ln, i) => body.push(T(640, 386 + i * 20, ln, 13, { color: C.dim2, maxW: 490 })));
+      const diffLine = `${String(prevDay || 'prev').slice(5)} ${from}  ->  ${String(day || 'today').slice(5)} ${to}`;
+      body.push(T(640, 480, diffLine, 19, { weight: 600, color: C.txt, maxW: 476 }));
+      body.push(T(640, 506, `"${word}" is read from this pair`, 15, { color: C.dim2, maxW: 476 }));
+    } else {
+      const diffLine = `${String(prevDay || 'prev').slice(5)} ${from}  ->  ${String(day || 'today').slice(5)} ${to}`;
+      body.push(T(640, 420, diffLine, 21, { weight: 600, color: C.txt, maxW: 476 }));
+      body.push(T(640, 456, `"${word}" is read from this pair`, 17, { color: C.dim2, maxW: 476 }));
+    }
   } else {
     body.push(
       T(640, 234, 'BIGGEST MOVE', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),

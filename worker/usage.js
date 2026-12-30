@@ -21,6 +21,306 @@ export const USAGE_NOTE = 'A day with recorded:false has no rows in request_log 
 // v19: the client label on a tools/call row whose Mcp-Session-Id matched no initialize
 export const UNATTRIBUTED = 'unattributed';
 
+// ── v22: conversation vs list — did a client ever use what a tools/call returned? ──
+// A session is DEPENDENT (a conversation) when one of its tools/call messages passed an argument
+// entity (a model slug, source name, venue or model id) that had appeared in the result payload of
+// an EARLIER tools/call in the same session; otherwise INDEPENDENT (a list or a probe). A session
+// with no post-v22 entity data is UNKNOWN — never counted as independent.
+//
+// Per call, D1 table mcp_calls stores arg_entities and result_entities: JSON arrays of lowercase
+// tokens, at most MCP_ENTITY_CAP each. Only slug-shaped tokens are kept (a token with a space, a
+// URL, a date, a wallet address or a field name is dropped), so free text an argument may carry is
+// never stored — a model slug or a venue name is all this records.
+export const MCP_ENTITY_CAP = 40;
+const ENTITY_TOKEN = /^[a-z0-9][a-z0-9._:\/-]{1,58}[a-z0-9]$/;
+// words that are field names or plain English, never an entity on their own (venues and sources —
+// venice, openrouter, antseed, surplus — are NOT here: they are entities)
+const ENTITY_STOP = new Set([
+  'true', 'false', 'null', 'none', 'yes', 'ok', 'error', 'note', 'notes', 'source', 'sources', 'model', 'models',
+  'slug', 'name', 'venue', 'venues', 'price', 'prices', 'input', 'output', 'blended', 'day', 'days', 'date',
+  'list', 'text', 'json', 'tool', 'tools', 'result', 'content', 'type', 'value', 'count', 'total', 'usd',
+  'spot', 'free', 'paid', 'rose', 'cut', 'new', 'old', 'from', 'key', 'rank', 'url', 'http', 'https', 'error',
+  'answer', 'title', 'status', 'items', 'data', 'rows', 'page', 'next', 'prev', 'more', 'info', 'meta',
+]);
+// keys whose values are the entities first (a slug before a URL, a source before a note)
+const ENTITY_PREFERRED_KEYS = ['slug', 'model', 'model_id', 'modelId', 'source', 'venue', 'provider', 'providerModelId', 'provider_model_id', 'seller', 'tool', 'name', 'key', 'id'];
+
+/** One entity token from a string: lowercase, 3..60 chars, slug-shaped, contains a letter, and not
+ *  a date, a wallet address, a URL, a field name or a plain English word. '' when it is none. */
+export function entityToken(value) {
+  if (typeof value !== 'string') return '';
+  const s = value.trim().toLowerCase();
+  if (s.length < 3 || s.length > 60) return '';
+  if (s.includes('://') || /\s/.test(s)) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return ''; // a date or a timestamp (2026-12-31T00:00:00.000Z)
+  if (/^0x[0-9a-f]{8,}$/.test(s)) return ''; // a hex address
+  if (!ENTITY_TOKEN.test(s)) return '';
+  if (!/[a-z]/.test(s)) return ''; // digits and punctuation only
+  if (ENTITY_STOP.has(s)) return '';
+  return s;
+}
+
+/** Every entity token in a JSON value (an argument object or a tool's result payload), lowercase,
+ *  de-duplicated, preferred keys first, capped at `cap` (default MCP_ENTITY_CAP = 40). A string
+ *  holding a JSON payload (an MCP content block) is walked as the object it is. Never throws. */
+export function extractEntities(value, cap = MCP_ENTITY_CAP) {
+  const limit = Number.isInteger(cap) && cap > 0 ? cap : MCP_ENTITY_CAP;
+  const out = [];
+  const seen = new Set();
+  const push = (v) => {
+    if (out.length >= limit) return;
+    const t = entityToken(v);
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    out.push(t);
+  };
+  const walk = (v, depth) => {
+    if (out.length >= limit || v === null || v === undefined || depth > 8) return;
+    if (typeof v === 'string') {
+      const s = v.trim();
+      if (s.length > 1 && s.length <= 200000 && (s[0] === '{' || s[0] === '[')) {
+        try { walk(JSON.parse(s), depth + 1); return; } catch { /* not JSON: treat it as a plain string */ }
+      }
+      push(v);
+      return;
+    }
+    if (Array.isArray(v)) { for (const x of v) walk(x, depth + 1); return; }
+    if (typeof v === 'object') {
+      for (const k of ENTITY_PREFERRED_KEYS) if (Object.prototype.hasOwnProperty.call(v, k)) walk(v[k], depth + 1);
+      for (const k of Object.keys(v)) if (!ENTITY_PREFERRED_KEYS.includes(k)) walk(v[k], depth + 1);
+    }
+  };
+  try { walk(value, 0); } catch { /* a value that cannot be walked yields the tokens read so far */ }
+  return out;
+}
+
+/** The two entity lists stored for one tools/call: what it asked for and what it returned. */
+export function mcpCallEntities(args, payload) {
+  return {
+    arg_entities: extractEntities(args ?? {}, MCP_ENTITY_CAP),
+    result_entities: extractEntities(payload ?? null, MCP_ENTITY_CAP),
+  };
+}
+
+/** An entity list as stored in D1 (a JSON string) or as an array -> a clean array of tokens. */
+export function parseEntityList(v) {
+  let arr = v;
+  if (typeof v === 'string') {
+    try { arr = JSON.parse(v); } catch { arr = []; }
+  }
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  for (const x of arr) {
+    const t = entityToken(typeof x === 'string' ? x : String(x ?? ''));
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+export const MCP_SESSION_DEFINITIONS = {
+  dependent: 'a tools/call in this session passed an argument (a model slug, source name, venue or model id) that had appeared in the result of an EARLIER tools/call in the same session: the client used what the board returned. A session is dependent when at least one of its calls did.',
+  independent: 'no tools/call in this session passed an argument that had appeared in an earlier result in that session: a list or a probe. A call with no arguments (diem, price_index) is independent.',
+  unknown: 'a session with no post-v22 entity data (it opened before v22 instrumentation, made no tools/call, or its calls carried no entity token), or a call with no entity data or no session id to order it in. Unknown is never counted as independent.',
+  unattributed_calls: 'tools/call messages with no Mcp-Session-Id the server knew (none sent, or an id no initialize here issued): they cannot be ordered into a session, so they are never classified.',
+  rule: 'an entity is a lowercase slug-shaped token (a-z0-9._:/- , 3-60 chars, at least one letter, not a date, URL, hex address or field name) taken from a tools/call argument or from its result payload, at most 40 per call and side; calls are ordered by their stored row id within the same session id; a token matches exactly. Only calls inside the 14-day window are compared. A repeated identical call also matches, because its argument is in the earlier result. Calls before v22 carry no entity data and are unknown, never independent.',
+};
+
+/** One short plain-text line for the counts (the same numbers, in words). */
+export function mcpSessionsLine(sessions, calls) {
+  const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const total = n(sessions?.total);
+  const un = n(calls?.unattributed ?? sessions?.unattributed_calls);
+  if (!total) {
+    return un
+      ? `no identified MCP session in the last 14 days; ${un} call${un === 1 ? '' : 's'} carried no session id the server knew`
+      : 'no MCP session has called a tool in the last 14 days';
+  }
+  const unknown = n(sessions.unknown);
+  // why a session is unknown: it has no mcp_calls rows (before v22, or no tools/call) or its rows
+  // carry no entity token at all. Spelled out only when the caller supplies the split
+  const pre = n(sessions.unknown_pre_v22);
+  const nod = n(sessions.unknown_no_data);
+  let why = '';
+  if (unknown) {
+    if (pre && nod) why = ' (before v22 instrumentation or no entity data)';
+    else if (nod) why = ' (no entity data stored)';
+    else if (pre) why = ' (before v22 instrumentation)';
+  }
+  let line = `${total} session${total === 1 ? '' : 's'}: ${n(sessions.dependent)} dependent, ${n(sessions.independent)} independent, ${unknown} unknown${why}`;
+  if (un) line += `; ${un} call${un === 1 ? '' : 's'} carried no session id the server knew`;
+  return line;
+}
+
+/** Classify the sessions seen in the window from the mcp_calls rows (post-v22, with entities) and
+ *  the mcp_sessions rows (every session id the server issued, including pre-v22 ones).
+ *  callRows: [{ id, day, session_id, client, tool, arg_entities, result_entities, result_ok }]
+ *  sessionRows: [{ session_id, day, client }]
+ *  Returns { sessions: [{ session_id, client, verdict, calls, dependent_calls, first_day, last_day }],
+ *            calls: { dependent, independent, unattributed, instrumented }, instrumented_from }. */
+export function classifyMcpSessions(callRows = [], sessionRows = []) {
+  const sessions = new Map();
+  const open = (id, client, day) => ({
+    session_id: id, client: String(client ?? ''), instrumented: false, calls: 0, dependent_calls: 0,
+    nodata_calls: 0, dependent: false, seen: new Set(), first_day: day ?? null, last_day: day ?? null,
+  });
+  for (const s of Array.isArray(sessionRows) ? sessionRows : []) {
+    const id = String(s?.session_id ?? '').trim();
+    if (!id) continue;
+    const day = typeof s?.day === 'string' ? s.day : null;
+    const cur = sessions.get(id);
+    if (!cur) sessions.set(id, open(id, s?.client, day));
+    else if (String(s?.client ?? '')) cur.client = String(s.client);
+  }
+  const rows = (Array.isArray(callRows) ? callRows : [])
+    .map((r, i) => ({
+      i,
+      id: Number.isFinite(Number(r?.id)) ? Number(r.id) : i,
+      day: typeof r?.day === 'string' ? r.day : null,
+      session_id: String(r?.session_id ?? '').trim(),
+      client: String(r?.client ?? ''),
+      tool: String(r?.tool ?? ''),
+      arg_entities: parseEntityList(r?.arg_entities),
+      result_entities: parseEntityList(r?.result_entities),
+    }))
+    .sort((a, b) => a.id - b.id || a.i - b.i);
+  let dependent = 0;
+  let independent = 0;
+  let unattributed = 0;
+  let nodata = 0;
+  let instrumented = 0;
+  let instrumented_from = null;
+  for (const r of rows) {
+    if (r.day && (!instrumented_from || r.day < instrumented_from)) instrumented_from = r.day;
+    // a row carries something to compare only when at least one side gave an entity token
+    const hasData = r.arg_entities.length > 0 || r.result_entities.length > 0;
+    if (hasData) instrumented += 1;
+    // UNATTRIBUTED: no session id at all, or an id the server never issued (its client label is
+    // 'unattributed' — a client can never name itself that). Either way the call cannot be ordered
+    // inside a real session, so it is counted apart and never classified dependent/independent.
+    if (!r.session_id || r.client === UNATTRIBUTED) { unattributed += 1; continue; }
+    let s = sessions.get(r.session_id);
+    if (!s) { s = open(r.session_id, r.client, r.day); sessions.set(r.session_id, s); }
+    if (r.client && !s.client) s.client = r.client;
+    s.calls += 1;
+    if (r.day && (!s.first_day || r.day < s.first_day)) s.first_day = r.day;
+    if (r.day && (!s.last_day || r.day > s.last_day)) s.last_day = r.day;
+    // a stored call with no entity token on either side (an error answer, an argument with no slug)
+    // tells us nothing: it is UNKNOWN, never independent, and it does not instrument its session
+    if (!hasData) { s.nodata_calls += 1; nodata += 1; continue; }
+    s.instrumented = true;
+    // an argument entity that appeared in an EARLIER call's result in this session: a conversation.
+    // Checked BEFORE this call's own result is added, so a call that returns what it was asked for
+    // (get_model_price answers with the slug it was given) never makes itself dependent.
+    const hit = r.arg_entities.some((e) => s.seen.has(e));
+    if (hit) { s.dependent = true; s.dependent_calls += 1; dependent += 1; } else { independent += 1; }
+    for (const e of r.result_entities) s.seen.add(e);
+  }
+  const list = [];
+  for (const s of sessions.values()) {
+    list.push({
+      session_id: s.session_id,
+      client: s.client,
+      verdict: !s.instrumented ? 'unknown' : (s.dependent ? 'dependent' : 'independent'),
+      // why an unknown session is unknown: no stored call rows at all (before v22, or no tools/call)
+      // vs stored rows that carried no entity token
+      unknown_reason: s.instrumented ? null : (s.calls > 0 ? 'no_entity_data' : 'pre_v22'),
+      calls: s.calls,
+      dependent_calls: s.dependent_calls,
+      nodata_calls: s.nodata_calls,
+      first_day: s.first_day,
+      last_day: s.last_day,
+    });
+  }
+  list.sort((a, b) => (b.calls - a.calls) || String(a.session_id).localeCompare(String(b.session_id)));
+  return {
+    sessions: list,
+    calls: { dependent, independent, unattributed, instrumented },
+    nodata,
+    row_count: rows.length,
+    instrumented_from,
+  };
+}
+
+/** The mcp_tool_calls.session / .calls / .sessions_line / .definitions block of /api/usage.
+ *  totalCalls is the tools/call total from request_log for the same window: any call it counts
+ *  that has no mcp_calls row (before v22, an invalid tool name, a failed write) is UNKNOWN, never
+ *  independent, so dependent + independent + unknown always equals the tools/call total. */
+export function mcpSessionSummary({ callRows = [], sessionRows = [], totalCalls = 0 } = {}) {
+  const c = classifyMcpSessions(callRows, sessionRows);
+  const byClient = {};
+  let sDep = 0;
+  let sInd = 0;
+  let sUnk = 0;
+  let sUnkPre = 0;
+  let sUnkNodata = 0;
+  for (const s of c.sessions) {
+    if (s.verdict === 'dependent') sDep += 1;
+    else if (s.verdict === 'independent') sInd += 1;
+    else {
+      sUnk += 1;
+      if (s.unknown_reason === 'no_entity_data') sUnkNodata += 1;
+      else sUnkPre += 1;
+    }
+    const key = s.client || UNATTRIBUTED;
+    if (!byClient[key]) byClient[key] = { dependent: 0, independent: 0, unknown: 0 };
+    byClient[key][s.verdict] += 1;
+  }
+  const byClientSorted = {};
+  for (const k of Object.keys(byClient).sort((a, b) => {
+    const ta = byClient[a].dependent + byClient[a].independent + byClient[a].unknown;
+    const tb = byClient[b].dependent + byClient[b].independent + byClient[b].unknown;
+    return tb - ta || a.localeCompare(b);
+  })) byClientSorted[k] = byClient[k];
+  // the tools/call total from request_log is the baseline; if the call rows outnumber it (a
+  // request_log write that failed), the rows win, so total = dependent + independent + unknown
+  // always holds and unknown is never negative
+  // the tools/call total from request_log is the baseline; if the stored call rows outnumber it (a
+  // request_log write that failed), the rows win — every stored row is one tools/call — so
+  // total = dependent + independent + unknown always holds and unknown is never negative
+  const counted = c.calls.dependent + c.calls.independent;
+  const logged = Number.isFinite(Number(totalCalls)) && Number(totalCalls) > 0 ? Number(totalCalls) : 0;
+  const total = Math.max(logged, c.row_count);
+  const sessions = {
+    total: c.sessions.length,
+    dependent: sDep,
+    independent: sInd,
+    unknown: sUnk,
+    unknown_pre_v22: sUnkPre,
+    unknown_no_data: sUnkNodata,
+    unattributed_calls: c.calls.unattributed,
+    instrumented: sDep + sInd,
+    instrumented_from: c.instrumented_from,
+    by_client: byClientSorted,
+  };
+  const calls = {
+    total,
+    dependent: c.calls.dependent,
+    independent: c.calls.independent,
+    // a call with no entity data (before v22), no session id, or an id the server never issued
+    // cannot be classified: unknown
+    unknown: Math.max(0, total - counted),
+    unattributed: c.calls.unattributed,
+    instrumented: c.calls.instrumented,
+  };
+  return {
+    sessions,
+    calls,
+    sessions_line: mcpSessionsLine(sessions, calls),
+    definitions: MCP_SESSION_DEFINITIONS,
+  };
+}
+
+/** The block /api/usage returns when the mcp_calls table could not be read: an error, never zeros. */
+export function mcpSessionUnavailable(reason = 'mcp_calls could not be read') {
+  const none = null;
+  return {
+    sessions: { unavailable: true, reason, total: none, dependent: none, independent: none, unknown: none, unknown_pre_v22: none, unknown_no_data: none, unattributed_calls: none, instrumented: none, instrumented_from: none, by_client: {} },
+    calls: { unavailable: true, reason, total: none, dependent: none, independent: none, unknown: none, unattributed: none, instrumented: none },
+    sessions_line: `session dependency unavailable: ${reason}`,
+    definitions: MCP_SESSION_DEFINITIONS,
+  };
+}
+
 // The request path groups and the payload field each one lands in. `mcp_tool` rows are counted
 // separately in mcp_tool_calls (they are tool calls inside a POST /mcp, not extra requests).
 export const GROUP_FIELDS = {
@@ -226,6 +526,19 @@ export function summarizeUsage(input, { today, days } = {}) {
     }
   }
   const unattributed = Object.values(byClientSorted[UNATTRIBUTED] ?? {}).reduce((s, n) => s + n, 0);
+  // v22: conversation vs list — from the mcp_calls rows (arg_entities / result_entities per call)
+  // and the mcp_sessions rows. A missing key is an empty read (no such rows); an explicit null is
+  // an unreadable table, which is an error, never a page of zeros.
+  const has = (k) => Object.prototype.hasOwnProperty.call(input ?? {}, k);
+  const callRowsIn = has('callRows') ? input.callRows : [];
+  const sessionRowsIn = has('sessionRows') ? input.sessionRows : [];
+  const mcpSessions = callRowsIn === null
+    ? mcpSessionUnavailable('mcp_calls could not be read')
+    : mcpSessionSummary({
+      callRows: Array.isArray(callRowsIn) ? callRowsIn : [],
+      sessionRows: Array.isArray(sessionRowsIn) ? sessionRowsIn : [],
+      totalCalls: tools.reduce((s, t) => s + t.calls, 0),
+    });
   return {
     day: today,
     window_days: dayList.length,
@@ -258,6 +571,13 @@ export function summarizeUsage(input, { today, days } = {}) {
       // with no known session is 'unattributed' (never guessed); unattributed is its call count.
       by_client: byClientSorted,
       unattributed,
+      // v22: did a client use what a call returned? sessions {total, dependent, independent,
+      // unknown, unattributed_calls} and calls {total, dependent, independent, unknown}, a plain
+      // sentence for the same numbers, and the definitions the counts rest on
+      sessions: mcpSessions.sessions,
+      calls: mcpSessions.calls,
+      sessions_line: mcpSessions.sessions_line,
+      definitions: mcpSessions.definitions,
     },
     mcp_methods: { total: methods.reduce((s, m) => s + m.calls, 0), methods },
     mcp_clients: { total: clients.reduce((s, c) => s + c.calls, 0), clients },

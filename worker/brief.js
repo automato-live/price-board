@@ -29,15 +29,42 @@
 // one row-backed move it may name, saying the day total is not reported. An unmeasurable coverage (a
 // day missing or with no rows) is null, never 0% and never 100%, and gates the aggregate off too.
 
-import { diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageGates, gateAggregate, presentBothDays, COVERAGE_RULE, COVERAGE_NAMING_RULE, COVERAGE_THRESHOLD } from './lib.js';
+import { diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageGates, gateAggregate, presentBothDays, COVERAGE_RULE, COVERAGE_NAMING_RULE, COVERAGE_THRESHOLD, SPOT_NOTE } from './lib.js';
 
-export { diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageGates, gateAggregate, presentBothDays, COVERAGE_RULE, COVERAGE_NAMING_RULE, COVERAGE_THRESHOLD };
+export { diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageGates, gateAggregate, presentBothDays, COVERAGE_RULE, COVERAGE_NAMING_RULE, COVERAGE_THRESHOLD, SPOT_NOTE };
 
 export const BRIEF_CACHE_SECONDS = 300; // 5 minutes
 export const BRIEF_TEXT_MAX = 250; // the ready-to-post text is at most this many characters
 export const BRIEF_BOARD_URL = 'https://app-runway.automato.workers.dev';
 export const BRIEF_SOURCES = ['venice', 'openrouter', 'antseed', 'surplus'];
 export const BRIEF_TOP_MOVERS = 5; // how many of the day's biggest moves the brief lists
+
+// v21: the plain-words meaning of every field in the brief a first-time reader cannot parse. The
+// spot flag is the one Horizon Pulse asked about (#5240); the direction words and the counters
+// beside it are the rest. One object, carried on every brief as `definitions`.
+export const BRIEF_DEFINITIONS = {
+  spot: SPOT_NOTE,
+  source: 'the venue the price came from: venice, openrouter, antseed or surplus',
+  field: "'input' or 'output', USD per 1M tokens",
+  from: 'the price on the previous stored day',
+  to: 'the price on the latest stored day',
+  delta: 'to - from, USD per 1M tokens (negative = cheaper)',
+  pct: '(to - from) / from x 100, rounded to 0.1',
+  dir: "'up' when the price rose, 'down' when it fell",
+  word: "'raised' when to > from, 'cut' when to < from (the plain verb for the move)",
+  direction: "'raised' | 'cut', or 'doubled' when to >= 2 x from and 'halved' when to <= from / 2",
+  halved: 'true when to <= from / 2',
+  doubled: 'true when to >= 2 x from',
+  changes: 'one entry per (model, source, field) whose stored price differs between the two days',
+  skipped: 'pairs not compared because that source was not stored for the model on both days; never counted as a change',
+  by_venue: 'changes per source on the day shown (null when the coverage alarm gates the day total)',
+  gaps: 'models with at least two priced sources stored, and the spread between the cheapest and the priciest of them (blended = 0.75 x input + 0.25 x output); see gaps.note',
+  dominant: 'the venue with the most changes that day, its count and the direction most of its changes went',
+  named_models: 'the model slugs the headline and text name (each row is present in both stored days)',
+  nameable_models: 'how many models are present in both stored days, the only ones that may be named',
+  directions_from: 'the old -> new pairs the direction words in headline and text were read from',
+  diff_checked: 'true: every direction word and every $ price in the text was checked against the stored diff (checkTextAgainstBrief)',
+};
 
 const numOrNull = (v) => {
   if (v === null || v === undefined || v === '') return null;
@@ -242,6 +269,8 @@ export function briefGaps(cur, prev) {
     median_delta_pts: med !== null && pmed !== null ? round(med - pmed, 1) : null,
     widest: curOk ? a.widest : null,
     note: 'a gap = blended USD per 1M (0.75 x input + 0.25 x output) between the cheapest and the priciest source stored for one model, as a % of the priciest; at least two priced sources are needed; a $0 offer and a free row never make a gap; a source not stored for the model is not a price',
+    // v21: what a row flagged `spot: true` means, stated right beside the blend/gap rule
+    spot_note: SPOT_NOTE,
   };
 }
 
@@ -358,6 +387,14 @@ export function dailyBrief({ cur = null, prev = null } = {}) {
     top_movers: topMovers,
     top_movers_n: topMovers.length,
     gaps,
+    // v21 (#5240, Horizon Pulse): what "spot": true means, right next to the blend/gap rule. A
+    // move, a biggest or a top_mover carrying spot: true is the live Surplus Intelligence spot best
+    // ask from /api/markets (it varies per offer and is not a posted list price); a row without the
+    // flag is a posted list price from the venue's public price list.
+    spot_note: SPOT_NOTE,
+    // v21: the fields in this payload a first-time reader cannot parse, defined once, in plain
+    // words (spot included, so a reader who only looks inside `definitions` still finds it)
+    definitions: BRIEF_DEFINITIONS,
     // the direction words in `headline` and `text` come from these old -> new pairs (never typed by hand)
     diff_checked: true,
     directions_from: changes.map((c) => ({ slug: c.slug, source: c.source, field: c.field, from: c.from, to: c.to, word: c.word, direction: c.direction })),

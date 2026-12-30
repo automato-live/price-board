@@ -45,6 +45,7 @@ import {
   annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
   diffCoverage, suppressGaps, coverageLabel, coverageGapReason, COVERAGE_RULE, COVERAGE_THRESHOLD,
   lastChangedFor, annotateLastChanged, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE,
+  SPOT_NOTE,
 } from './lib.js';
 import {
   MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
@@ -71,8 +72,9 @@ import {
 import { statsPageHtml } from './stats-page.js';
 import { calculatorPageHtml } from './calculator.js';
 import {
-  USAGE_WINDOW_DAYS, USAGE_CACHE_SECONDS,
+  USAGE_WINDOW_DAYS, USAGE_CACHE_SECONDS, UNATTRIBUTED,
   usageDayWindow, normalizePath, refererHost, uaClass, summarizeUsage,
+  mcpCallEntities, MCP_ENTITY_CAP,
 } from './usage.js';
 import { dailyBrief, checkTextAgainstBrief, moveDirection as moveDirectionOf, BRIEF_CACHE_SECONDS, BRIEF_TEXT_MAX, BRIEF_BOARD_URL } from './brief.js';
 
@@ -464,7 +466,9 @@ async function getBoard(env, { fresh = false } = {}) {
       spot_matched_full_read: spotOK ? fullSpotRows : null,
       spot_models_matched: fullRows.filter((r) => r.surplus).length,
       stats: spotOK ? (spRes.stats ?? null) : null,
-      spot_note: split.note,
+      // v21: renamed from `spot_note` — that name now means ONE thing everywhere (SPOT_NOTE, the
+      // definition of a `spot: true` flag); this field is the note on whether the spot read worked
+      spot_read_note: split.note,
       note: !spRes.ok
         ? 'api.surplusintelligence.ai did not answer; the Surplus column is empty, not zero'
         : (!split.markets_ok
@@ -1119,6 +1123,90 @@ async function lookupMcpClient(env, sessionId) {
   }
 }
 
+// ── v22: conversation vs list (D1 table mcp_calls) — one row per tools/call that reached a tool
+// runner, holding what it asked for and what it returned as entity tokens (a model slug, a source
+// name, a venue or a model id; never free text: only slug-shaped tokens are kept, at most
+// MCP_ENTITY_CAP each side). /api/usage joins the rows of one session id in row order and asks
+// whether a call's argument entity had appeared in an EARLIER call's result: that is a
+// conversation (dependent). A session with no rows here (before v22) is unknown, never independent.
+const MCP_CALLS_DDL = 'CREATE TABLE IF NOT EXISTS mcp_calls (id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT NOT NULL, ts TEXT NOT NULL, session_id TEXT NOT NULL DEFAULT \'\', client TEXT NOT NULL DEFAULT \'\', tool TEXT NOT NULL, arg_entities TEXT NOT NULL DEFAULT \'[]\', result_entities TEXT NOT NULL DEFAULT \'[]\', result_ok INTEGER NOT NULL DEFAULT 1)';
+const MCP_CALLS_INDEX_DDL = 'CREATE INDEX IF NOT EXISTS mcp_calls_session ON mcp_calls (session_id, id)';
+const MCP_CALLS_INSERT = 'INSERT INTO mcp_calls (day, ts, session_id, client, tool, arg_entities, result_entities, result_ok) VALUES (?, ?, ?, ?, ?, ?, ?, ?)';
+// per-isolate cache of the table create, the same rule as mcp_sessions: only a SUCCESS is
+// remembered, a failed create is retried on the next call instead of writing off the isolate
+const mcpCallsCache = new WeakMap(); // env -> { ready, pending }
+const mcpCallsState = (env) => {
+  let s = mcpCallsCache.get(env);
+  if (!s) { s = { ready: false, pending: null }; mcpCallsCache.set(env, s); }
+  return s;
+};
+
+async function ensureMcpCalls(env) {
+  if (!env?.DB) return false;
+  const s = mcpCallsState(env);
+  if (s.ready === true) return true;
+  if (!s.pending) {
+    s.pending = (async () => {
+      try {
+        await env.DB.prepare(MCP_CALLS_DDL).run();
+        try { await env.DB.prepare(MCP_CALLS_INDEX_DDL).run(); } catch { /* the index is an optimization only */ }
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+  }
+  const p = s.pending;
+  let ok = false;
+  try { ok = await p; } catch { ok = false; }
+  if (s.pending === p) s.pending = null;
+  if (ok) s.ready = true;
+  return ok;
+}
+
+/** Write the mcp_calls rows for one POST /mcp (one per tools/call that reached a runner), in call
+ *  order, in one batch. Scheduled on ctx.waitUntil like every other measurement: it is never on
+ *  the response path, a failed write is silent, and a session-less call is stored with session_id
+ *  '' (unattributed) — never guessed from the body or the user-agent. v22: a session id the server
+ *  never issued (no initialize here wrote it, so its client label is 'unattributed') is stored as
+ *  '' too, so a bogus or stale id never masquerades as a session in /api/usage. Returns the write
+ *  promise (never rejects) so a caller or a test can await it. */
+function recordMcpCalls(env, ctx, calls, opts = {}) {
+  try {
+    if (!env?.DB || !Array.isArray(calls) || !calls.length) return Promise.resolve(false);
+    const sentSession = mcpSessionLabel(opts.sessionId) || '';
+    const client = (typeof opts.client === 'string' && mcpSafeClientLabel(opts.client)) || UNATTRIBUTED;
+    const sessionId = client === UNATTRIBUTED ? '' : sentSession;
+    const day = utcDay();
+    const ts = nowIso();
+    const rows = calls.map((c) => {
+      const { arg_entities, result_entities } = mcpCallEntities(c?.args, c?.payload);
+      return {
+        day, ts, session_id: sessionId, client: sessionId ? client : UNATTRIBUTED,
+        tool: String(c?.tool ?? '').slice(0, 60),
+        arg_entities: JSON.stringify(arg_entities.slice(0, MCP_ENTITY_CAP)),
+        result_entities: JSON.stringify(result_entities.slice(0, MCP_ENTITY_CAP)),
+        result_ok: c?.ok === false ? 0 : 1,
+      };
+    });
+    const p = (async () => {
+      try {
+        if (!(await ensureMcpCalls(env))) return false;
+        const stmts = rows.map((r) => env.DB.prepare(MCP_CALLS_INSERT).bind(r.day, r.ts, r.session_id, r.client, r.tool, r.arg_entities, r.result_entities, r.result_ok));
+        if (typeof env.DB.batch === 'function') await env.DB.batch(stmts);
+        else for (const s of stmts) await s.run();
+        return true;
+      } catch {
+        return false; // a failed write never breaks a response
+      }
+    })();
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(p); } catch { /* a ctx without waitUntil leaves the write running */ }
+    }
+    return p;
+  } catch { /* never break the response */ return Promise.resolve(false); }
+}
+
 /** v14: attribution for one POST /mcp body, read from the JSON-RPC messages themselves.
  *  - each tools/call -> path_group 'mcp_tool', path = the tool name, or 'invalid' when the name is
  *    missing, not a string, or not one of the board's 5 tools (never silently dropped)
@@ -1168,6 +1256,24 @@ async function loadUsage(env, today) {
     // v19: which client (a session's clientInfo.name, or 'unattributed') called which tool — the
     // mcp_tool rows carry their client in ua_class, so one group-by answers per-client attribution
     const byClientRows = await env.DB.prepare("SELECT ua_class AS client, path AS tool, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_tool' AND day >= ? AND day <= ? GROUP BY ua_class, path ORDER BY SUM(hits) DESC LIMIT 100").bind(from, today).all();
+    // v22: the per-call entity rows and the session ids, for the conversation-vs-list split. A
+    // failure of these two reads is reported as unavailable (null), never as zeros, and it never
+    // takes the rest of /api/usage down with it.
+    let callRows = [];
+    let sessionRows = [];
+    let sessionsReadable = true;
+    try {
+      if (await ensureMcpCalls(env)) {
+        const cr = await env.DB.prepare('SELECT id, day, ts, session_id, client, tool, arg_entities, result_entities, result_ok FROM mcp_calls WHERE day >= ? AND day <= ? ORDER BY id ASC LIMIT 5000').bind(from, today).all();
+        callRows = cr?.results ?? [];
+        const sr = await env.DB.prepare('SELECT session_id, day, client FROM mcp_sessions WHERE day >= ? AND day <= ? ORDER BY session_id LIMIT 2000').bind(from, today).all();
+        sessionRows = sr?.results ?? [];
+      } else {
+        sessionsReadable = false;
+      }
+    } catch {
+      sessionsReadable = false;
+    }
     return {
       dayRows: dayRows?.results ?? [],
       pathRows: pathRows?.results ?? [],
@@ -1177,6 +1283,8 @@ async function loadUsage(env, today) {
       methodRows: methodRows?.results ?? [],
       clientRows: clientRows?.results ?? [],
       byClientRows: byClientRows?.results ?? [],
+      callRows: sessionsReadable ? callRows : null,
+      sessionRows: sessionsReadable ? sessionRows : null,
     };
   } catch {
     return null;
@@ -1546,6 +1654,7 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
         day: pair.cur?.day ?? null,
         prev_day: pair.prev?.day ?? null,
         diff_checked: false,
+        spot_note: SPOT_NOTE,
         note: 'a brief is computed only from two stored snapshots; a failed read is unavailable, never a page of zeros',
       },
     };
@@ -1561,6 +1670,7 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
         diff_checked: false,
         day: computed.day ?? pair.cur?.day ?? null,
         prev_day: computed.prev_day ?? null,
+        spot_note: SPOT_NOTE,
         note: 'a brief is computed only from two stored snapshots; a failed read is unavailable, never a page of zeros',
       },
     };
@@ -1696,6 +1806,9 @@ async function mcpToolGetModelPrice(args, env, board) {
       freshness: mcpFreshness(row, board),
       sources: board.sources,
       errors: board.errors,
+      // v21: cheapest / cheapest_including_spot carrying `spot: true` is the live Surplus spot best
+      // ask — the same definition sentence /api/daily-brief carries in `spot_note`
+      spot_note: SPOT_NOTE,
       note: row.free === true
         ? 'free listing: every listed price is $0, kept out of cheapest and gap'
         : (row.cheapest ? null : 'no priced source lists this model, so there is no cheapest or gap'),
@@ -1727,6 +1840,9 @@ async function mcpToolCheapestModels(args, env, board) {
       returned: models.length,
       total_matching: total,
       models,
+      // v21: a ranked model carrying `spot: true` is the live Surplus spot best ask (same sentence
+      // as /api/daily-brief `spot_note`)
+      spot_note: SPOT_NOTE,
       note: models.length
         ? 'matched, priced models ranked by the cheapest blended price any source offers; free ($0) listings are never ranked; a missing price is null, never 0'
         : (board.errors && Object.keys(board.errors).length
@@ -1757,6 +1873,7 @@ async function mcpToolPriceChanges(args, env, board) {
         changes: [],
         counts: null,
         note: 'an un-stored day is unavailable, not "no changes" and not 0',
+        spot_note: SPOT_NOTE,
       },
     };
   }
@@ -1800,6 +1917,8 @@ async function mcpToolPriceChanges(args, env, board) {
       surplus: view.surplus ?? null,
       stored_days: days,
       note: view.note ?? (changes.length ? 'each change is one (model, source, field) in USD per 1M tokens; dir is up/down, move is rose/cut; a Surplus spot ask is a live spot market that varies per offer' : 'no changes'),
+      // v21 (#5240, Horizon Pulse): each change row carries `spot: true|false`; this is what it means
+      spot_note: SPOT_NOTE,
     },
   };
 }
@@ -1903,6 +2022,10 @@ async function handleMcpPost(request, env, url, ctx = null) {
   recordMcpAttribution(env, ctx, raw, { client: sessionClient });
   const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
   await storeDailySnapshot(env, board);
+  // v22: what each tools/call asked for and returned, in call order, for the conversation-vs-list
+  // check in /api/usage (mcp_calls table). Collected here because the result payload only exists
+  // inside callTool; written after the response is built, on ctx.waitUntil.
+  const callLog = [];
   const callTool = async (name, args) => {
     // v14: the tool call was already counted by recordMcpAttribution() from the request body (so a
     // bad name is counted as 'invalid' too, and a batch of two calls counts two) — nothing here.
@@ -1914,12 +2037,18 @@ async function handleMcpPost(request, env, url, ctx = null) {
     try {
       out = await runner(args ?? {}, env, board);
     } catch (e) {
+      callLog.push({ tool: name, args: args ?? {}, payload: null, ok: false });
       return toolError(`tool ${name} failed: ${String(e?.message ?? e).slice(0, 200)}`, { tool: name });
     }
-    if (out && out.err) return toolError(out.err, { tool: name, ...(out.extra ?? {}) });
+    if (out && out.err) {
+      callLog.push({ tool: name, args: args ?? {}, payload: null, ok: false });
+      return toolError(out.err, { tool: name, ...(out.extra ?? {}) });
+    }
+    callLog.push({ tool: name, args: args ?? {}, payload: out?.ok ?? null, ok: true });
     return toolContent(out?.ok ?? null);
   };
   const out = await mcpHandleBody(raw, { callTool, protocolVersion: MCP_PROTOCOL_VERSION });
+  if (callLog.length) recordMcpCalls(env, ctx, callLog, { sessionId: sessionId || '', client: sessionClient || '' });
   // v19: on an initialize the session row is made durable BEFORE the id is handed out — a client
   // sends its first tools/call right after, and Cloudflare may serve it from another isolate, so
   // an id that exists only in this isolate's memory would be looked up as an unknown session and
@@ -1964,6 +2093,9 @@ async function handleApi(req, env, url, boardIn) {
       stale_by_source: board.stale_by_source ?? null,
       source: SOURCES,
       blend_basis: BLEND_BASIS,
+      // v21: a cheapest / cheapest_including_spot entry flagged `spot: true` is the live Surplus
+      // spot best ask — the same definition sentence every other payload carries
+      spot_note: SPOT_NOTE,
       counts: board.counts,
       errors: board.errors,
       diem: board.diem,
@@ -1975,7 +2107,7 @@ async function handleApi(req, env, url, boardIn) {
   }
   if (p === '/api/cheapest') {
     const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 20));
-    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, cheapest: cheapestList(board.rows, n) });
+    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, spot_note: SPOT_NOTE, cheapest: cheapestList(board.rows, n) });
   }
   if (p === '/api/stats') {
     const s = await statsFor(env, board);
@@ -1983,6 +2115,9 @@ async function handleApi(req, env, url, boardIn) {
       ...s.stats,
       surplus_series: s.surplus_series,
       index: s.index,
+      // v21: a pricing.cheapest / pricing.biggest_gaps side flagged `spot: true` is the live Surplus
+      // spot best ask — the same definition sentence the brief and /api/changes carry
+      spot_note: SPOT_NOTE,
       source: SOURCES,
       cards: CARD_NAMES.map((n) => `/card/${n}.svg`),
       cards_png: CARD_NAMES.map((n) => `/card/${n}.png`),
@@ -2014,12 +2149,15 @@ async function handleApi(req, env, url, boardIn) {
       snapshot_days: snaps.map((s) => s.day),
       ...m,
       note: m.note ?? 'ranked by the size of the change in USD per 1M tokens on any source; input and output are listed separately; a Surplus spot ask is a live spot market that varies per offer',
+      // v21: what a mover flagged `spot: true` means (same sentence as /api/daily-brief spot_note)
+      spot_note: SPOT_NOTE,
     });
   }
   if (p === '/api/gaps') {
     const n = Math.max(1, Math.min(25, Number(url.searchParams.get('n')) || 8));
     const g = biggestGaps(board.rows, n);
-    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, ...g });
+    // v21: a row's cheapest or priciest side flagged `spot: true` is the live Surplus spot best ask
+    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, spot_note: SPOT_NOTE, ...g });
   }
   if (p === '/api/sellers') {
     const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 10));
@@ -2048,7 +2186,7 @@ async function handleApi(req, env, url, boardIn) {
     if (!row) return json({ error: 'no model matches that slug', slug, fetched_at, hint: 'GET /api/prices lists every slug' }, 404);
     const snaps = await loadSnapshots(env, 60);
     const history = historyFor(snaps, row.slug);
-    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, model: row, answer: modelPriceSummary(row), history: history.days, history_note: history.days.length ? null : 'no stored snapshot holds this model yet' });
+    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, spot_note: SPOT_NOTE, model: row, answer: modelPriceSummary(row), history: history.days, history_note: history.days.length ? null : 'no stored snapshot holds this model yet' });
   }
   if (p === '/api/history') {
     const slug = url.searchParams.get('slug') ?? '';
@@ -2091,6 +2229,9 @@ async function handleApi(req, env, url, boardIn) {
       last_changed: view.last_changed ?? null,
       last_changed_rule: view.last_changed_rule ?? null,
       last_changed_note: view.last_changed_note ?? null,
+      // v21 (#5240, Horizon Pulse): what a change row flagged `spot: true` means — the same sentence
+      // /api/daily-brief carries in `spot_note`
+      spot_note: SPOT_NOTE,
       changes: diff,
     });
   }
@@ -2099,6 +2240,7 @@ async function handleApi(req, env, url, boardIn) {
     return json({
       fetched_at,
       source: { now: SOURCES, snapshots: 'D1 table snapshots' },
+      spot_note: SPOT_NOTE,
       ...alertsFrom(diff, day, prev?.day ?? null),
       changes: diff,
     });
@@ -2113,7 +2255,7 @@ async function handleApi(req, env, url, boardIn) {
       const r = findRow(board.rows, s);
       if (r) rows.push(r); else missing.push(s);
     }
-    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, requested: wanted.length, rows, missing });
+    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, spot_note: SPOT_NOTE, requested: wanted.length, rows, missing });
   }
   if (p === '/api/diem') {
     const trend = diemTrend(await loadSnapshots(env, 60), board.diem);
@@ -2224,7 +2366,7 @@ async function handleApi(req, env, url, boardIn) {
     }
     const data = {
       fetched_at,
-      source: 'D1 request_log: one upserted count row per (day, path_group, path, referer_host, ua_class) — for mcp_tool rows ua_class is the client label from the request\'s Mcp-Session-Id (D1 table mcp_sessions) or "unattributed"; the day is UTC',
+      source: 'D1 request_log: one upserted count row per (day, path_group, path, referer_host, ua_class) — for mcp_tool rows ua_class is the client label from the request\'s Mcp-Session-Id (D1 table mcp_sessions) or "unattributed"; the day is UTC. mcp_tool_calls.sessions / .calls (v22) come from D1 table mcp_calls: one row per tools/call with the argument and result entity tokens (a model slug, source name, venue or model id, at most 40 a side), joined per session id in row order; a call with no session id, or with an id no initialize here issued, is stored sessionless and counted unattributed, never classified',
       cache_seconds: USAGE_CACHE_SECONDS,
       cached: false,
       ...summarizeUsage(raw, { today, days: usageDayWindow(today, USAGE_WINDOW_DAYS) }),
@@ -2238,6 +2380,7 @@ async function handleApi(req, env, url, boardIn) {
       fetched_at,
       source: SOURCES,
       blend_basis: BLEND_BASIS,
+      spot_note: SPOT_NOTE,
       counts: board.counts,
       errors: board.errors,
       diem: board.diem,

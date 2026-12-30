@@ -121,6 +121,23 @@ await check('api /api/model?slug=', '/api/model?slug=gemini-4-carbon', { html: f
 await check('api /api/history?slug=', '/api/history?slug=gemini-4-carbon', { html: false, ct: 'application/json', json: true });
 await check('api /api/prices.csv', '/api/prices.csv', { html: false, ct: 'text/csv' });
 
+// ---------------- v20 / v21 JSON shape: last_changed block + the shared spot_note definition ----------------
+{
+  const parse = (t) => { try { return JSON.parse(t); } catch { return null; } };
+  const ch = await get('/api/changes');
+  const cb = parse(ch.text);
+  const okCh = ch.status === 200 && !!cb && !!cb.last_changed && typeof cb.spot_note === 'string' && cb.spot_note.startsWith('spot = ');
+  push({ label: 'v20+v21 /api/changes last_changed + spot_note', path: '/api/changes', status: ch.status, ct: 'application/json', ok: okCh, notes: okCh ? 'last_changed:yes spot_note:yes' : 'MISSING last_changed or spot_note' });
+  const pr = await get('/api/prices');
+  const pb = parse(pr.text);
+  const okPr = pr.status === 200 && !!pb && typeof pb.spot_note === 'string' && pb.spot_note.startsWith('spot = ') && pb.surplus && ('spot_read_note' in pb.surplus) && pb.surplus.spot_note === undefined;
+  push({ label: 'v21 /api/prices spot_note, surplus.spot_read_note', path: '/api/prices', status: pr.status, ct: 'application/json', ok: okPr, notes: okPr ? 'spot_note:yes spot_read_note:yes (no surplus.spot_note)' : 'MISSING spot_note / spot_read_note, or surplus.spot_note still there' });
+  const mv = await get('/api/movers');
+  const mb = parse(mv.text);
+  const okMv = mv.status === 200 && !!mb && typeof mb.spot_note === 'string' && mb.spot_note.startsWith('spot = ');
+  push({ label: 'v21 /api/movers spot_note', path: '/api/movers', status: mv.status, ct: 'application/json', ok: okMv, notes: okMv ? 'spot_note:yes' : 'MISSING spot_note' });
+}
+
 // ---------------- pre-v17 MCP ----------------
 await check('mcp GET json', '/mcp', { html: false, ct: 'application/json', json: true });
 await check('mcp GET html', '/mcp', { headers: { accept: 'text/html' }, html: true, note: 'install page (own document, not the site shell)' });
@@ -256,6 +273,43 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
     });
     const usageOk = (() => { try { const u = JSON.parse(usage.text); return typeof u.mcp_tool_calls?.unattributed === 'number' && u.mcp_tool_calls?.by_client && typeof u.mcp_tool_calls.by_client === 'object'; } catch { return false; } })();
     push({ label: 'v19 /api/usage keeps its fields + by_client', path: '/api/usage', status: usage.status, ct: 'application/json', ok: usageOk, notes: usageOk ? 'total, tools, by_client, unattributed' : 'MISSING by_client' });
+
+    // v22: conversation vs list — a session that lists the cheapest models and then asks the price
+    // of a slug the list returned is DEPENDENT; one that only probes is INDEPENDENT
+    const conv = await postS({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 3 } } }, sid);
+    let listedSlug = null;
+    try {
+      const payload = JSON.parse(JSON.parse(conv.text).result.content[0].text);
+      listedSlug = payload?.models?.[0]?.slug ?? null;
+    } catch { /* no slug read */ }
+    if (listedSlug) await postS({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: listedSlug } } }, sid);
+    const i3 = await postS({ jsonrpc: '2.0', id: 5, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Verify Probe', version: '1' } } });
+    await postS({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'z-ai-glm-5.3' } } }, i3.sid);
+    await new Promise((r) => setTimeout(r, 30));
+    const usage2 = await get('/api/usage?fresh=1');
+    let sess = null;
+    let calls = null;
+    let defs = null;
+    let line = null;
+    try {
+      const m = JSON.parse(usage2.text)?.mcp_tool_calls ?? {};
+      sess = m.sessions ?? null;
+      calls = m.calls ?? null;
+      defs = m.definitions ?? null;
+      line = m.sessions_line ?? null;
+    } catch { /* noop */ }
+    const v22Ok = !!listedSlug && !!sess && !!calls && !!defs
+      && sess.dependent >= 1 && sess.independent >= 1
+      && typeof sess.unknown === 'number' && typeof sess.total === 'number' && typeof sess.unattributed_calls === 'number'
+      && typeof calls.dependent === 'number' && typeof calls.independent === 'number' && typeof calls.unknown === 'number'
+      && calls.dependent + calls.independent + calls.unknown === calls.total
+      && typeof defs.dependent === 'string' && typeof defs.independent === 'string' && typeof line === 'string';
+    push({
+      label: 'v22 conversation vs list in /api/usage', path: '/api/usage', status: usage2.status, ct: 'application/json', ok: v22Ok,
+      notes: v22Ok
+        ? `sessions d/i/u=${sess.dependent}/${sess.independent}/${sess.unknown} · calls d/i/u=${calls.dependent}/${calls.independent}/${calls.unknown} · ${line}`
+        : `sessions=${JSON.stringify(sess)} calls=${JSON.stringify(calls)} slug=${listedSlug} line=${line}`,
+    });
   }
 }
 
