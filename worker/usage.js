@@ -18,6 +18,9 @@ export const USAGE_WINDOW_DAYS = 14;
 export const USAGE_CACHE_SECONDS = 600; // 10 minutes, the same as the board cache
 export const USAGE_NOTE = 'A day with recorded:false has no rows in request_log (the log started 2026-12-29, or no request arrived): that is not a measured zero. OPTIONS preflight is not counted.';
 
+// v19: the client label on a tools/call row whose Mcp-Session-Id matched no initialize
+export const UNATTRIBUTED = 'unattributed';
+
 // The request path groups and the payload field each one lands in. `mcp_tool` rows are counted
 // separately in mcp_tool_calls (they are tool calls inside a POST /mcp, not extra requests).
 export const GROUP_FIELDS = {
@@ -200,6 +203,29 @@ export function summarizeUsage(input, { today, days } = {}) {
     .map((r) => ({ client: String(r?.client ?? r?.path ?? ''), calls: num(r?.hits), last_day: r?.last_day ?? null }))
     .filter((c) => c.client && c.calls > 0)
     .sort((a, b) => b.calls - a.calls || a.client.localeCompare(b.client));
+  // v19: per-client attribution — which client called which tool. A tools/call whose session was
+  // unknown is recorded under 'unattributed', never guessed, so by_client always sums to the total.
+  const byClient = {};
+  for (const r of Array.isArray(input?.byClientRows) ? input.byClientRows : []) {
+    const client = String(r?.client ?? r?.ua_class ?? '').trim() || UNATTRIBUTED;
+    const tool = String(r?.tool ?? r?.path ?? '').trim();
+    const calls = num(r?.hits);
+    if (!tool || calls <= 0) continue;
+    if (!byClient[client]) byClient[client] = {};
+    byClient[client][tool] = (byClient[client][tool] ?? 0) + calls;
+  }
+  const byClientSorted = {};
+  for (const client of Object.keys(byClient).sort((a, b) => {
+    const ta = Object.values(byClient[a]).reduce((s, n) => s + n, 0);
+    const tb = Object.values(byClient[b]).reduce((s, n) => s + n, 0);
+    return tb - ta || a.localeCompare(b);
+  })) {
+    byClientSorted[client] = {};
+    for (const tool of Object.keys(byClient[client]).sort((a, b) => byClient[client][b] - byClient[client][a] || a.localeCompare(b))) {
+      byClientSorted[client][tool] = byClient[client][tool];
+    }
+  }
+  const unattributed = Object.values(byClientSorted[UNATTRIBUTED] ?? {}).reduce((s, n) => s + n, 0);
   return {
     day: today,
     window_days: dayList.length,
@@ -225,7 +251,14 @@ export function summarizeUsage(input, { today, days } = {}) {
       top_referers: refs(input?.refererTodayRows),
     },
     top_referers_14d: refs(input?.refererRangeRows),
-    mcp_tool_calls: { total: tools.reduce((s, t) => s + t.calls, 0), tools },
+    mcp_tool_calls: {
+      total: tools.reduce((s, t) => s + t.calls, 0),
+      tools,
+      // v19: client -> { tool -> calls }, from the Mcp-Session-Id the tools/call carried. A call
+      // with no known session is 'unattributed' (never guessed); unattributed is its call count.
+      by_client: byClientSorted,
+      unattributed,
+    },
     mcp_methods: { total: methods.reduce((s, m) => s + m.calls, 0), methods },
     mcp_clients: { total: clients.reduce((s, c) => s + c.calls, 0), clients },
     note: USAGE_NOTE,

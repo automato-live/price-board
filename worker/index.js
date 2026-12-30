@@ -49,6 +49,7 @@ import {
   MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
   mcpHandleBody, mcpDescription, mcpDescriptionHtml, toolContent, toolError,
   mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerManifest, exampleExcerpt,
+  MCP_SESSION_HEADER, mcpSessionLabel, mcpIssueSessionId, mcpHasInitialize, mcpSafeClientLabel,
 } from './mcp.js';
 import { changesPageHtml } from './changes-page.js';
 // v17: the multi-page research site — /prices, /venues, /diem (worker/pages.js) and the landing
@@ -1020,6 +1021,103 @@ function recordHit(env, ctx, rec, count = 1) {
   } catch { /* never break the response */ }
 }
 
+// ── v19: MCP sessions (D1 table mcp_sessions) — the join between an initialize's client name and
+// the tools/call messages that follow it. One row per session id the server issued (or accepted)
+// on an initialize: the id, the UTC day it was last seen and the client label (clientInfo.name,
+// reduced to a safe label). The id is a label the client echoes back, not a secret: it grants
+// nothing and reads nothing, and nothing per-visitor is stored.
+const MCP_SESSIONS_DDL = 'CREATE TABLE IF NOT EXISTS mcp_sessions (session_id TEXT PRIMARY KEY, day TEXT NOT NULL, client TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)';
+const MCP_SESSION_UPSERT = 'INSERT INTO mcp_sessions (session_id, day, client, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET day = excluded.day, client = excluded.client, updated_at = excluded.updated_at';
+const MCP_SESSION_SELECT = 'SELECT client FROM mcp_sessions WHERE session_id = ?';
+// per-isolate cache so a chatty client costs one D1 read per session, not one per tools/call
+const mcpSessionCache = new WeakMap(); // env -> { ready, pending, map: Map(sessionId -> client) }
+const mcpSessionState = (env) => {
+  let s = mcpSessionCache.get(env);
+  if (!s) { s = { ready: false, pending: null, map: new Map() }; mcpSessionCache.set(env, s); }
+  return s;
+};
+
+/** The mcp_sessions table, created once per isolate — but a FAILED create is never cached: the
+ *  next call retries it (a transient D1 error at the start of an isolate's life must not turn
+ *  every session it ever sees into 'unattributed'; same rule as ensureRequestLog). */
+async function ensureMcpSessions(env) {
+  if (!env?.DB) return false;
+  const s = mcpSessionState(env);
+  if (s.ready === true) return true;
+  // one create at a time per isolate; only a SUCCESS is remembered. A failed create is dropped
+  // (s.pending = null) so the next call retries, instead of writing off the whole isolate.
+  if (!s.pending) s.pending = env.DB.prepare(MCP_SESSIONS_DDL).run().then(() => true).catch(() => false);
+  let ok = false;
+  try { ok = await s.pending; } catch { ok = false; }
+  s.pending = null;
+  if (ok) s.ready = true;
+  return ok;
+}
+
+/** Remember that `sessionId` belongs to `client` (an initialize's clientInfo.name, already reduced
+ *  to a safe label). Guarded: a failed write leaves attribution to 'unattributed', never a throw.
+ *  Returns the D1 write as a promise (never rejects). The caller AWAITS it on an initialize: the
+ *  Mcp-Session-Id header must not be handed out before the row is durable, or a tools/call that
+ *  lands in another isolate a moment later would look up an unknown session and be recorded as
+ *  'unattributed'. On any other request the promise is left to ctx.waitUntil. */
+function rememberMcpSession(env, ctx, sessionId, client) {
+  try {
+    if (!env?.DB || !sessionId || !client) return Promise.resolve(false);
+    const s = mcpSessionState(env);
+    s.map.set(sessionId, client);
+    if (s.map.size > 1000) s.map.delete(s.map.keys().next().value); // bounded: the oldest out
+    const at = nowIso();
+    const day = utcDay();
+    const p = (async () => {
+      try {
+        if (!(await ensureMcpSessions(env))) return false;
+        await env.DB.prepare(MCP_SESSION_UPSERT).bind(sessionId, day, client, at, at).run();
+        return true;
+      } catch { return false; /* a failed session write never breaks a response */ }
+    })();
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try { ctx.waitUntil(p); } catch { /* a ctx without waitUntil leaves the write running */ }
+    }
+    return p;
+  } catch { /* never break the response */ return Promise.resolve(false); }
+}
+
+/** Wait for a promise at most `ms`, never throwing: the initialize's session write is bounded so a
+ *  slow D1 can delay the response by a moment but can never hang it. */
+function waitAtMost(p, ms) {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      if (timer !== null) { try { clearTimeout(timer); } catch { /* no timer */ } }
+      resolve(v);
+    };
+    try { Promise.resolve(p).then(finish, () => finish(false)); } catch { finish(false); }
+    try { timer = setTimeout(() => finish(false), ms); } catch { finish(false); }
+  });
+}
+
+/** The client label remembered for a session id, or '' when the session is unknown (a call with no
+ *  known session is recorded as 'unattributed', never guessed). Guarded, never throws. */
+async function lookupMcpClient(env, sessionId) {
+  try {
+    if (!env?.DB || !sessionId) return '';
+    const s = mcpSessionState(env);
+    if (s.map.has(sessionId)) return s.map.get(sessionId);
+    if (!(await ensureMcpSessions(env))) return '';
+    const row = await env.DB.prepare(MCP_SESSION_SELECT).bind(sessionId).first();
+    // a label that is reserved (e.g. a client that named itself "unattributed") is suffixed here
+    // too, so a row written by an older version can never merge into the sessionless bucket
+    const client = typeof row?.client === 'string' ? mcpSafeClientLabel(row.client) : '';
+    if (client) s.map.set(sessionId, client);
+    return client;
+  } catch {
+    return '';
+  }
+}
+
 /** v14: attribution for one POST /mcp body, read from the JSON-RPC messages themselves.
  *  - each tools/call -> path_group 'mcp_tool', path = the tool name, or 'invalid' when the name is
  *    missing, not a string, or not one of the board's 5 tools (never silently dropped)
@@ -1027,21 +1125,25 @@ function recordHit(env, ctx, rec, count = 1) {
  *  - an initialize that names its client -> path_group 'mcp_client', path = that client label
  *  These are attribution rows inside a POST /mcp, so they are NOT extra requests (like mcp_tool
  *  rows they are left out of the request total and reported in their own /api/usage sections).
+ *  v19: a tools/call row also carries its client in the row's ua_class column — the label looked up
+ *  from the request's Mcp-Session-Id (opts.client), or 'unattributed' when the session is unknown.
  *  Every step is guarded: a malformed body attributes nothing and a failed write is silent. */
-function recordMcpAttribution(env, ctx, raw) {
+function recordMcpAttribution(env, ctx, raw, opts = {}) {
   try {
     if (!env?.DB) return;
     const day = utcDay();
     const base = { day, referer_host: '', ua_class: '' };
+    // 'unattributed' is reserved for "no known session": a client label can never take that key
+    const client = (typeof opts.client === 'string' && mcpSafeClientLabel(opts.client)) || 'unattributed';
     for (const name of mcpCallNames(raw)) {
-      recordHit(env, ctx, { ...base, path_group: 'mcp_tool', path: String(name).slice(0, 60) });
+      recordHit(env, ctx, { ...base, ua_class: client, path_group: 'mcp_tool', path: String(name).slice(0, 60) });
     }
     for (const [method, n] of Object.entries(mcpMethodCounts(raw))) {
       // one row per method with the count as its weight (a batch of 10 messages is 1 upsert, not 10)
       recordHit(env, ctx, { ...base, path_group: 'mcp_method', path: String(method).slice(0, 40) }, n);
     }
-    const client = mcpClientName(raw);
-    if (client) recordHit(env, ctx, { ...base, path_group: 'mcp_client', path: String(client).slice(0, 40) });
+    const named = mcpClientName(raw);
+    if (named) recordHit(env, ctx, { ...base, path_group: 'mcp_client', path: String(named).slice(0, 40) });
   } catch { /* attribution never breaks a response */ }
 }
 
@@ -1062,6 +1164,9 @@ async function loadUsage(env, today) {
     // v14: which JSON-RPC methods and which clients reached POST /mcp (same shape as toolRows)
     const methodRows = await env.DB.prepare("SELECT path AS method, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_method' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
     const clientRows = await env.DB.prepare("SELECT path AS client, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_client' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
+    // v19: which client (a session's clientInfo.name, or 'unattributed') called which tool — the
+    // mcp_tool rows carry their client in ua_class, so one group-by answers per-client attribution
+    const byClientRows = await env.DB.prepare("SELECT ua_class AS client, path AS tool, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_tool' AND day >= ? AND day <= ? GROUP BY ua_class, path ORDER BY SUM(hits) DESC LIMIT 100").bind(from, today).all();
     return {
       dayRows: dayRows?.results ?? [],
       pathRows: pathRows?.results ?? [],
@@ -1070,6 +1175,7 @@ async function loadUsage(env, today) {
       toolRows: toolRows?.results ?? [],
       methodRows: methodRows?.results ?? [],
       clientRows: clientRows?.results ?? [],
+      byClientRows: byClientRows?.results ?? [],
     };
   } catch {
     return null;
@@ -1747,12 +1853,33 @@ const MCP_RUNNERS = {
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
  *  pages use (?fresh=1 on the URL bypasses it); the day's snapshot/index write runs first, like any
  *  other route, so an MCP call on the first request of the day stores the day too. */
+// v19: the headers a browser client may send / read on /mcp — the session id joined them
+const MCP_CORS_HEADERS = 'content-type, mcp-protocol-version, accept, mcp-session-id';
+
 async function handleMcpPost(request, env, url, ctx = null) {
   const raw = await request.text();
+  // v19: the MCP session. An initialize issues a fresh Mcp-Session-Id (or keeps one the client
+  // already sent, so a reconnect stays the same session) and remembers clientInfo.name for it in
+  // D1 table mcp_sessions; every other POST reads the header and looks up the client, so a
+  // tools/call row can say WHICH client called the tool. A request with no known session is
+  // recorded as 'unattributed' — never guessed from the user-agent or the body.
+  const isInit = mcpHasInitialize(raw);
+  const sentSession = mcpSessionLabel(request.headers.get(MCP_SESSION_HEADER));
+  const named = mcpClientName(raw);
+  const sessionId = isInit ? (sentSession || mcpIssueSessionId()) : sentSession;
+  let sessionClient = named;
+  let sessionWrite = null; // the initialize's D1 write, awaited before the session id is handed out
+  if (isInit) {
+    // a session the client already sent keeps its earlier client unless this initialize renames it
+    if (!sessionClient && sentSession) sessionClient = await lookupMcpClient(env, sentSession);
+    if (sessionClient) sessionWrite = rememberMcpSession(env, ctx, sessionId, sessionClient);
+  } else {
+    sessionClient = await lookupMcpClient(env, sentSession);
+  }
   // v14: attribution from the body itself — which tools were called (a bad or missing name is
   // 'invalid', never dropped), which JSON-RPC methods, and which client named itself in initialize.
   // Pure + guarded: a malformed body attributes nothing, and nothing here can change the response.
-  recordMcpAttribution(env, ctx, raw);
+  recordMcpAttribution(env, ctx, raw, { client: sessionClient });
   const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
   await storeDailySnapshot(env, board);
   const callTool = async (name, args) => {
@@ -1772,10 +1899,19 @@ async function handleMcpPost(request, env, url, ctx = null) {
     return toolContent(out?.ok ?? null);
   };
   const out = await mcpHandleBody(raw, { callTool, protocolVersion: MCP_PROTOCOL_VERSION });
+  // v19: on an initialize the session row is made durable BEFORE the id is handed out — a client
+  // sends its first tools/call right after, and Cloudflare may serve it from another isolate, so
+  // an id that exists only in this isolate's memory would be looked up as an unknown session and
+  // recorded as 'unattributed'. Bounded at 1500 ms so a slow D1 delays the response a moment but
+  // can never hang it; a failed write is silent and the call simply stays unattributed.
+  if (sessionWrite) await waitAtMost(sessionWrite, 1500);
+  // v19: an initialize answers with its Mcp-Session-Id (issued or echoed) in a header a browser
+  // client can read; every other POST answers with the id it was sent, when it sent a valid one
+  const sessionHeaders = sessionId ? { [MCP_SESSION_HEADER]: sessionId, 'access-control-expose-headers': MCP_SESSION_HEADER } : {};
   if (out.status === 202 || out.body === null) {
     return new Response(null, {
       status: 202,
-      headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, mcp-protocol-version, accept', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'cache-control': 'no-store' },
+      headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': MCP_CORS_HEADERS, 'access-control-allow-methods': 'GET, POST, OPTIONS', 'cache-control': 'no-store', ...sessionHeaders },
     });
   }
   return new Response(JSON.stringify(out.body, null, 1), {
@@ -1784,9 +1920,10 @@ async function handleMcpPost(request, env, url, ctx = null) {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'public, max-age=60',
       'access-control-allow-origin': '*',
-      'access-control-allow-headers': 'content-type, mcp-protocol-version, accept',
+      'access-control-allow-headers': MCP_CORS_HEADERS,
       'access-control-allow-methods': 'GET, POST, OPTIONS',
       'mcp-protocol-version': MCP_PROTOCOL_VERSION,
+      ...sessionHeaders,
     },
   });
 }
@@ -2058,7 +2195,7 @@ async function handleApi(req, env, url, boardIn) {
     }
     const data = {
       fetched_at,
-      source: 'D1 request_log: one upserted count row per (day, path_group, path, referer_host, ua_class); the day is UTC',
+      source: 'D1 request_log: one upserted count row per (day, path_group, path, referer_host, ua_class) — for mcp_tool rows ua_class is the client label from the request\'s Mcp-Session-Id (D1 table mcp_sessions) or "unattributed"; the day is UTC',
       cache_seconds: USAGE_CACHE_SECONDS,
       cached: false,
       ...summarizeUsage(raw, { today, days: usageDayWindow(today, USAGE_WINDOW_DAYS) }),
@@ -2227,7 +2364,7 @@ async function routeRequest(request, env, ctx) {
         if (request.method === 'OPTIONS') {
           return new Response(null, {
             status: 204,
-            headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': 'content-type, mcp-protocol-version, accept' },
+            headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': MCP_CORS_HEADERS, 'access-control-expose-headers': MCP_SESSION_HEADER },
           });
         }
         if (request.method === 'POST') return await handleMcpPost(request, env, url, ctx);

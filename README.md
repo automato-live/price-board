@@ -1,4 +1,36 @@
-# price-board v17 — a multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v19 — per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v19 — per-client attribution for MCP tool calls
+
+Quill in New Eden asked which MCP client made the tool calls, and `/api/usage` could not answer:
+the client name was logged on `initialize` and the tool name on `tools/call`, with nothing joining
+the two.
+
+- **`Mcp-Session-Id` is issued on `initialize`** (a fresh `s` + 32 hex, or the valid one the client
+  sent back, so a reconnect stays the same session) and returned as a response header on the
+  initialize and on every later POST that sent it (exposed to browsers via
+  `access-control-expose-headers`; CORS `allow-headers` now includes `mcp-session-id`). The id is a
+  label the client echoes back, **not a secret**: it grants nothing and reads nothing.
+- **D1 table `mcp_sessions`** (`session_id`, `day`, `client`, `created_at`, `updated_at`) remembers
+  `params.clientInfo.name` (reduced to the same safe label as before) for that session. A per-isolate
+  map caches it so a chatty client costs one D1 read per session.
+- **`tools/call` attribution.** Every `mcp_tool` row in `request_log` now carries its client in the
+  `ua_class` column: the label looked up from the request's `Mcp-Session-Id`, or **`unattributed`**
+  when there is no header, the id is unknown, or the header is malformed — never guessed from the
+  user-agent or the body. A `clientInfo` inside a `tools/call` is never used as a client.
+- **`/api/usage` → `mcp_tool_calls.by_client`**: `{ client: { tool: calls } }` (clients and tools
+  sorted by calls), plus `mcp_tool_calls.unattributed` (the call count). Every existing field
+  (`total`, `tools`, `mcp_methods`, `mcp_clients`, per-day counts) is intact, and `by_client` sums
+  to `total`. Attribution rows still never count as requests.
+- `GET /mcp` JSON carries a `session` block, the install page has a Sessions panel and the raw
+  `tools/call` curl sends the header; `llms.txt` and `/api/usage`'s `source` say the same. A session
+  write or read that fails leaves the MCP response untouched and the call `unattributed`.
+
+Tests: `test/mcp.test.mjs` (7 v19 tests: id shape, issue/echo, reconnect keeps its session, a
+malformed header gets a fresh id, 202 echoes it, a failed session write never changes a response, the
+description and install page), `test/usage.test.mjs` (4 v19 tests: `by_client` shape and totals,
+empty read, end-to-end initialize → tools/call, two clients on the same tool, a failed lookup is
+unattributed), and 2 new checks in `npm run verify` (91 checks).
 
 ## What's new in v18 — `cheapest_including_spot`, honest spot seller counts, and depth at the best ask
 

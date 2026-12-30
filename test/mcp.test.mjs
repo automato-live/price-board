@@ -96,6 +96,10 @@ function fakeD1(opts = {}) {
   let diemLast = null;
   let surplusLast = null;
   const cronRuns = []; // v8: the scheduled job's rows
+  // v19: the MCP session table and the request_log rows an /mcp POST writes (client attribution)
+  const sessions = new Map(); // session_id -> { day, client }
+  let ddlOk = !(opts.sessionDdlFails > 0); // the mcp_sessions table exists once the DDL has succeeded
+  const reqLog = new Map(); // (day|path_group|path|referer_host|ua_class) -> { day, path_group, path, referer_host, ua_class, hits }
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
   // the table's columns: v7 by default, or a v6 table from before the spot columns existed
@@ -121,6 +125,11 @@ function fakeD1(opts = {}) {
         if (/SELECT ran_at, day, ok, note FROM cron_runs ORDER BY id DESC LIMIT 1/.test(sql)) {
           const last = cronRuns[cronRuns.length - 1];
           return last ? { ran_at: last.ran_at, day: last.day, ok: last.ok, note: last.note } : null;
+        }
+        if (/^SELECT client FROM mcp_sessions WHERE session_id = \?$/.test(sql)) {
+          if (opts.sessionReadFails) throw new Error('mcp_sessions unreadable');
+          if (!ddlOk) throw new Error('no such table: mcp_sessions');
+          return sessions.has(args[0]) ? { client: sessions.get(args[0]).client } : null;
         }
         return null;
       },
@@ -160,6 +169,29 @@ function fakeD1(opts = {}) {
         }
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) return { success: true };
+        if (/CREATE TABLE IF NOT EXISTS mcp_sessions/.test(sql)) {
+          if (opts.sessionWriteFails) sqlError('mcp_sessions write failed');
+          // sessionDdlFails: a count of transient create-table failures (D1 was briefly unavailable)
+          if (opts.sessionDdlFails > 0) { opts.sessionDdlFails--; sqlError('mcp_sessions DDL failed (transient)'); }
+          ddlOk = true;
+          return { success: true };
+        }
+        if (/INSERT INTO mcp_sessions \(session_id, day, client, created_at, updated_at\) VALUES/.test(sql)) {
+          if (opts.sessionWriteFails) sqlError('mcp_sessions write failed');
+          if (!ddlOk) sqlError('no such table: mcp_sessions');
+          const [session_id, day, client] = args;
+          sessions.set(session_id, { day, client });
+          return { success: true };
+        }
+        if (/INSERT INTO request_log \(day, path_group, path, referer_host, ua_class, hits, updated_at\) VALUES/.test(sql)) {
+          const [day, path_group, path, referer_host, ua_class, hits] = args;
+          const key = `${day}|${path_group}|${path}|${referer_host}|${ua_class}`;
+          const cur = reqLog.get(key);
+          if (cur) cur.hits += hits;
+          else reqLog.set(key, { day, path_group, path, referer_host, ua_class, hits });
+          return { success: true };
+        }
         if (/INSERT INTO cron_runs \(ran_at, day, ok, note\)/.test(sql)) { cronRuns.push({ ran_at: args[0], day: args[1], ok: args[2], note: args[3] }); return { success: true }; }
         const ins = /^INSERT OR IGNORE INTO price_index \((.+)\) VALUES \(/.exec(sql);
         if (ins) {
@@ -188,7 +220,7 @@ function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, cronRuns, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, sessions, reqLog, prepare: stmt,
     get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; },
     get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; },
   };
@@ -264,6 +296,20 @@ const post = async (worker, env, body, path = '/mcp') => {
   const text = await res.text();
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { /* not json */ }
+  return { res, text, json };
+};
+// v19: a POST with extra headers (the Mcp-Session-Id), awaiting the off-response writes
+const postH = async (worker, env, body, headers = {}) => {
+  const waits = [];
+  const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json', ...headers },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  }), env, { waitUntil: (p) => { waits.push(p); } });
+  const text = await res.text();
+  let json = null;
+  try { json = text ? JSON.parse(text) : null; } catch { /* not json */ }
+  await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
   return { res, text, json };
 };
 const get = async (worker, env, path, headers = {}) => {
@@ -1013,6 +1059,254 @@ await test('v14: the install page, the server card and the manifest are named in
   const landing = await get(worker, env, '/');
   assert.ok(landing.text.includes('/.well-known/mcp.json'), 'the landing page names the server card');
   assert.ok(landing.text.includes('install page'), 'the landing page says /mcp is the install page');
+});
+
+// ── v19: MCP sessions — Mcp-Session-Id joins an initialize's client name to its tools/call rows ──
+
+await test('v19: mcpSessionLabel accepts a safe id and rejects everything else; mcpIssueSessionId makes a fresh one', async () => {
+  const { mcpSessionLabel, mcpIssueSessionId, mcpHasInitialize } = await import('../worker/mcp.js');
+  assert.equal(mcpSessionLabel('s0123456789abcdef0123456789abcdef'), 's0123456789abcdef0123456789abcdef');
+  assert.equal(mcpSessionLabel('  abc.DEF-1_2  '), 'abc.DEF-1_2', 'trimmed');
+  assert.equal(mcpSessionLabel(''), '');
+  assert.equal(mcpSessionLabel(null), '');
+  assert.equal(mcpSessionLabel(undefined), '');
+  assert.equal(mcpSessionLabel(42), '');
+  assert.equal(mcpSessionLabel('has space'), '', 'a space is refused');
+  assert.equal(mcpSessionLabel('bad;chars'), '', 'punctuation is refused');
+  assert.equal(mcpSessionLabel('a'.repeat(65)), '', 'over 64 characters is refused');
+  assert.equal(mcpSessionLabel('a'.repeat(64)).length, 64, '64 is the limit and it is allowed');
+  const a = mcpIssueSessionId();
+  const b = mcpIssueSessionId();
+  assert.ok(/^s[0-9a-f]{32}$/.test(a), `issued id is s + 32 hex: ${a}`);
+  assert.notEqual(a, b, 'two issued ids differ');
+  assert.ok(mcpHasInitialize({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }));
+  assert.ok(mcpHasInitialize([{ jsonrpc: '2.0', id: 1, method: 'tools/call' }, { jsonrpc: '2.0', id: 2, method: 'initialize', params: {} }]), 'initialize inside a batch counts');
+  assert.ok(!mcpHasInitialize({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'diem' } }));
+  assert.ok(!mcpHasInitialize('{not json'), 'a malformed body never throws and is not an initialize');
+  assert.ok(!mcpHasInitialize({ method: 'initialize' }), 'a message without jsonrpc 2.0 is not an initialize');
+});
+
+await test('v19: initialize issues an Mcp-Session-Id, remembers clientInfo.name, and a tools/call with that header is attributed to it', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const init = await postH(worker, env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Claude Code', version: '2' } } });
+  assert.equal(init.res.status, 200);
+  const sid = init.res.headers.get('mcp-session-id');
+  assert.ok(sid && /^s[0-9a-f]{32}$/.test(sid), `the initialize answered with a fresh session id: ${sid}`);
+  assert.equal(init.res.headers.get('access-control-expose-headers'), 'Mcp-Session-Id', 'a browser client can read the header');
+  assert.ok((init.res.headers.get('access-control-allow-headers') ?? '').toLowerCase().includes('mcp-session-id'), 'CORS allows the header');
+  // the client name is remembered for that session
+  assert.equal(env.DB.sessions.get(sid)?.client, 'claude-code', 'clientInfo.name is stored, lowercased to a safe label');
+  // the client sends the header back: its tools/call rows carry the client
+  const call1 = await postH(worker, env, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sid });
+  assert.equal(call1.res.status, 200);
+  assert.equal(call1.res.headers.get('mcp-session-id'), sid, 'the id the client sent is echoed back');
+  const call2 = await postH(worker, env, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'price_index', arguments: {} } }, { 'mcp-session-id': sid });
+  assert.equal(call2.res.status, 200);
+  // a batch of two tools/call on the same session: both attributed, each counted once
+  await postH(worker, env, [
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'diem', arguments: {} } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 1 } } },
+  ], { 'mcp-session-id': sid });
+  const toolRows = [...env.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_tool');
+  const byKey = Object.fromEntries(toolRows.map((r) => [r.ua_class + '|' + r.path, r.hits]));
+  assert.deepEqual(byKey, { 'claude-code|diem': 2, 'claude-code|price_index': 1, 'claude-code|cheapest_models': 1 }, 'every tools/call row is keyed by the session client');
+  // the mcp_method / mcp_client rows are untouched by the session attribution
+  assert.ok([...env.DB.reqLog.values()].some((r) => r.path_group === 'mcp_client' && r.path === 'claude-code' && r.hits === 1));
+});
+
+await test('v19: a tools/call with no session, an unknown session, or a garbage header is recorded as unattributed — never guessed', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  // no session header at all
+  await postH(worker, env, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'diem', arguments: {} } });
+  // a session id the server never issued
+  await postH(worker, env, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': 'sffffffffffffffffffffffffffffffff' });
+  // a header the board refuses (spaces): ignored, still unattributed
+  await postH(worker, env, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'price_index', arguments: {} } }, { 'mcp-session-id': 'not a session id' });
+  // a tools/call that also names a client in the body is NOT a client declaration: only initialize is
+  await postH(worker, env, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'diem', arguments: {}, clientInfo: { name: 'made-up' } } });
+  const toolRows = [...env.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_tool');
+  assert.ok(toolRows.length >= 2);
+  assert.ok(toolRows.every((r) => r.ua_class === 'unattributed'), `every sessionless call is unattributed: ${JSON.stringify(toolRows.map((r) => r.ua_class))}`);
+  assert.deepEqual(env.DB.sessions.size, 0, 'no session was stored for a non-initialize');
+  assert.ok(![...env.DB.reqLog.values()].some((r) => r.path_group === 'mcp_tool' && r.ua_class === 'made-up'), 'a clientInfo in a tools/call is never used as a client');
+  // the response is untouched: still a normal tools/call result
+  const ok = await postH(worker, env, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'diem', arguments: {} } });
+  assert.equal(ok.res.status, 200);
+  assert.ok(ok.json.result && Array.isArray(ok.json.result.content));
+});
+
+await test('v19: an initialize that sends a valid session id back keeps it (a reconnect stays the same session); a bad one gets a fresh id', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const first = await postH(worker, env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Cursor', version: '1' } } });
+  const sid = first.res.headers.get('mcp-session-id');
+  // the same client reconnects, sending its id back but no clientInfo this time: it keeps its client
+  const again = await postH(worker, env, { jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {} } }, { 'mcp-session-id': sid });
+  assert.equal(again.res.headers.get('mcp-session-id'), sid, 'the session the client sent back is kept, not replaced');
+  assert.equal(env.DB.sessions.get(sid)?.client, 'cursor', 'the client remembered for the session survives an initialize that names none');
+  // a second client with its own id gets its own session
+  const other = await postH(worker, env, { jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'mcp-remote', version: '0.1' } } });
+  const sid2 = other.res.headers.get('mcp-session-id');
+  assert.notEqual(sid2, sid, 'a different client gets a different session id');
+  assert.equal(env.DB.sessions.get(sid2)?.client, 'mcp-remote');
+  // a garbage id on an initialize is ignored and a fresh one is issued
+  const bad = await postH(worker, env, { jsonrpc: '2.0', id: 4, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Windsurf', version: '1' } } }, { 'mcp-session-id': 'bad id!' });
+  const sid3 = bad.res.headers.get('mcp-session-id');
+  assert.ok(/^s[0-9a-f]{32}$/.test(sid3), 'a refused header is replaced with a fresh id');
+  assert.notEqual(sid3, 'bad id!');
+  // two sessions now attribute their own calls separately
+  await postH(worker, env, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sid });
+  await postH(worker, env, { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sid2 });
+  const rows = [...env.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_tool');
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.ua_class, r.hits])), { cursor: 1, 'mcp-remote': 1 }, 'each session attributes its own tools/call');
+});
+
+await test('v19: a 202 notification answers with the session id too; a session write that fails never changes a response', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const init = await postH(worker, env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'note-client', version: '1' } } });
+  const sid = init.res.headers.get('mcp-session-id');
+  const note = await postH(worker, env, { jsonrpc: '2.0', method: 'notifications/initialized' }, { 'mcp-session-id': sid });
+  assert.equal(note.res.status, 202);
+  assert.equal(note.text, '', 'no body');
+  assert.equal(note.res.headers.get('mcp-session-id'), sid, 'the session id is echoed on a 202 as well');
+  // the session write failing: the initialize still answers 200 with a session id, and the next
+  // tools/call is unattributed (the lookup finds nothing) — never a crash, never a guess
+  const envFail = { DB: fakeD1({ sessionWriteFails: true }) };
+  const w2 = await freshWorker();
+  const init2 = await postH(w2, envFail, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'failing-store', version: '1' } } });
+  assert.equal(init2.res.status, 200, 'a failed session write leaves the initialize 200');
+  assert.ok(init2.json.result?.serverInfo, 'the initialize result is intact');
+  const sid2 = init2.res.headers.get('mcp-session-id');
+  assert.ok(sid2, 'the id is still issued');
+  // a fresh worker isolate (empty session cache) reads the store and finds nothing
+  const w3 = await freshWorker();
+  const call = await postH(w3, envFail, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sid2 });
+  assert.equal(call.res.status, 200);
+  assert.ok(call.json.result?.content, 'the tools/call result is intact');
+  const rows = [...envFail.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_tool');
+  assert.ok(rows.length >= 1 && rows.every((r) => r.ua_class === 'unattributed'), 'a session that was never stored is unattributed, never guessed');
+});
+
+await test('v19: GET /mcp describes the session header, and the install page explains it', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const j = await get(worker, env, '/mcp', { accept: 'application/json' });
+  assert.equal(j.res.status, 200);
+  assert.equal(j.json.session.header, 'Mcp-Session-Id');
+  assert.equal(j.json.session.issued_on, 'initialize');
+  assert.ok(String(j.json.session.note).includes('by_client'), 'the description names the /api/usage field');
+  assert.ok(String(j.json.session.note).toLowerCase().includes('unattributed'), 'and says what a missing session is');
+  const h = await get(worker, env, '/mcp', { accept: 'text/html' });
+  assert.ok(h.text.includes('Mcp-Session-Id'), 'the install page names the header');
+  assert.ok(h.text.includes('by_client'), 'the install page names the usage field');
+  assert.ok(h.text.includes('unattributed'), 'the install page says what a missing session is');
+  // the raw curl tools/call example carries the header
+  assert.ok(h.text.includes('Mcp-Session-Id: &lt;the id the initialize answered with&gt;'), 'the curl example sends the session header');
+  for (const tag of ['div', 'p', 'h1', 'h2', 'pre', 'footer', 'a']) {
+    const open = (h.text.match(new RegExp('<' + tag + '[ >]', 'g')) || []).length;
+    const close = (h.text.match(new RegExp('</' + tag + '>', 'g')) || []).length;
+    assert.equal(open, close, `install page ${tag} tags still balance`);
+  }
+});
+
+await test('v19: the server card and the manifest stay as they were (the session header is optional, nothing to declare)', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const c = await get(worker, env, '/.well-known/mcp.json');
+  assert.equal(c.res.status, 200);
+  assert.equal(c.json.auth.type, 'none', 'still keyless: a session id is a label, not a key');
+  assert.equal(c.json.read_only, true);
+  assert.ok(!/api[_-]?key/i.test(JSON.stringify(c.json)));
+});
+
+// ── v19 fixes found by the local end-to-end session simulation (test/mcp-session-sim.mjs) ──────
+
+await test('v19 fix: a transient mcp_sessions create failure is retried — the isolate is not written off', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  // the first create-table fails once (D1 was briefly unavailable), then succeeds
+  const env = { DB: fakeD1({ sessionDdlFails: 1 }) };
+  const init = (name, id) => ({ jsonrpc: '2.0', id, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1' } } });
+  const a = await postH(worker, env, init('first-client', 1));
+  const sidA = a.res.headers.get('mcp-session-id');
+  assert.equal(a.res.status, 200, 'the initialize still answers 200 with an id when the create fails');
+  assert.ok(sidA, 'an id is issued');
+  assert.equal(env.DB.sessions.size, 0, 'this first session could not be stored (the table did not exist yet)');
+  // the next initialize in the SAME isolate retries the create and stores its session
+  const b = await postH(worker, env, init('second-client', 2));
+  const sidB = b.res.headers.get('mcp-session-id');
+  assert.ok(sidB && sidB !== sidA, 'a second session gets its own id');
+  assert.equal(env.DB.sessions.size, 1, 'the retry created the table and stored the second session');
+  await postH(worker, env, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sidB });
+  const rows = [...env.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_tool');
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.ua_class, r.hits])), { 'second-client': 1 }, 'the second session is attributed, not unattributed');
+});
+
+await test('v19 fix: a client that names itself "unattributed" never merges into the sessionless bucket', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const i = await postH(worker, env, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Unattributed', version: '1' } } });
+  const sid = i.res.headers.get('mcp-session-id');
+  await postH(worker, env, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sid });
+  // and one genuinely sessionless call
+  await postH(worker, env, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'diem', arguments: {} } });
+  // the mcp_tool rows carry their client in ua_class: the two calls must land in two buckets
+  const rows = [...env.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_tool');
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.ua_class, r.hits])), { 'unattributed-named': 1, unattributed: 1 },
+    'the sessionless call is the only one in the unattributed bucket; the self-named client gets its own label');
+  // the mcp_client row records the safe label too, never the reserved word
+  const clients = [...env.DB.reqLog.values()].filter((r) => r.path_group === 'mcp_client').map((r) => r.path);
+  assert.deepEqual(clients, ['unattributed-named'], 'the initialize client row is the safe label');
+});
+
+await test('v19 fix: an initialize makes its session row durable BEFORE it answers with the id', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  // a D1 whose session write is slow: the response must wait for it (bounded), so a tools/call in
+  // another isolate a moment later finds the session instead of recording it as unattributed
+  const base = fakeD1();
+  let writeFinished = false;
+  const slow = {
+    prepare(sql) {
+      const st = base.prepare(sql);
+      if (!/INSERT INTO mcp_sessions/.test(sql)) return st;
+      return {
+        bind: (...a) => {
+          const b = st.bind(...a);
+          return { run: async () => { await new Promise((r) => setTimeout(r, 40)); const out = await b.run(); writeFinished = true; return out; } };
+        },
+      };
+    },
+  };
+  const env = { DB: slow };
+  // NOTE: no postH here — it awaits ctx.waitUntil, which would hide the race. The check has to
+  // happen the moment the response arrives, the way a real client sees it.
+  const waits = [];
+  const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'durable-client', version: '1' } } }),
+  }), env, { waitUntil: (p) => { waits.push(p); } });
+  const sid = res.headers.get('mcp-session-id');
+  await res.text();
+  assert.equal(res.status, 200);
+  assert.equal(writeFinished, true, 'the session row was written BEFORE the initialize answered with the id');
+  assert.ok(base.sessions.has(sid), 'the row is in the store when the client gets the id');
+  await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+  // a fresh isolate (empty cache) can now attribute the very next tools/call from D1 alone
+  const { default: worker2 } = await import(`../worker/index.js?iso=${Date.now()}`);
+  await postH(worker2, env, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sid });
+  const rows = [...base.reqLog.values()].filter((r) => r.path_group === 'mcp_tool');
+  assert.deepEqual(Object.fromEntries(rows.map((r) => [r.ua_class, r.hits])), { 'durable-client': 1 }, 'the first call after initialize is attributed, never unattributed');
 });
 
 console.log(`\n${passed} mcp tests passed${process.exitCode ? ' (with failures)' : ''}`);

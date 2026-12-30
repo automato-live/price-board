@@ -160,9 +160,64 @@ export function mcpMethodCounts(rawBody) {
   return out;
 }
 
+// ── v19: MCP sessions — the session id is what joins an initialize's clientInfo.name to the
+// tools/call messages that follow it. Without it the log could say which client connected and
+// which tools were called, but never which client called which tool.
+export const MCP_SESSION_HEADER = 'Mcp-Session-Id';
+const MCP_SESSION_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** A session id the board is willing to echo or store: [A-Za-z0-9._-], 1..64 characters, else ''.
+ *  Anything else (empty, over-long, spaces, punctuation) is ignored — never echoed, never stored. */
+export function mcpSessionLabel(value) {
+  const s = typeof value === 'string' ? value.trim() : '';
+  return MCP_SESSION_PATTERN.test(s) ? s : '';
+}
+
+/** Issue a fresh session id: 's' + 32 hex characters (128 random bits). It is a label the client
+ *  echoes back on its later requests, not a secret: it grants nothing and reads nothing. */
+export function mcpIssueSessionId() {
+  const bytes = new Uint8Array(16);
+  const c = globalThis.crypto;
+  if (c && typeof c.getRandomValues === 'function') c.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  let hex = '';
+  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+  return `s${hex}`;
+}
+
+/** Does this JSON-RPC body (one message or a batch array) carry an initialize message? The board
+ *  issues (or accepts) an Mcp-Session-Id on exactly those requests. */
+export function mcpHasInitialize(rawBody) {
+  try {
+    const parsed = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    for (const m of list) {
+      if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+      if (m.jsonrpc === '2.0' && m.method === 'initialize') return true;
+    }
+  } catch { /* malformed body: no initialize */ }
+  return false;
+}
+
+/** Labels the board keeps for itself, so a client that names itself one of these can never be
+ *  mistaken for that bucket. 'unattributed' is the reserved label for a tools/call whose session
+ *  was unknown (v19): a client naming itself "Unattributed" must not be counted as sessionless. */
+export const MCP_RESERVED_CLIENT_LABELS = ['unattributed'];
+
+/** Make a stored or reduced client label safe to use as a by_client key: a reserved label gets a
+ *  '-named' suffix, so 'unattributed' in /api/usage always means "no known session". */
+export function mcpSafeClientLabel(label) {
+  const s = typeof label === 'string' ? label.trim() : '';
+  if (!s) return '';
+  const safe = s.slice(0, 40);
+  return MCP_RESERVED_CLIENT_LABELS.includes(safe) ? `${safe}-named`.slice(0, 40) : safe;
+}
+
 /** The client's self-declared name from an initialize request (params.clientInfo.name), reduced to
  *  a short safe label ('claude-ai', 'mcp-remote', 'cursor') or '' when absent — so /api/usage can
- *  say which clients reached the endpoint. Lowercased, [a-z0-9._-] only, at most 40 characters. */
+ *  say which clients reached the endpoint. Lowercased, [a-z0-9._-] only, at most 40 characters.
+ *  A name that reduces to a reserved label gets a '-named' suffix, so the unattributed bucket can
+ *  only ever hold calls with no known session. */
 export function mcpClientName(rawBody) {
   try {
     const parsed = typeof rawBody === 'string' ? JSON.parse(rawBody) : rawBody;
@@ -172,7 +227,8 @@ export function mcpClientName(rawBody) {
       const n = m.params && typeof m.params === 'object' && !Array.isArray(m.params) ? m.params.clientInfo?.name : '';
       const s = typeof n === 'string' ? n.trim().toLowerCase() : '';
       if (!s) continue;
-      const safe = s.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+      let safe = s.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+      if (MCP_RESERVED_CLIENT_LABELS.includes(safe)) safe = `${safe}-named`.slice(0, 40);
       if (safe) return safe;
     }
   } catch { /* malformed body */ }
@@ -291,6 +347,13 @@ export function mcpDescription(origin = '') {
     protocolVersion: MCP_PROTOCOL_VERSION,
     protocol_versions_supported: MCP_PROTOCOL_VERSIONS,
     methods: ['initialize', 'notifications/initialized', 'ping', 'tools/list', 'tools/call'],
+    // v19: the optional session header — send it back on every later request and each tools/call
+    // is attributed to the client the initialize named (no session: 'unattributed', never guessed)
+    session: {
+      header: MCP_SESSION_HEADER,
+      issued_on: 'initialize',
+      note: 'An initialize answers with an Mcp-Session-Id header (a fresh id, or the one you sent back) and remembers its params.clientInfo.name for that session. Send the header back on every later request and each tools/call is attributed to that client in /api/usage (mcp_tool_calls.by_client). Optional: a request without it still works, and is recorded as unattributed.',
+    },
     tools: MCP_TOOLS,
     tool_names: MCP_TOOL_NAMES,
     http: {
@@ -548,6 +611,7 @@ export function mcpDescriptionHtml(origin = '', { examples = null, fetchedAt = n
   const callArgs = TOOL_ARGS_EXAMPLE[callTool];
   const curlCall = `curl -s ${endpoint} \\
   -H 'content-type: application/json' \\
+  -H '${MCP_SESSION_HEADER}: <the id the initialize answered with>' \\
   -d '${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: callTool, arguments: callArgs } })}'`;
   const callExcerpt = ex?.[callTool] ?? null;
   const callResult = {
@@ -631,6 +695,10 @@ footer{margin-top:26px;font-size:12px;color:var(--dim);border-top:1px solid var(
   <p class="tiny muted">Response${fetchedAt ? ` (a real result, read ${esc(fetchedAt)})` : ''}:</p>
   <pre>${esc(JSON.stringify(callResult, null, 1))}</pre>
   <p class="tiny muted">A batch is an array of messages; a notification such as <span class="mono">notifications/initialized</span> gets HTTP 202 with no body. Methods: ${esc(d.methods.join(', '))}. Errors: -32700 parse, -32600 invalid request, -32601 unknown method, -32602 bad params. A bad tool name, bad args or an unknown model is a <span class="mono">tools/call</span> result with <span class="mono">isError:true</span> and an honest message.</p>
+</div>
+<div class="panel">
+  <h2>Sessions (<span class="mono">${esc(MCP_SESSION_HEADER)}</span>)</h2>
+  <p class="tiny muted">An <span class="mono">initialize</span> answers with an <span class="mono">${esc(MCP_SESSION_HEADER)}</span> response header (a fresh id, or the one you sent back) and remembers the <span class="mono">clientInfo.name</span> you gave for that session. Send that header back on every later request and each <span class="mono">tools/call</span> is attributed to your client in <a href="/api/usage" class="mono">/api/usage</a> (<span class="mono">mcp_tool_calls.by_client</span>). Optional: a request with no session header still works, and is counted as <span class="mono">unattributed</span> — never guessed from the user-agent or the body. The id is a label you echo back, not a secret: it grants nothing and reads nothing.</p>
 </div>
 <div class="panel">
   <h2>Tools (${d.tools.length})</h2>

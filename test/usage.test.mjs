@@ -186,7 +186,8 @@ await test('summarizeUsage: an empty read is all recorded:false with zero totals
   assert.equal(s.today.recorded, false);
   assert.equal(s.today.total, 0);
   assert.equal(s.totals_14d.total, 0);
-  assert.deepEqual(s.mcp_tool_calls, { total: 0, tools: [] });
+  // v19: the two original fields are intact; by_client is empty and unattributed is 0
+  assert.deepEqual(s.mcp_tool_calls, { total: 0, tools: [], by_client: {}, unattributed: 0 });
   assert.deepEqual(s.today.top_paths, []);
   assert.deepEqual(s.today.top_referers, []);
   for (const f of COUNT_FIELDS) assert.equal(s.totals_14d[f], 0, `totals_14d.${f} is 0 for an empty read`);
@@ -232,6 +233,8 @@ function fakeD1(opts = {}) {
   const index = new Map();
   const cronRuns = [];
   const reqLog = new Map();
+  // v19: the MCP session table (session_id -> { client, day }), written by an initialize
+  const sessions = new Map();
   const indexCols = new Set(['day', 'median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'source_wins', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'total_models', 'created_at', 'updated_at', 'spot_ok', 'surplus_markets', 'surplus_spot_matched']);
   const listCols = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
   const checkCols = (cols) => { for (const c of cols) if (!indexCols.has(c)) throw new Error(`no such column: ${c}`); };
@@ -250,6 +253,7 @@ function fakeD1(opts = {}) {
         if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return null;
         if (/SELECT json, markets, read_at FROM surplus_markets_last/.test(sql)) return null;
         if (/SELECT ran_at, day, ok, note FROM cron_runs ORDER BY id DESC LIMIT 1/.test(sql)) return cronRuns[cronRuns.length - 1] ?? null;
+        if (/^SELECT client FROM mcp_sessions WHERE session_id = \?$/.test(sql)) return sessions.has(args[0]) ? { client: sessions.get(args[0]).client } : null;
         return null;
       },
       async all() {
@@ -311,6 +315,21 @@ function fakeD1(opts = {}) {
           }
           return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
         }
+        // v19: per-client attribution — the mcp_tool rows grouped by ua_class (the client label) and path
+        if (/SELECT ua_class AS client, path AS tool, SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = 'mcp_tool'/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || r.path_group !== 'mcp_tool') continue;
+            const client = r.ua_class || 'unattributed';
+            const k = client + '|' + r.path;
+            const cur = g.get(k) ?? { client, tool: r.path, hits: 0, last_day: null };
+            cur.hits += r.hits;
+            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
+            g.set(k, cur);
+          }
+          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
+        }
         // v14: the JSON-RPC methods and client names recorded under path_group mcp_method / mcp_client
         const mc = /SELECT path AS (method|client), SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = '(mcp_method|mcp_client)'/.exec(sql);
         if (mc) {
@@ -336,6 +355,13 @@ function fakeD1(opts = {}) {
         if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
         if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) { if (opts.requestLogFails) throw new Error('no such table'); return { success: true }; }
+        if (/CREATE TABLE IF NOT EXISTS mcp_sessions/.test(sql)) { if (opts.sessionFails) throw new Error('no such table'); return { success: true }; }
+        if (/INSERT INTO mcp_sessions \(session_id, day, client, created_at, updated_at\) VALUES/.test(sql)) {
+          if (opts.sessionFails) throw new Error('mcp_sessions write failed');
+          const [session_id, day, client] = args;
+          sessions.set(session_id, { day, client });
+          return { success: true };
+        }
         if (/INSERT INTO cron_runs/.test(sql)) { cronRuns.push({ ran_at: args[0], day: args[1], ok: args[2], note: args[3] }); return { success: true }; }
         if (/INSERT INTO request_log \(day, path_group, path, referer_host, ua_class, hits, updated_at\) VALUES/.test(sql)) {
           if (opts.requestLogFails) throw new Error('request_log write failed');
@@ -370,7 +396,7 @@ function fakeD1(opts = {}) {
     return s;
   };
   return {
-    reqLog, prepare: stmt,
+    reqLog, sessions, prepare: stmt,
     async batch(stmts) {
       if (opts.requestLogFails) throw new Error('batch failed');
       const out = [];
@@ -683,6 +709,142 @@ await test('v14: the server card paths are grouped as other, not as a page view 
     assert.equal(g.path, p, `${p} keeps its own path`);
     assert.equal(g.path_group, 'other', `${p} is not a page view`);
   }
+});
+
+// ── Part 4: v19 — per-client attribution (mcp_tool_calls.by_client) ──
+
+await test('v19: summarizeUsage adds mcp_tool_calls.by_client (client -> {tool -> calls}) and keeps every existing field', () => {
+  const today = '2026-12-29';
+  const days = usageDayWindow(today, 14);
+  const s = summarizeUsage({
+    dayRows: [{ day: today, path_group: 'mcp', hits: 4 }, { day: today, path_group: 'mcp_tool', hits: 6 }],
+    toolRows: [{ tool: 'diem', hits: 4, last_day: today }, { tool: 'price_index', hits: 2, last_day: today }],
+    methodRows: [{ method: 'tools/call', hits: 6, last_day: today }],
+    clientRows: [{ client: 'claude-code', hits: 1, last_day: today }],
+    byClientRows: [
+      { client: 'claude-code', tool: 'diem', hits: 3, last_day: today },
+      { client: 'claude-code', tool: 'price_index', hits: 1, last_day: today },
+      { client: 'unattributed', tool: 'diem', hits: 1, last_day: today },
+      { client: 'cursor', tool: 'price_index', hits: 1, last_day: today },
+      { client: 'cursor', tool: 'diem', hits: 0, last_day: today }, // a zero row is dropped
+    ],
+  }, { today, days });
+  // every v14 field is intact
+  assert.equal(s.mcp_tool_calls.total, 6);
+  assert.deepEqual(s.mcp_tool_calls.tools.map((t) => [t.tool, t.calls]), [['diem', 4], ['price_index', 2]]);
+  assert.deepEqual(s.mcp_methods.methods, [{ method: 'tools/call', calls: 6, last_day: today }]);
+  assert.deepEqual(s.mcp_clients.clients, [{ client: 'claude-code', calls: 1, last_day: today }]);
+  // the new by_client: clients sorted by total calls, tools sorted by calls, zero rows dropped
+  assert.deepEqual(s.mcp_tool_calls.by_client, {
+    'claude-code': { diem: 3, price_index: 1 },
+    cursor: { price_index: 1 },
+    unattributed: { diem: 1 },
+  });
+  assert.equal(s.mcp_tool_calls.unattributed, 1, 'unattributed is the count of sessionless calls');
+  // by_client sums to the same total as tools: attribution never loses or invents a call
+  const byClientTotal = Object.values(s.mcp_tool_calls.by_client).reduce((sum, tools) => sum + Object.values(tools).reduce((a, b) => a + b, 0), 0);
+  assert.equal(byClientTotal, s.mcp_tool_calls.total);
+  // attribution rows still never count as requests
+  assert.equal(s.today.mcp_calls, 4);
+  assert.equal(s.today.total, 4);
+});
+
+await test('v19: an empty read has by_client {} and unattributed 0; a read with no byClientRows keeps the old shape', () => {
+  const today = '2026-12-29';
+  const e = summarizeUsage(null, { today });
+  assert.deepEqual(e.mcp_tool_calls.by_client, {});
+  assert.equal(e.mcp_tool_calls.unattributed, 0);
+  assert.deepEqual(e.mcp_tool_calls.tools, []);
+  assert.equal(e.mcp_tool_calls.total, 0);
+  // a v14-shaped input (no byClientRows at all) is still valid and adds nothing made up
+  const old = summarizeUsage({ toolRows: [{ tool: 'diem', hits: 2, last_day: today }] }, { today });
+  assert.equal(old.mcp_tool_calls.total, 2);
+  assert.deepEqual(old.mcp_tool_calls.by_client, {});
+  assert.equal(old.mcp_tool_calls.unattributed, 0);
+  // a row with no client label lands under 'unattributed', never under '' or a guessed name
+  const noLabel = summarizeUsage({ byClientRows: [{ client: '', tool: 'diem', hits: 2, last_day: today }, { client: '   ', tool: 'diem', hits: 1, last_day: today }] }, { today });
+  assert.deepEqual(noLabel.mcp_tool_calls.by_client, { unattributed: { diem: 3 } });
+  assert.equal(noLabel.mcp_tool_calls.unattributed, 3);
+});
+
+await test('v19 worker: an initialize + tools/call through the session header lands in /api/usage mcp_tool_calls.by_client', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const postH = async (body, headers = {}) => {
+    const waits = [];
+    const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body),
+    }), env, { waitUntil: (p) => { waits.push(p); } });
+    await res.text();
+    await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+    return res;
+  };
+  // client A: initialize, then two tools/call on its session
+  const initA = await postH({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Claude Code', version: '2' } } });
+  const sidA = initA.headers.get('mcp-session-id');
+  assert.ok(sidA, 'client A got a session id');
+  await postH({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sidA });
+  await postH({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sidA });
+  await postH({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'price_index', arguments: {} } }, { 'mcp-session-id': sidA });
+  // client B: its own session, one tools/call
+  const initB = await postH({ jsonrpc: '2.0', id: 5, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Cursor', version: '1' } } });
+  const sidB = initB.headers.get('mcp-session-id');
+  assert.notEqual(sidA, sidB);
+  await postH({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 1 } } }, { 'mcp-session-id': sidB });
+  // a client that never initialized (no session header): unattributed, never guessed
+  await postH({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'diem', arguments: {} } });
+  const u = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(u.res.status, 200);
+  // the existing fields are unchanged
+  const tools = Object.fromEntries(u.body.mcp_tool_calls.tools.map((t) => [t.tool, t.calls]));
+  assert.deepEqual(tools, { diem: 3, price_index: 1, cheapest_models: 1 });
+  assert.equal(u.body.mcp_tool_calls.total, 5);
+  assert.deepEqual(u.body.mcp_clients.clients.map((c) => [c.client, c.calls]), [['claude-code', 1], ['cursor', 1]]);
+  // the new field: client -> tool -> calls
+  assert.deepEqual(u.body.mcp_tool_calls.by_client, {
+    'claude-code': { diem: 2, price_index: 1 },
+    cursor: { cheapest_models: 1 },
+    unattributed: { diem: 1 },
+  });
+  assert.equal(u.body.mcp_tool_calls.unattributed, 1);
+  // attribution rows still never count as requests: 7 POST /mcp in total (2 init + 5 calls)
+  assert.equal(u.body.today.mcp_calls, 7);
+  assert.equal(u.body.today.total, 7);
+});
+
+await test('v19 worker: two clients calling the same tool are counted apart, and a session lookup that fails is unattributed', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const postH = async (body, headers = {}) => {
+    const waits = [];
+    const res = await worker.fetch(new Request('https://app-price-board.example/mcp', {
+      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...headers }, body: JSON.stringify(body),
+    }), env, { waitUntil: (p) => { waits.push(p); } });
+    await res.text();
+    await Promise.all(waits.map((p) => Promise.resolve(p).catch(() => {})));
+    return res;
+  };
+  const a = (await postH({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Alpha', version: '1' } } })).headers.get('mcp-session-id');
+  const b = (await postH({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Beta', version: '1' } } })).headers.get('mcp-session-id');
+  for (const sid of [a, a, a, b]) await postH({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'diem', arguments: {} } }, { 'mcp-session-id': sid });
+  const u = await call(worker, env, '/api/usage?fresh=1');
+  assert.deepEqual(u.body.mcp_tool_calls.by_client, { alpha: { diem: 3 }, beta: { diem: 1 } });
+  assert.equal(u.body.mcp_tool_calls.unattributed, 0, 'nothing was unattributed when every session was known');
+  assert.equal(Object.fromEntries(u.body.mcp_tool_calls.tools.map((t) => [t.tool, t.calls])).diem, 4, 'the per-tool count is unchanged by the split');
+  // a store that cannot be read: the call is unattributed, the response is a normal 200 result
+  const envReadFail = { DB: fakeD1({ sessionReadFails: true }) };
+  const w2 = await freshWorker();
+  const r = await w2.fetch(new Request('https://app-price-board.example/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', 'mcp-session-id': 's00000000000000000000000000000000' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'diem', arguments: {} } }),
+  }), envReadFail, { waitUntil: (p) => p });
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.ok(j.result && Array.isArray(j.result.content), 'the tools/call result is intact when the session store fails');
+  const rows = [...envReadFail.DB.reqLog.values()].filter((x) => x.path_group === 'mcp_tool');
+  assert.ok(rows.length >= 1 && rows.every((x) => x.ua_class === 'unattributed'), 'a failed lookup is unattributed, never guessed');
 });
 
 console.log(`\n${passed} usage tests passed${process.exitCode ? ' (with failures)' : ''}`);

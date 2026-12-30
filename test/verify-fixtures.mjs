@@ -80,6 +80,7 @@ export function fakeD1(opts = {}) {
   let surplusLast = null;
   const cronRuns = []; // v8: the scheduled job's rows
   const reqLog = new Map(); // v12: (day|path_group|path|referer_host|ua_class) -> hits
+  const sessions = new Map(); // v19: session_id -> { day, client } (an initialize's clientInfo.name)
   const dailyChanges = new Map(); // v13: day -> { day, changes, models, rose, cut, against_day }
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
@@ -107,6 +108,9 @@ export function fakeD1(opts = {}) {
         if (/SELECT ran_at, day, ok, note FROM cron_runs ORDER BY id DESC LIMIT 1/.test(sql)) {
           const last = cronRuns[cronRuns.length - 1];
           return last ? { ran_at: last.ran_at, day: last.day, ok: last.ok, note: last.note } : null;
+        }
+        if (/^SELECT client FROM mcp_sessions WHERE session_id = \?$/.test(sql)) {
+          return sessions.has(args[0]) ? { client: sessions.get(args[0]).client } : null;
         }
         return null;
       },
@@ -175,6 +179,21 @@ export function fakeD1(opts = {}) {
           }
           return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
         }
+        // v19: per-client attribution — the mcp_tool rows grouped by ua_class (the client label) and path
+        if (/SELECT ua_class AS client, path AS tool, SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = 'mcp_tool'/.test(sql)) {
+          const [from, to] = args;
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day < from || r.day > to || r.path_group !== 'mcp_tool') continue;
+            const client = r.ua_class || 'unattributed';
+            const k = client + '|' + r.path;
+            const cur = g.get(k) ?? { client, tool: r.path, hits: 0, last_day: null };
+            cur.hits += r.hits;
+            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
+            g.set(k, cur);
+          }
+          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
+        }
         // v14: the JSON-RPC methods and client names recorded under path_group mcp_method / mcp_client
         const mc = /SELECT path AS (method|client), SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = '(mcp_method|mcp_client)'/.exec(sql);
         if (mc) {
@@ -225,6 +244,12 @@ export function fakeD1(opts = {}) {
           if (opts.requestLogFails) sqlError('request_log write failed');
           return { success: true };
         }
+        if (/CREATE TABLE IF NOT EXISTS mcp_sessions/.test(sql)) return { success: true };
+        if (/INSERT INTO mcp_sessions \(session_id, day, client, created_at, updated_at\) VALUES/.test(sql)) {
+          const [session_id, day, client] = args;
+          sessions.set(session_id, { day, client });
+          return { success: true };
+        }
         if (/INSERT INTO request_log \(day, path_group, path, referer_host, ua_class, hits, updated_at\) VALUES \(\?, \?, \?, \?, \?, \?, \?\) ON CONFLICT\(day, path_group, path, referer_host, ua_class\) DO UPDATE SET hits = hits \+ excluded\.hits/.test(sql)) {
           if (opts.requestLogFails) sqlError('request_log write failed');
           const [day, path_group, path, referer_host, ua_class, hits] = args;
@@ -262,7 +287,7 @@ export function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, cronRuns, reqLog, dailyChanges, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, reqLog, sessions, dailyChanges, prepare: stmt,
     // D1's batch(): run every statement in one round trip (the worker's usage flush uses it)
     async batch(stmts) {
       if (opts.batchFails) throw new Error('batch failed');

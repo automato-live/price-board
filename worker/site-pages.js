@@ -212,7 +212,7 @@ export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
     ['GET /api/antseed', 'AntSeed network summary.'],
     ['GET /api/surplus', 'Surplus Intelligence reference matrix and live spot stats.'],
     ['GET /api/health', 'What is fresh and what failed, plus <span class="mono">cron</span>: the daily job\'s last run.'],
-    ['GET /api/usage', 'The board\'s own traffic from its request log: per day for 14 days, today\'s top paths and referer hosts, MCP tool calls by name, MCP methods and client names.'],
+    ['GET /api/usage', 'The board\'s own traffic from its request log: per day for 14 days, today\'s top paths and referer hosts, MCP tool calls by name and <span class="mono">by_client</span> (client -> tool -> calls, from the request\'s Mcp-Session-Id; a call with no known session is <span class="mono">unattributed</span>), MCP methods and client names.'],
     ['GET /api/prices.csv', 'The table as CSV.'],
   ];
   const rows = endpoints.map(([ep, desc]) => `<tr><td class="left mono nowrap">${ep}</td><td class="left wrap-ok">${desc}</td></tr>`).join('');

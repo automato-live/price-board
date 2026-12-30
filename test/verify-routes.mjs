@@ -226,6 +226,37 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const res = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{not json' }), env, ctx);
   const bt = await res.text();
   push({ label: 'MCP malformed body', path: '/mcp', status: res.status, ct: 'json', ok: res.status >= 400 && res.status < 500, notes: bt.slice(0, 60) });
+
+  // v19: the session — initialize answers with Mcp-Session-Id, and a tools/call on it is attributed
+  {
+    const postS = async (body, sid) => {
+      const res = await worker.fetch(new Request('https://app-runway.example/mcp', {
+        method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json', ...(sid ? { 'mcp-session-id': sid } : {}) }, body: JSON.stringify(body),
+      }), env, ctx);
+      return { res, status: res.status, text: await res.text(), sid: res.headers.get('mcp-session-id') };
+    };
+    const i2 = await postS({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'Verify Session', version: '1' } } });
+    const sid = i2.sid;
+    const sidOk = !!sid && /^s[0-9a-f]{32}$/.test(sid);
+    const c2 = await postS({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'diem', arguments: {} } }, sid);
+    const echoed = c2.sid === sid;
+    await new Promise((r) => setTimeout(r, 30));
+    const usage = await get('/api/usage?fresh=1');
+    let byClient = null;
+    try { byClient = JSON.parse(usage.text)?.mcp_tool_calls?.by_client ?? null; } catch { /* noop */ }
+    const attributed = !!byClient && !!byClient['verify-session'] && byClient['verify-session'].diem >= 1;
+    push({
+      label: 'v19 MCP session attribution', path: '/mcp', status: `${i2.status}/${c2.status}`, ct: 'json',
+      ok: sidOk && echoed && attributed,
+      notes: [
+        sidOk ? `id:${sid.slice(0, 9)}…` : 'NO session id on initialize',
+        echoed ? 'echoed on tools/call' : 'NOT echoed',
+        attributed ? 'by_client.verify-session.diem>=1' : `by_client=${JSON.stringify(byClient)}`,
+      ].join(' '),
+    });
+    const usageOk = (() => { try { const u = JSON.parse(usage.text); return typeof u.mcp_tool_calls?.unattributed === 'number' && u.mcp_tool_calls?.by_client && typeof u.mcp_tool_calls.by_client === 'object'; } catch { return false; } })();
+    push({ label: 'v19 /api/usage keeps its fields + by_client', path: '/api/usage', status: usage.status, ct: 'application/json', ok: usageOk, notes: usageOk ? 'total, tools, by_client, unattributed' : 'MISSING by_client' });
+  }
 }
 
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------
