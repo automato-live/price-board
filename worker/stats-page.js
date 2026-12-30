@@ -224,11 +224,11 @@ ${tile('Days tracked', fmtNum(trend.points), trend.from_day ? `${trend.from_day}
 ${tile('Surplus markets', fmtNum(spot.markets), spot.markets_with_ask !== null ? `${fmtNum(spot.markets_with_ask)} with a live ask` : '')}
 ${tile('Median live discount', spot.median_live_discount_pct === null || spot.median_live_discount_pct === undefined ? '—' : pct(spot.median_live_discount_pct), 'across matched models')}
 ${tile('Max live discount', spot.max_live_discount_pct === null || spot.max_live_discount_pct === undefined ? '—' : pct(spot.max_live_discount_pct), 'single best spot ask')}
-${tile('Median sellers', fmtNum(spot.median_sellers), 'per spot market')}
+${tile('Median sellers (this model)', fmtNum(spot.median_sellers), 'upstream num_sellers, per spot market')}
 ${tile('Matched models', fmtNum(spot.matched_models), `of ${fmtNum(matched)} matched`)}
 ${tile('Spot asks (matched)', fmtNum(spot.spot_models), `${fmtNum(spot.models_with_discount)} with a numeric discount`)}
 </div>
-${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Live discount</th><th>Sellers</th><th>Spot ask / 1M</th></tr></thead><tbody>${spot.top.map((t) => `<tr><td class="left"><a href="/m/${encodeURIComponent(t.slug)}">${xesc(t.name)}</a></td><td>${xesc(pct(t.live_discount_pct))}</td><td>${xesc(fmtNum(t.sellers))}</td><td>${xesc(t.input === null ? '—' : `$${fmtNum(t.input, 3)} / $${fmtNum(t.output, 3)}`)}</td></tr>`).join('')}</tbody></table>` : ''}
+${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Live discount</th><th>Sellers (this model)</th><th>Spot ask / 1M</th></tr></thead><tbody>${spot.top.map((t) => `<tr><td class="left"><a href="/m/${encodeURIComponent(t.slug)}">${xesc(t.name)}</a></td><td>${xesc(pct(t.live_discount_pct))}</td><td>${xesc(fmtNum(t.sellers_this_model))}</td><td>${xesc(t.input === null ? '—' : `$${fmtNum(t.input, 3)} / $${fmtNum(t.output, 3)}`)}</td></tr>`).join('')}</tbody></table>` : ''}
 <p class="tiny muted">The Surplus spot ask is a live spot market that varies per offer; the live discount is against its reference price. It is not a listed price.</p>`
     : `<p><span class="pill warn">unavailable</span> <span class="tiny muted">${xesc(sp.error ?? sp.markets_error ?? 'api.surplusintelligence.ai did not answer')}: the Surplus spot numbers are empty, not zero.</span></p>`;
 

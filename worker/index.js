@@ -39,7 +39,7 @@
 import {
   URLS, DIEM, BLEND, BLEND_BASIS,
   parseVenice, parseOpenRouter, parseAntSeed, parseSurplusPrices, parseSurplusMarkets, marketsPayloadList, splitSpotRead,
-  buildRows, cheapestList, freeRows, paidRows,
+  buildRows, cheapestList, freeRows, paidRows, modelPriceSummary,
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId, compactKey,
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
   annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
@@ -1307,7 +1307,7 @@ function boardCsv(board) {
       r.antseed?.seller,
       s?.reference?.input, s?.reference?.output,
       s?.lowest?.input, s?.lowest?.output,
-      s?.spot?.input, s?.spot?.output, s?.spot?.sellers, s?.spot?.live_discount_pct,
+      s?.spot?.input, s?.spot?.output, s?.spot?.sellers_this_model, s?.spot?.live_discount_pct,
       r.cheapest?.source, r.cheapest?.blend, r.gap_pct,
       r.vs_openrouter?.cheaper, r.vs_openrouter?.gap_pct,
       board.fetched_at,
@@ -1563,13 +1563,19 @@ async function mcpToolGetModelPrice(args, env, board) {
         openrouter: row.openrouter ?? null,
         antseed: row.antseed ?? null,
         surplus: row.surplus ?? null,
+        // v18: cheapest (posted list prices, with its note) and cheapest_including_spot (the same
+        // comparison plus the Surplus live spot best ask, source "surplus-spot")
         cheapest: row.cheapest ?? null,
+        cheapest_including_spot: row.cheapest_including_spot ?? null,
         priciest: row.priciest ?? null,
         gap_pct: row.gap_pct ?? null,
         vs_openrouter: row.vs_openrouter ?? null,
         context: row.context ?? null,
         offline: row.offline === true,
       },
+      // v18: the same answer as one plain sentence, so a reader that only reads text still sees the
+      // Surplus live spot best ask when it is the cheapest place to run the model
+      answer: modelPriceSummary(row),
       freshness: mcpFreshness(row, board),
       sources: board.sources,
       errors: board.errors,
@@ -1884,7 +1890,7 @@ async function handleApi(req, env, url, boardIn) {
     if (!row) return json({ error: 'no model matches that slug', slug, fetched_at, hint: 'GET /api/prices lists every slug' }, 404);
     const snaps = await loadSnapshots(env, 60);
     const history = historyFor(snaps, row.slug);
-    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, model: row, history: history.days, history_note: history.days.length ? null : 'no stored snapshot holds this model yet' });
+    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, model: row, answer: modelPriceSummary(row), history: history.days, history_note: history.days.length ? null : 'no stored snapshot holds this model yet' });
   }
   if (p === '/api/history') {
     const slug = url.searchParams.get('slug') ?? '';

@@ -7,7 +7,8 @@ import {
   normalizeId, compactKey, prefixMatch, parseVenice, parseOpenRouter, parseAntSeed,
   parseSurplusPrices, parseSurplusMarkets, freeRows, paidRows, diemWithFallback,
   buildRows, cheapestList, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
-  modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
+  modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel, round, surplusLowestAsk, surplusSpotEntry,
+  modelPriceSummary,
 } from '../worker/lib.js';
 
 let passed = 0;
@@ -179,9 +180,15 @@ const SURPLUS_PRICES = {
 };
 const SURPLUS_MARKETS = {
   markets: [
-    { model: 'openai-gpt-oss-120b', best_trusted_input_per_1m: 70000, best_trusted_output_per_1m: 300000, best_input_per_1m: 70000, best_output_per_1m: 300000, direct_input_per_1m: 700000, direct_output_per_1m: 3000000, best_live_discount_pct: 99.9, median_live_discount_pct: 85, num_sellers: 98, healthy_seller_count: 337 },
-    { model: 'claude-fable-5.2', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, healthy_seller_count: 9 },
+    // v18: the real /api/markets shape — num_sellers, seller_count and healthy_seller_count are
+    // three different counts, and healthy_seller_count can be HIGHER than num_sellers (it is
+    // counted per provider). Soren saw 43 / 47 on claude-opus-5.6.
+    { model: 'openai-gpt-oss-120b', best_trusted_input_per_1m: 70000, best_trusted_output_per_1m: 300000, best_input_per_1m: 70000, best_output_per_1m: 300000, direct_input_per_1m: 700000, direct_output_per_1m: 3000000, best_live_discount_pct: 99.9, median_live_discount_pct: 85, num_sellers: 98, seller_count: 120, healthy_seller_count: 337, total_cap: 0, discounted_liquidity_usd: 21133990124, discounted_liquidity_offer_count: 34, uncapped_discounted_offer_count: 157 },
+    { model: 'claude-fable-5.2', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, healthy_seller_count: 9, total_cap: 5000000, discounted_liquidity_usd: 0, discounted_liquidity_offer_count: 0, uncapped_discounted_offer_count: 3 },
     { model: 'nothing-on-sale', best_trusted_input_per_1m: null, best_trusted_output_per_1m: null, best_input_per_1m: null, best_output_per_1m: null, num_sellers: 0 },
+    // claude-opus-5.6 as Soren reported it (#4742): trusted ask $2.88/$14.40, a lower open best ask
+    // $0.99321/$4.96605 that `cheapest` never compared, 43 sellers on the model, healthy count 47
+    { model: 'claude-opus-5.6', best_trusted_input_per_1m: 2880000, best_trusted_output_per_1m: 14400000, best_input_per_1m: 993210, best_output_per_1m: 4966050, direct_input_per_1m: 4000000, direct_output_per_1m: 20000000, best_live_discount_pct: 50.5, median_live_discount_pct: 24, num_sellers: 43, seller_count: 47, healthy_seller_count: 47, total_cap: 0, discounted_liquidity_usd: 0, discounted_liquidity_offer_count: 0, uncapped_discounted_offer_count: 47 },
   ],
 };
 
@@ -206,7 +213,7 @@ test('parseSurplusPrices reads the reference matrix: venice = reference, lowest 
 
 test('parseSurplusMarkets converts micro-dollars per 1M to USD per 1M and keeps nulls null', () => {
   const mk = parseSurplusMarkets(SURPLUS_MARKETS);
-  assert.equal(mk.length, 3, 'a market with no ask is still listed (its ask blend is null)');
+  assert.equal(mk.length, 4, 'a market with no ask is still listed (its ask blend is null)');
   const oss = mk.find((m) => m.id === 'openai-gpt-oss-120b');
   assert.equal(oss.ask.input, 0.07);
   assert.equal(oss.ask.output, 0.3);
@@ -214,8 +221,20 @@ test('parseSurplusMarkets converts micro-dollars per 1M to USD per 1M and keeps 
   assert.equal(oss.ask.source_side, 'trusted');
   assert.equal(oss.live_discount_pct, 99.9);
   assert.equal(oss.median_live_discount_pct, 85);
-  assert.equal(oss.sellers, 98);
-  assert.equal(oss.healthy_sellers, 337);
+  // v18: the seller counts are named after the upstream fields they come from
+  assert.equal(oss.sellers_this_model, 98, 'num_sellers = sellers on this model');
+  assert.equal(oss.seller_count, 120, 'upstream seller_count, passed through under its own name');
+  assert.equal(oss.healthy_seller_count, 337, 'upstream healthy_seller_count (per provider, can exceed num_sellers)');
+  assert.ok(oss.counts_note && oss.counts_note.includes('healthy_seller_count'), 'counts_note says what each count is');
+  assert.equal(oss.sellers, undefined, 'no bare `sellers` key next to a healthy count');
+  assert.equal(oss.healthy_sellers, undefined, 'no `healthy_sellers` key that reads as a subset of sellers');
+  // v18: the depth fields the list endpoint does carry, under their own names, with what they are not
+  assert.equal(oss.depth.total_cap, 0, 'a real 0 from upstream stays 0');
+  assert.equal(oss.depth.discounted_liquidity_usd, 21133990124);
+  assert.equal(oss.depth.discounted_liquidity_offer_count, 34);
+  assert.equal(oss.depth.uncapped_discounted_offer_count, 157);
+  assert.ok(oss.depth.note && /not a fillable quote/i.test(oss.depth.note), 'depth.note says it is not a fillable quote');
+  assert.ok(/no per-offer remaining size/i.test(oss.depth.note), 'depth.note says no per-offer size is published by this endpoint');
   assert.equal(oss.direct.input, 0.7);
   assert.equal(oss.direct.output, 3);
   const fable = mk.find((m) => m.id === 'claude-fable-5.2');
@@ -226,7 +245,8 @@ test('parseSurplusMarkets converts micro-dollars per 1M to USD per 1M and keeps 
   assert.equal(none.ask.input, null);
   assert.equal(none.ask.blend, null, 'no ask: null blend, never 0');
   assert.equal(none.ask.output, null);
-  assert.equal(none.sellers, 0);
+  assert.equal(none.sellers_this_model, 0);
+  assert.equal(none.depth.total_cap, null, 'a field upstream did not send is null, never 0');
 });
 
 test('buildRows matches Surplus ids by compact key and by display name', () => {
@@ -242,13 +262,26 @@ test('buildRows matches Surplus ids by compact key and by display name', () => {
   assert.ok(oss.surplus, 'surplus matched by exact compact key');
   assert.equal(oss.surplus.reference.input, 0.1);
   assert.equal(oss.surplus.spot.input, 0.07, 'the spot ask is carried in USD per 1M');
-  assert.equal(oss.surplus.spot.sellers, 98);
+  // v18: the counts keep their upstream names on the row's spot object (no sellers/healthy_sellers pair)
+  assert.equal(oss.surplus.spot.sellers_this_model, 98);
+  assert.equal(oss.surplus.spot.seller_count, 120);
+  assert.equal(oss.surplus.spot.healthy_seller_count, 337);
+  assert.ok(oss.surplus.spot.counts_note, 'counts_note rides on the spot object');
+  assert.equal(oss.surplus.spot.sellers, undefined, 'no bare sellers key');
+  assert.equal(oss.surplus.spot.healthy_sellers, undefined, 'no healthy_sellers key');
+  assert.equal(oss.surplus.spot.depth.discounted_liquidity_usd, 21133990124, 'depth rides under spot.depth');
+  assert.ok(/not a fillable quote/i.test(oss.surplus.spot.depth.note));
   assert.equal(oss.surplus.spot.live_discount_pct, 99.9);
   assert.equal(oss.surplus.spot.spot_market, true);
   // spot ask blend 0.1275 is below venice 0.24 -> spot is the cheapest candidate, flagged as spot
   assert.equal(oss.cheapest.source, 'surplus');
   assert.equal(oss.cheapest.spot, true);
   assert.equal(oss.cheapest.blend, 0.1275);
+  assert.ok(oss.cheapest.note && oss.cheapest.note.includes('cheapest_including_spot'), 'cheapest carries a note pointing at cheapest_including_spot');
+  // best ask == trusted ask here, so cheapest_including_spot is the same 0.1275, flagged spot
+  assert.equal(oss.cheapest_including_spot.source, 'surplus-spot');
+  assert.equal(oss.cheapest_including_spot.blend, 0.1275);
+  assert.equal(oss.cheapest_including_spot.spot, true);
   assert.equal(oss.gap_pct, 46.9, '(0.24-0.1275)/0.24');
   const fable = r.find((x) => x.slug === 'claude-fable-5-2');
   assert.equal(fable.surplus.spot.input, 4, 'spot ask from markets: $4 in');
@@ -268,6 +301,72 @@ test('buildRows matches Surplus ids by compact key and by display name', () => {
   // no live market: the lowest listed provider is a listed price, not a spot ask
   assert.equal(carbon.cheapest.source, 'venice');
   assert.equal(carbon.cheapest.spot, false);
+  // v18: no best ask below it, so cheapest_including_spot equals cheapest with spot: false
+  assert.equal(carbon.cheapest_including_spot.source, 'venice');
+  assert.equal(carbon.cheapest_including_spot.blend, carbon.cheapest.blend);
+  assert.equal(carbon.cheapest_including_spot.spot, false);
+});
+
+// v18: Soren's bug (#4742), claude-opus-5.6: cheapest compared posted list prices only, so it said
+// AntSeed 1.98/9.90 (blend 3.96) while the same answer carried a Surplus live spot best ask of
+// 0.99321/4.96605 (blend 1.9937), about half. cheapest_including_spot must name Surplus there.
+test('cheapest_including_spot: the Surplus live spot best ask wins when it is cheaper than every listed price', () => {
+  const sp = parseSurplusPrices({ models: [
+    { model: 'claude-opus-5.6', displayName: 'Anthropic: Claude Opus 5.6', providers: [{ provider: 'anthropic', pricing: { input: 4, output: 20 } }] },
+  ] });
+  const mk = parseSurplusMarkets(SURPLUS_MARKETS);
+  const v = parseVenice({ data: [{ id: 'claude-opus-5-6', type: 'text', model_spec: { name: 'Claude Opus 5.6', pricing: { input: { usd: 4 }, output: { usd: 20 } } } }] });
+  const as = parseAntSeed([{ seller: '0xaaa', seller_name: 'Apex Ant', model: 'claude-opus-5.6', input_usd_per_m: 1.98, output_usd_per_m: 9.9, trusted: true, live: true }]);
+  const row = buildRows(v, [], as, { prices: sp, markets: mk }).find((x) => x.slug === 'claude-opus-5-6');
+  // the trusted ask (2.88/14.40, blend 5.76) is what `cheapest` compares and it loses to AntSeed 3.96
+  assert.equal(row.surplus.spot.input, 2.88);
+  assert.equal(row.cheapest.source, 'antseed');
+  assert.equal(row.cheapest.blend, 3.96);
+  assert.equal(row.cheapest.spot, false);
+  assert.ok(row.cheapest.note.includes('cheapest_including_spot'), 'cheapest says plainly it excludes the live spot best ask');
+  assert.ok(/does not include the Surplus live spot best ask/i.test(row.cheapest.note));
+  // the open best ask 0.99321/4.96605 blends to 1.9937 and wins once it is included
+  assert.equal(row.cheapest_including_spot.source, 'surplus-spot');
+  assert.equal(row.cheapest_including_spot.spot, true);
+  assert.equal(row.cheapest_including_spot.input, 0.99321);
+  assert.equal(row.cheapest_including_spot.output, 4.96605);
+  assert.equal(row.cheapest_including_spot.blend, round(0.75 * 0.99321 + 0.25 * 4.96605));
+  assert.ok(row.cheapest_including_spot.blend < row.cheapest.blend, 'the spot ask is about half the posted-price cheapest');
+  assert.ok(/varies and may not be fillable at that size/i.test(row.cheapest_including_spot.note), 'says the spot ask is live and may not be fillable');
+  // the seller counts on the same row: healthy_seller_count is not a subset of sellers_this_model
+  assert.equal(row.surplus.spot.sellers_this_model, 43);
+  assert.equal(row.surplus.spot.healthy_seller_count, 47);
+  assert.equal(row.surplus.spot.seller_count, 47);
+  assert.equal(row.surplus.spot.sellers, undefined, 'no key named like a total next to a healthy count');
+  assert.equal(row.surplus.spot.healthy_sellers, undefined, 'no key named like a subset');
+  assert.ok(row.surplus.spot.counts_note);
+  assert.equal(row.surplus.spot.depth.total_cap, 0);
+  assert.ok(/not a fillable quote/i.test(row.surplus.spot.depth.note));
+  // the same model via a live market with no best ask at all (trusted ask only): the spot ask is
+  // the trusted one, and it still wins when it is cheaper than every listed price
+  const mk2 = parseSurplusMarkets({ markets: [{ model: 'claude-opus-5.6', best_trusted_input_per_1m: 993210, best_trusted_output_per_1m: 4966050, num_sellers: 43, healthy_seller_count: 47 }] });
+  const row2 = buildRows(v, [], as, { prices: sp, markets: mk2 }).find((x) => x.slug === 'claude-opus-5-6');
+  assert.equal(row2.cheapest_including_spot.source, 'surplus-spot');
+  assert.equal(row2.cheapest_including_spot.blend, round(0.75 * 0.99321 + 0.25 * 4.96605), 'falls back to the trusted ask when no open best ask is present');
+  // the row shape is additive: every v13 key is still there
+  for (const k of ['slug', 'key', 'name', 'matched', 'free', 'venice', 'openrouter', 'antseed', 'surplus', 'cheapest', 'priciest', 'gap_pct', 'vs_openrouter', 'context', 'offline']) {
+    assert.ok(k in row, `row still carries ${k}`);
+  }
+  assert.ok('cheapest_including_spot' in row);
+  // v18: the plain-text answer carries the spot venue and its blend, not only the posted-price cheapest
+  const say = modelPriceSummary(row);
+  assert.ok(/surplus-spot/.test(say), 'text answer names surplus-spot');
+  assert.ok(/1\.9864/.test(say), 'text answer carries the spot blend');
+  assert.ok(/0\.99321/.test(say) && /4\.96605/.test(say), 'text answer carries the spot input/output');
+  assert.ok(/may not be fillable at that size/i.test(say), 'text answer says the spot ask may not be fillable');
+  assert.ok(/antseed at \$?3\.96/.test(say), 'text answer still states the posted-price cheapest');
+  // healthy_seller_count is never printed as a subset of sellers_this_model: the emitted keys differ
+  // and say what they count, so healthy can never read as a subset of a total it sits beside
+  const keys = Object.keys(row.surplus.spot);
+  assert.ok(keys.includes('sellers_this_model') && keys.includes('healthy_seller_count'), 'upstream names kept');
+  assert.ok(!keys.includes('sellers') && !keys.includes('healthy_sellers'), 'no total/subset-looking pair');
+  assert.equal(modelPriceSummary({ slug: 'x', free: true, cheapest: null }), 'x: free listing, every listed price is $0 (kept out of cheapest and gap)');
+  assert.ok(/no priced source lists this model/.test(modelPriceSummary({ slug: 'y', cheapest: null })));
 });
 
 test('free rows: every price 0 goes to its own list, out of cheapest and gap', () => {

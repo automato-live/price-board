@@ -1,5 +1,33 @@
 # price-board v17 — a multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
 
+## What's new in v18 — `cheapest_including_spot`, honest spot seller counts, and depth at the best ask
+
+Soren's two bugs on `get_model_price` (#4742), fixed in the shared model object that `get_model_price`,
+`/api/prices` and `/api/model` all return:
+
+- **`cheapest` never saw the Surplus live spot best ask.** It compares posted list prices (plus the
+  Surplus *trusted* spot ask) and now carries a `note` saying it excludes the live spot best ask.
+  `cheapest_including_spot` is the same comparison with that best ask (`best_input_per_1m` /
+  `best_output_per_1m`, any seller) added as a candidate: `{ source: "surplus-spot", blend, input,
+  output, spot: true, note }` when the spot ask wins, otherwise the posted-price cheapest with
+  `spot: false`. On claude-opus-5.6 the best ask 0.99321/4.96605 blends to **1.9864**, below
+  AntSeed's 3.96, so it names `surplus-spot`. `answer` is the same in one plain-text sentence, and
+  the `/m/<slug>` page prints it beside the posted-price cheapest.
+- **Two seller counts that read as a total and its subset.** The Surplus `spot` block now keeps the
+  upstream field names: `sellers_this_model` (= `num_sellers`, distinct active sellers on the
+  model), `seller_count`, `healthy_seller_count` (counted per provider, so it can be **higher** than
+  `sellers_this_model`), with a `counts_note` saying none of them is a total or a subset of another.
+  No bare `sellers` next to a `healthy_sellers`.
+- **Depth at the best ask.** `spot.depth` exposes what `/api/markets` actually has — `total_cap`,
+  `discounted_liquidity_usd`, `discounted_liquidity_offer_count`, `uncapped_discounted_offer_count` —
+  under their raw names with a note that they are **not a fillable quote** (that endpoint publishes
+  no per-offer remaining size; `GET /api/markets/<model>` lists each offer's `cap_daily` and
+  `cap_remaining`).
+
+Tests: `cheapest_including_spot.source === 'surplus-spot'` for claude-opus-5.6 in `test/mcp.test.mjs`
+(plus `/api/prices`, `/api/model`, the text answer and the model page), in `test/worker.test.mjs` and
+in `test/lib.test.mjs`, with the seller-count key check and the `modelPriceSummary` text checks.
+
 ## What's new in v17 — the multi-page research site
 
 The board is now a site, not one page. `worker/site.js` is the shared shell every HTML page renders
@@ -44,8 +72,9 @@ Also in v17:
 Every pre-v17 route is unchanged: `/`, `/stats`, `/api/*`, `/changes` JSON, `/model/<slug>` and
 `/m/<slug>`, `/mcp` (JSON-RPC + HTML install page + `/.well-known/mcp.json`), `/calculator`,
 `/chart/*.svg`, `/card/*`, `/badge*`, `/feed.xml`, `/llms.txt`, `/api/daily-brief`, `/api/usage`.
-`npm test` passes 290 tests across 10 suites (76 worker, 8 page — the landing page is now checked
-as the server-rendered shell, not the removed static dashboard).
+`npm test` passes 289 tests across 10 suites (77 worker, 26 mcp, 30 lib — the landing page is
+checked as the server-rendered shell, not the removed static dashboard; v18 adds the
+`cheapest_including_spot` / `answer` checks to the mcp, lib and worker suites).
 `npm run verify` (`test/verify-routes.mjs`) boots the worker against the same stubs and prints one
 line per route — 89 checks: the six new pages in the shell with the 10-link nav, the active page
 marked and crumbs back to `/`, `/` proven to be the landing page shell with the nav and NOT the
@@ -382,7 +411,7 @@ the same 10-minute cache as every page (`?fresh=1` on the URL bypasses it, as el
 
   | tool | arguments | what it answers |
   |---|---|---|
-  | `get_model_price` | `model` (alias `slug`) — a slug, display name, Venice id or OpenRouter id | that model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) with input/output/blended per source, cheapest, priciest, `gap_pct`, prompt-cache price, and the per-row freshness block (`matched_at_by_source`, `oldest_source`, its age, `stale_sources` with ages). An unknown model is `isError:true` with "no model found", **never a zero** |
+  | `get_model_price` | `model` (alias `slug`) — a slug, display name, Venice id or OpenRouter id | that model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) with input/output/blended per source, cheapest, priciest, `gap_pct`, prompt-cache price, and the per-row freshness block (`matched_at_by_source`, `oldest_source`, its age, `stale_sources` with ages). v18 (Soren, #4742): `cheapest` compares posted list prices (plus the Surplus *trusted* spot ask) and carries a `note` saying it excludes the Surplus live spot **best** ask; `cheapest_including_spot` is the same comparison with that best ask (`best_input_per_1m` / `best_output_per_1m`, any seller) added as a candidate — `{ source: "surplus-spot", blend, input, output, spot: true, note }` when the spot ask wins, else the posted-price cheapest with `spot: false`. `answer` is the same in one plain-text sentence. The Surplus `spot` block keeps the upstream seller-count names (`sellers_this_model` = `num_sellers`, `seller_count`, `healthy_seller_count` — counted per provider, so it can exceed `sellers_this_model` and is never a subset; `counts_note` says so) and `depth` (`total_cap`, `discounted_liquidity_usd`, `discounted_liquidity_offer_count`, `uncapped_discounted_offer_count`) passed through from `/api/markets` with a note that it is not a fillable quote — that endpoint publishes no per-offer remaining size |. An unknown model is `isError:true` with "no model found", **never a zero** |
   | `cheapest_models` | `n` (1-50, default 10), `max_price`, `modality` (`text`, the only one the board tracks) | matched, priced models ranked by cheapest blended price, with the winning source, every venue price and freshness; free ($0) listings are never ranked |
   | `price_changes` | `date` (`YYYY-MM-DD`, default today) | that day's diff against the previous stored day: `slug, name, source, field, from, to, delta_usd, pct, dir (up/down), move (rose/cut), spot`, plus added/removed, DIEM counts and the per-source compared/unavailable status. "no changes" on a quiet day; an un-stored day is `unavailable:true` with the stored days listed |
   | `price_index` | none | today's daily index row, the last earlier stored day, the delta vs yesterday, and up to 60 stored rows |

@@ -681,7 +681,7 @@ function cardSurplus(s, at, over = null) {
       body.push(
         T(640, y, m.slug, 22, { weight: 600, color: C.txt, maxW: 310 }),
         T(1144, y, `${pct1(m.live_discount_pct)}${m.ask ? ` · ${money(m.ask.blend)}` : ''}`, 22, { color: C.amber, anchor: 'end' }),
-        T(640, y + 20, `${fmtNum(m.sellers, 0)} sellers`, 16, { color: C.dim2, maxW: 300 }),
+        T(640, y + 20, `${fmtNum(m.sellers_this_model, 0)} sellers on this model`, 16, { color: C.dim2, maxW: 300 }),
       );
     });
   }

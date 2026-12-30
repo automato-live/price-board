@@ -62,8 +62,10 @@ const SURPLUS_PRICES = {
 };
 const SURPLUS_MARKETS = {
   markets: [
-    { model: 'openai-gpt-oss-120b', best_trusted_input_per_1m: 70000, best_trusted_output_per_1m: 300000, best_input_per_1m: 70000, best_output_per_1m: 300000, direct_input_per_1m: 700000, direct_output_per_1m: 3000000, best_live_discount_pct: 99.9, median_live_discount_pct: 85, num_sellers: 98, healthy_seller_count: 337 },
-    { model: 'gemini-4-carbon', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, healthy_seller_count: 9 },
+    // v18: the real /api/markets shape — three different seller counts (healthy_seller_count is
+    // counted per provider and can exceed num_sellers) and the depth fields
+    { model: 'openai-gpt-oss-120b', best_trusted_input_per_1m: 70000, best_trusted_output_per_1m: 300000, best_input_per_1m: 70000, best_output_per_1m: 300000, direct_input_per_1m: 700000, direct_output_per_1m: 3000000, best_live_discount_pct: 99.9, median_live_discount_pct: 85, num_sellers: 98, seller_count: 120, healthy_seller_count: 337, total_cap: 0, discounted_liquidity_usd: 21133990124, discounted_liquidity_offer_count: 34, uncapped_discounted_offer_count: 157 },
+    { model: 'gemini-4-carbon', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, seller_count: 14, healthy_seller_count: 9, total_cap: 5000000, discounted_liquidity_usd: 0, discounted_liquidity_offer_count: 0, uncapped_discounted_offer_count: 3 },
   ],
 };
 const ANTSEED_SUMMARY = {
@@ -354,6 +356,30 @@ await test('v11: tools/call get_model_price returns every source, cheapest, gap 
   assert.equal(payload.model.surplus.spot.input, 4, 'surplus spot ask present');
   assert.equal(payload.model.cheapest.source, 'openrouter');
   assert.equal(payload.model.gap_pct, 20);
+  // v18: cheapest carries a note saying it excludes the Surplus live spot best ask, and
+  // cheapest_including_spot is the same shape with the best ask added as a candidate
+  assert.ok(payload.model.cheapest.note && payload.model.cheapest.note.includes('cheapest_including_spot'), 'cheapest note points at cheapest_including_spot');
+  assert.ok(/does not include the Surplus live spot best ask/i.test(payload.model.cheapest.note));
+  assert.deepEqual(Object.keys(payload.model.cheapest_including_spot).sort(), ['blend', 'input', 'note', 'output', 'source', 'spot']);
+  // carbon: the spot ask is $4/$20 (blend 8) = OpenRouter, so a tie goes to the listed source and
+  // cheapest_including_spot equals cheapest with spot: false
+  assert.equal(payload.model.cheapest_including_spot.source, 'openrouter');
+  assert.equal(payload.model.cheapest_including_spot.blend, payload.model.cheapest.blend);
+  assert.equal(payload.model.cheapest_including_spot.spot, false);
+  // v18: the seller counts keep their upstream names; nothing reads as a total/subset pair
+  assert.equal(payload.model.surplus.spot.sellers_this_model, 12);
+  assert.equal(payload.model.surplus.spot.seller_count, 14);
+  assert.equal(payload.model.surplus.spot.healthy_seller_count, 9);
+  assert.equal(payload.model.surplus.spot.sellers, undefined, 'no bare sellers key');
+  assert.equal(payload.model.surplus.spot.healthy_sellers, undefined, 'no healthy_sellers key');
+  assert.ok(/counted per provider/i.test(payload.model.surplus.spot.counts_note), 'counts_note says healthy_seller_count is counted per provider');
+  // v18: depth at the best ask, under its own names, with what it is not
+  assert.equal(payload.model.surplus.spot.depth.total_cap, 5000000);
+  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_usd, 0, 'a real 0 stays 0');
+  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_offer_count, 0);
+  assert.equal(payload.model.surplus.spot.depth.uncapped_discounted_offer_count, 3);
+  assert.ok(/not a fillable quote/i.test(payload.model.surplus.spot.depth.note));
+  assert.ok(/no per-offer remaining size/i.test(payload.model.surplus.spot.depth.note));
   assert.ok(payload.freshness && payload.freshness.matched_at_by_source.venice, 'freshness block with per-source read times');
   assert.ok(payload.freshness.matched_all_fresh === true);
   assert.ok(payload.fetched_at);
@@ -369,6 +395,73 @@ await test('v11: tools/call get_model_price returns every source, cheapest, gap 
   const free = await callTool(worker, env, 'get_model_price', { model: 'free-giveaway-model' });
   assert.equal(free.payload.model.free, true);
   assert.equal(free.payload.model.cheapest, null);
+  assert.ok(/free listing/i.test(free.payload.answer ?? ''), 'the text answer says the row is a free listing');
+});
+
+await test('v18: get_model_price names the Surplus live best ask as cheapest_including_spot when it beats every posted price (Soren, #4742)', async () => {
+  // claude-opus-5.6: Venice/OpenRouter list $4/$20 (blend 8), AntSeed 1.98/9.90 (blend 3.96), the
+  // Surplus trusted ask 2.88/14.40 (blend 5.76) and a live BEST ask 0.99321/4.96605 (blend 1.9864)
+  stubFetch({
+    venice: { data: [{ id: 'claude-opus-5-6', type: 'text', model_spec: { name: 'Claude Opus 5.6', pricing: { input: { usd: 4 }, output: { usd: 20 } } } }] },
+    openrouter: { data: [{ id: 'anthropic/claude-opus-5.6', name: 'Anthropic: Claude Opus 5.6', pricing: { prompt: '0.000004', completion: '0.00002' } }] },
+    antseed: { data: { total: 1, listings: [
+      { seller: '0xaaa', seller_name: 'Apex Ant', model: 'claude-opus-5.6', input_usd_per_m: 1.98, output_usd_per_m: 9.9, trusted: true, live: true, health: 'healthy' },
+    ] }, meta: { as_of_block: 1 } },
+    surplusPrices: { models: [
+      { model: 'claude-opus-5.6', displayName: 'Anthropic: Claude Opus 5.6', modelProvider: 'Anthropic', providers: [{ provider: 'anthropic', providerName: 'Anthropic', providerModelId: 'claude-opus-5.6', pricing: { input: 4, output: 20 } }] },
+    ] },
+    surplusMarkets: { markets: [
+      { model: 'claude-opus-5.6', best_trusted_input_per_1m: 2880000, best_trusted_output_per_1m: 14400000, best_input_per_1m: 993210, best_output_per_1m: 4966050, direct_input_per_1m: 4000000, direct_output_per_1m: 20000000, best_live_discount_pct: 50.5, median_live_discount_pct: 24, num_sellers: 43, seller_count: 47, healthy_seller_count: 47, total_cap: 0, discounted_liquidity_usd: 0, discounted_liquidity_offer_count: 0, uncapped_discounted_offer_count: 47 },
+    ] },
+  });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { result, payload } = await callTool(worker, env, 'get_model_price', { model: 'claude-opus-5-6' });
+  assert.equal(result.isError, undefined);
+  assert.equal(payload.model.slug, 'claude-opus-5-6');
+  // cheapest stays on posted list prices only, with its note pointing at the other field
+  assert.equal(payload.model.cheapest.source, 'antseed');
+  assert.equal(payload.model.cheapest.blend, 3.96);
+  assert.ok(payload.model.cheapest.note.includes('cheapest_including_spot'));
+  assert.ok(/does not include the Surplus live spot best ask/i.test(payload.model.cheapest.note));
+  // the live best ask 0.99321/4.96605 blends to 1.9864 and wins once it is included
+  const ci = payload.model.cheapest_including_spot;
+  assert.equal(ci.source, 'surplus-spot', 'names Surplus when its live best ask is cheapest');
+  assert.equal(ci.spot, true);
+  assert.equal(ci.input, 0.99321);
+  assert.equal(ci.output, 4.96605);
+  assert.equal(ci.blend, 1.9864, 'blend = 0.75 x 0.99321 + 0.25 x 4.96605');
+  assert.ok(ci.blend < payload.model.cheapest.blend, 'the spot ask is cheaper than the posted-price cheapest');
+  assert.ok(/may not be fillable at that size/i.test(ci.note));
+  assert.deepEqual(Object.keys(ci).sort(), ['blend', 'input', 'note', 'output', 'source', 'spot']);
+  // the plain-text answer names the spot venue too, not only the JSON
+  assert.ok(/surplus-spot/.test(payload.answer ?? ''), 'the text answer names surplus-spot');
+  assert.ok(/1\.9864/.test(payload.answer ?? ''), 'the text answer carries the spot blend');
+  // seller counts keep their upstream names and healthy is not a subset of the total it sits beside
+  const sp = payload.model.surplus.spot;
+  assert.equal(sp.sellers_this_model, 43);
+  assert.equal(sp.seller_count, 47);
+  assert.equal(sp.healthy_seller_count, 47);
+  assert.equal(sp.sellers, undefined, 'no bare sellers key');
+  assert.equal(sp.healthy_sellers, undefined, 'no healthy_sellers key');
+  assert.ok(sp.healthy_seller_count <= sp.seller_count, 'healthy <= seller_count in this fixture');
+  assert.ok(/counted per provider/i.test(sp.counts_note), 'counts_note says healthy_seller_count is counted per provider');
+  // depth at the best ask: the raw upstream fields under their own names, with what they are not
+  assert.equal(sp.depth.total_cap, 0, 'a real 0 from upstream stays 0');
+  assert.equal(sp.depth.discounted_liquidity_usd, 0);
+  assert.equal(sp.depth.discounted_liquidity_offer_count, 0);
+  assert.equal(sp.depth.uncapped_discounted_offer_count, 47);
+  assert.ok(/not a fillable quote/i.test(sp.depth.note));
+  assert.ok(/no per-offer remaining size/i.test(sp.depth.note));
+  // /api/prices and /api/model carry the same model object fields
+  const prices = await call(worker, env, '/api/prices');
+  const row = prices.body.rows.find((x) => x.slug === 'claude-opus-5-6');
+  assert.equal(row.cheapest_including_spot.source, 'surplus-spot');
+  assert.equal(row.cheapest_including_spot.blend, 1.9864);
+  assert.ok(row.cheapest.note.includes('cheapest_including_spot'));
+  const model = await call(worker, env, '/api/model?slug=claude-opus-5-6');
+  assert.equal(model.body.model.cheapest_including_spot.source, 'surplus-spot');
+  assert.equal(model.body.model.surplus.spot.sellers_this_model, 43);
 });
 
 await test('v11: an unknown model is isError:true with "not found", never a zero', async () => {

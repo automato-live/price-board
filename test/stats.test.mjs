@@ -226,10 +226,12 @@ test('historySparks: per-model cheapest blend per stored day, free and unmatched
 });
 
 test('surplusStats aggregates the live market; nulls stay null', () => {
+  // v18: the per-model seller count is sellers_this_model (upstream num_sellers); there is no bare
+  // `sellers` and no `healthy_sellers` next to it
   const markets = [
-    { slug: 'a', ask: { input: 0.07, output: 0.3, blend: 0.1275, source_side: 'trusted' }, live_discount_pct: 97.7, sellers: 105, volume_24h: null, requests_24h: null },
-    { slug: 'b', ask: { input: 1, output: 2, blend: 1.25, source_side: 'best' }, live_discount_pct: 31, sellers: 3, volume_24h: 10.5, requests_24h: 100 },
-    { slug: 'c', ask: { input: null, output: null, blend: null }, live_discount_pct: null, sellers: null },
+    { slug: 'a', ask: { input: 0.07, output: 0.3, blend: 0.1275, source_side: 'trusted' }, live_discount_pct: 97.7, sellers_this_model: 105, healthy_seller_count: 130, volume_24h: null, requests_24h: null },
+    { slug: 'b', ask: { input: 1, output: 2, blend: 1.25, source_side: 'best' }, live_discount_pct: 31, sellers_this_model: 3, volume_24h: 10.5, requests_24h: 100 },
+    { slug: 'c', ask: { input: null, output: null, blend: null }, live_discount_pct: null, sellers_this_model: null },
   ];
   const s = surplusStats(markets);
   assert.equal(s.markets, 3);
@@ -468,11 +470,12 @@ test('antseedConcentration: top1/top3/top10 share of 24h settled, organic/TEE co
 });
 
 test('surplusSpotStats: median live discount across matched models, median sellers per spot market, markets count', () => {
+  // v18: the spot rows carry sellers_this_model (upstream num_sellers), like a real board row
   const rows = [
-    { slug: 'a', matched: true, free: false, surplus: { spot: { live_discount_pct: 20, sellers: 12, input: 4, output: 20 } } },
-    { slug: 'b', matched: true, free: false, surplus: { spot: { live_discount_pct: 40, sellers: 4, input: 1, output: 2 } } },
-    { slug: 'c', matched: true, free: false, surplus: { spot: { live_discount_pct: null, sellers: 8, input: 1, output: 2 } } },
-    { slug: 'free', matched: true, free: true, surplus: { spot: { live_discount_pct: 90, sellers: 1 } } },
+    { slug: 'a', matched: true, free: false, surplus: { spot: { live_discount_pct: 20, sellers_this_model: 12, healthy_seller_count: 15, input: 4, output: 20 } } },
+    { slug: 'b', matched: true, free: false, surplus: { spot: { live_discount_pct: 40, sellers_this_model: 4, input: 1, output: 2 } } },
+    { slug: 'c', matched: true, free: false, surplus: { spot: { live_discount_pct: null, sellers_this_model: 8, input: 1, output: 2 } } },
+    { slug: 'free', matched: true, free: true, surplus: { spot: { live_discount_pct: 90, sellers_this_model: 1 } } },
     { slug: 'd', matched: true, free: false, surplus: { reference: { input: 1, output: 2 } } },
   ];
   const s = surplusSpotStats(rows, { markets: 60, with_ask: 14, median_sellers: 5, volume_24h_sum: 100 });
@@ -481,10 +484,14 @@ test('surplusSpotStats: median live discount across matched models, median selle
   assert.equal(s.models_with_discount, 2);
   assert.equal(s.median_live_discount_pct, 30, 'median of 20 and 40; null discount not counted');
   assert.equal(s.max_live_discount_pct, 40);
-  assert.equal(s.median_sellers, 8, 'median sellers across the three spot rows (12, 4, 8)');
+  assert.equal(s.median_sellers, 8, 'median sellers_this_model across the three spot rows (12, 4, 8)');
   assert.equal(s.markets, 60);
   assert.equal(s.markets_with_ask, 14);
   assert.equal(s.top[0].slug, 'b');
+  // v18: the per-row seller count is sellers_this_model, never a bare `sellers`
+  assert.equal(s.top[0].sellers_this_model, 4);
+  assert.equal(s.top[0].sellers, undefined);
+  assert.ok(/sellers_this_model/.test(s.note), 'the note says which count median_sellers is');
   // no row-level surplus info: falls back to the market aggregate, never 0
   const fallback = surplusSpotStats([], { markets: 60, median_live_discount_pct: 64.4, max_live_discount_pct: 97.7, median_sellers: 54 });
   assert.equal(fallback.median_live_discount_pct, 64.4);

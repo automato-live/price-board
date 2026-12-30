@@ -94,7 +94,7 @@ export function venueOffers(row, inM, outM, days = 30) {
       available: bill !== null,
       spot: venue === 'surplus_spot',
       seller: entry.seller ?? entry.provider ?? null,
-      sellers: entry.sellers ?? null,
+      sellers_this_model: entry.sellers_this_model ?? null,
       spot_market: entry.spot_market === true,
       note: entry.note ?? null,
     });

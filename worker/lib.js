@@ -471,6 +471,25 @@ export function marketsPayloadList(json) {
   return null;
 }
 
+/** What the Surplus /api/markets seller counts actually are (Soren's bug, #4742).
+ *  Upstream publishes three different counts for a model and they are NOT a total and a subset:
+ *    num_sellers          -> sellers_this_model   the distinct active sellers on this model
+ *    seller_count         -> seller_count         upstream's own seller_count for the model
+ *    healthy_seller_count -> healthy_seller_count upstream's own healthy count, counted PER PROVIDER
+ *                                                  (it is the sum over providers[], so one seller serving
+ *                                                  through two providers is counted twice), which is why
+ *                                                  it can be higher than the sellers on the model
+ *  Printing them as `sellers` and `healthy_sellers` read as a total and a subset of it and made
+ *  healthy > sellers look like a bug in the numbers. Each keeps its upstream name and this note. */
+export const SURPLUS_COUNTS_NOTE =
+  'upstream /api/markets seller counts, each counted differently: sellers_this_model is num_sellers (distinct active sellers on this model), seller_count and healthy_seller_count are upstream fields; healthy_seller_count is counted per provider (summed over providers[]), so it can be higher than the sellers on this model. None of these is a total or a subset of another';
+
+/** What the Surplus /api/markets depth fields are not: the list endpoint publishes market-wide
+ *  liquidity figures, no per-offer remaining size, so they are not a fillable quote. The per-model
+ *  order book (GET /api/markets/<model>) is where each offer's cap_daily and cap_remaining are. */
+export const SURPLUS_DEPTH_NOTE =
+  'raw upstream /api/markets depth fields, passed through unconverted; not a fillable quote: this endpoint publishes no per-offer remaining size (GET /api/markets/<model> lists each offer with cap_daily and cap_remaining)';
+
 /** Surplus Intelligence /api/markets -> live spot best ask per model.
  *  Values are MICRO-dollars per 1M tokens: divide by 1e6 for USD/1M. It is a spot market that varies
  *  per offer, so the ask is shown with its timestamp and seller count, never as a fixed list price.
@@ -513,14 +532,75 @@ export function parseSurplusMarkets(json) {
       direct: { input: directIn, output: directOut },
       live_discount_pct: num(mk.best_live_discount_pct),
       median_live_discount_pct: num(mk.median_live_discount_pct),
-      sellers: num(mk.num_sellers),
-      healthy_sellers: num(mk.healthy_seller_count),
+      // v18: each count named after the upstream field it comes from (never `sellers` vs
+      // `healthy_sellers`, which read as a total and a subset of it)
+      sellers_this_model: num(mk.num_sellers),
+      seller_count: num(mk.seller_count),
+      healthy_seller_count: num(mk.healthy_seller_count),
+      counts_note: SURPLUS_COUNTS_NOTE,
+      // v18: the depth fields the list endpoint does carry, under their own names, with what they
+      // are not (Soren asked for size at the best ask; this endpoint has no per-offer size)
+      depth: {
+        total_cap: num(mk.total_cap),
+        discounted_liquidity_usd: num(mk.discounted_liquidity_usd),
+        discounted_liquidity_offer_count: num(mk.discounted_liquidity_offer_count),
+        uncapped_discounted_offer_count: num(mk.uncapped_discounted_offer_count),
+        note: SURPLUS_DEPTH_NOTE,
+      },
       volume_24h: num(mk.volume_24h),
       requests_24h: num(mk.requests_24h),
       num_providers: Array.isArray(mk.providers) ? mk.providers.length : null,
     });
   }
   return out;
+}
+
+/** v18: the lowest live ask the board can read from one parsed Surplus market: the open best ask
+ *  (spot.best) when it carries a price, else the trusted/open ask the board compares on
+ *  (spot.input/output). Returns { input, output, blend, side } or null when neither has a price. */
+export function surplusLowestAsk(spot) {
+  if (!spot) return null;
+  const b = spot.best && (spot.best.input !== null && spot.best.input !== undefined || spot.best.output !== null && spot.best.output !== undefined)
+    ? { input: spot.best.input ?? null, output: spot.best.output ?? null, side: 'best' }
+    : (spot.input !== null && spot.input !== undefined || spot.output !== null && spot.output !== undefined
+      ? { input: spot.input ?? null, output: spot.output ?? null, side: spot.side ?? null }
+      : null);
+  if (!b) return null;
+  const bl = blend(b.input, b.output);
+  if (bl === null) return null;
+  // prices keep the 6 decimals /api/markets is read at (micro-dollars / 1e6); the blend is 4, like every other blend
+  return { input: round(b.input, 6), output: round(b.output, 6), blend: round(bl), side: b.side };
+}
+
+/** v18: the `spot` object a board row carries for one Surplus market (Soren's two bugs, #4742):
+ *  the seller counts keep their upstream names with a counts_note (no `sellers` next to a
+ *  `healthy_sellers`), and the depth fields are exposed under their own names with a note that
+ *  they are not a fillable quote. */
+export function surplusSpotEntry(mk) {
+  if (!mk || !mk.ask || mk.ask.blend === null) return null;
+  return {
+    input: mk.ask.input,
+    output: mk.ask.output,
+    blend: mk.ask.blend,
+    sellers_this_model: mk.sellers_this_model ?? null,
+    seller_count: mk.seller_count ?? null,
+    healthy_seller_count: mk.healthy_seller_count ?? null,
+    counts_note: SURPLUS_COUNTS_NOTE,
+    live_discount_pct: mk.live_discount_pct,
+    median_live_discount_pct: mk.median_live_discount_pct,
+    side: mk.ask.source_side,
+    direct: mk.direct,
+    best: mk.best,
+    depth: mk.depth ?? {
+      total_cap: null,
+      discounted_liquidity_usd: null,
+      discounted_liquidity_offer_count: null,
+      uncapped_discounted_offer_count: null,
+      note: SURPLUS_DEPTH_NOTE,
+    },
+    spot_market: true,
+    note: 'live spot best ask, varies per offer',
+  };
 }
 
 /** Split a Surplus /api/markets read into the part that can be compared with the other sources
@@ -599,6 +679,10 @@ export function buildRows(venice, openrouter, antseed, surplus = null) {
         health: as.health,
       }
       : null;
+    // v18: one spot builder for both branches, so the seller counts keep their upstream names
+    // (sellers_this_model / seller_count / healthy_seller_count + counts_note) and the depth
+    // fields ride under spot.depth with a note that they are not a fillable quote
+    const spotEntry = surplusSpotEntry(mk);
     const sEntry = sp
       ? {
         id: sp.id,
@@ -606,31 +690,12 @@ export function buildRows(venice, openrouter, antseed, surplus = null) {
         reference: sp.reference,
         lowest: sp.lowest,
         providers: (sp.providers ?? []).length,
-        spot: mk && mk.ask && mk.ask.blend !== null
-          ? {
-            input: mk.ask.input, output: mk.ask.output, blend: mk.ask.blend,
-            sellers: mk.sellers, healthy_sellers: mk.healthy_sellers,
-            live_discount_pct: mk.live_discount_pct, median_live_discount_pct: mk.median_live_discount_pct,
-            side: mk.ask.source_side,
-            direct: mk.direct,
-            best: mk.best,
-            spot_market: true,
-            note: 'live spot best ask, varies per offer',
-          }
-          : null,
+        spot: spotEntry,
       }
       : (mk
         ? {
           id: mk.id, name: mk.id, reference: null, lowest: null, providers: null,
-          spot: mk.ask && mk.ask.blend !== null
-            ? {
-              input: mk.ask.input, output: mk.ask.output, blend: mk.ask.blend,
-              sellers: mk.sellers, healthy_sellers: mk.healthy_sellers,
-              live_discount_pct: mk.live_discount_pct, median_live_discount_pct: mk.median_live_discount_pct,
-              side: mk.ask.source_side, direct: mk.direct, best: mk.best,
-              spot_market: true, note: 'live spot best ask, varies per offer',
-            }
-            : null,
+          spot: spotEntry,
         }
         : null);
 
@@ -651,7 +716,51 @@ export function buildRows(venice, openrouter, antseed, surplus = null) {
       add('surplus', { blend: sEntry.lowest.blend, input: sEntry.lowest.input, output: sEntry.lowest.output }, false);
     }
     offers.sort((x, y) => x.blend - y.blend || (x.spot ? 1 : 0) - (y.spot ? 1 : 0));
+    // v18 (Soren's bug, #4742): `cheapest` compares the posted list prices plus the Surplus
+    // *trusted* spot ask. The board also reads the Surplus live spot *best* ask
+    // (best_input_per_1m / best_output_per_1m, any seller) and it can be far lower; `cheapest`
+    // never used it. `cheapest_including_spot` is the same comparison over every venue's posted
+    // price AND that best ask (source "surplus-spot", spot: true when the spot ask wins), blended
+    // 0.75 in / 0.25 out. When the posted-price cheapest still wins it equals `cheapest` with
+    // spot: false. A tie goes to the listed source, the same rule cheapest uses.
     const cheapest = freeRow ? null : (offers[0] ?? null);
+    const cheapestNote = 'compares posted list prices (Venice, OpenRouter, AntSeed, and the Surplus trusted spot ask where one is listed); it does not include the Surplus live spot best ask, which can be lower — see cheapest_including_spot';
+    const cheapestOut = cheapest ? { ...cheapest, note: cheapestNote } : null;
+    const cheapestInclSpot = (() => {
+      if (freeRow) return null;
+      const best = sEntry && sEntry.spot ? surplusLowestAsk(sEntry.spot) : null;
+      // rank for ties: a posted list price (0) keeps a tie, then the Surplus trusted spot ask the
+      // board already compares on (1), then the open best ask (2) — the same "a tie keeps the
+      // listed source" rule cheapest uses, extended to the best ask
+      const rank = (o) => (o.source === 'surplus-spot' ? 2 : (o.spot === true ? 1 : 0));
+      const incl = [...offers];
+      if (best) incl.push({ source: 'surplus-spot', blend: best.blend, input: best.input, output: best.output, spot: true });
+      incl.sort((x, y) => x.blend - y.blend || rank(x) - rank(y));
+      const win = incl[0] ?? null;
+      if (!win) return null;
+      // a spot ask winning (the Surplus trusted spot ask or the live best ask) is reported as
+      // source "surplus-spot" with spot: true; a posted list price winning keeps its own source
+      if (win.spot === true) {
+        return {
+          source: 'surplus-spot',
+          blend: win.blend,
+          input: win.input,
+          output: win.output,
+          spot: true,
+          note: win.source === 'surplus-spot'
+            ? 'includes the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller): a live per-offer ask that varies and may not be fillable at that size'
+            : 'the Surplus trusted spot ask is the lowest offer here; the Surplus live spot best ask is not lower. The spot ask is live and may not be fillable at that size',
+        };
+      }
+      return {
+        source: win.source,
+        blend: win.blend,
+        input: win.input,
+        output: win.output,
+        spot: false,
+        note: 'the posted-price cheapest is still cheapest once the Surplus live spot best ask is included (it is not lower)',
+      };
+    })();
     const priciest = !freeRow && offers.length > 1 ? offers[offers.length - 1] : null;
     const gap_pct = cheapest && priciest && priciest.blend > 0
       ? round(((priciest.blend - cheapest.blend) / priciest.blend) * 100, 1)
@@ -673,7 +782,8 @@ export function buildRows(venice, openrouter, antseed, surplus = null) {
       openrouter: oEntry,
       antseed: aEntry,
       surplus: sEntry,
-      cheapest,
+      cheapest: cheapestOut,
+      cheapest_including_spot: cheapestInclSpot,
       priciest,
       gap_pct,
       vs_openrouter,
@@ -694,7 +804,7 @@ export function buildRows(venice, openrouter, antseed, surplus = null) {
         input: 0, output: 0, blend: 0, seller: as.seller, sellers: as.sellers, listings: as.listings,
         paid: false, free_listings: as.free_listings ?? as.listings, free_seller: as.free_seller ?? as.seller, health: as.health,
       },
-      surplus: null, cheapest: null, priciest: null, gap_pct: null, vs_openrouter: null,
+      surplus: null, cheapest: null, cheapest_including_spot: null, priciest: null, gap_pct: null, vs_openrouter: null,
       context: null, offline: false,
     });
   }
@@ -708,12 +818,37 @@ export function buildRows(venice, openrouter, antseed, surplus = null) {
       slug: o.slug, key: o.key, name: o.name, matched: true, free: true, free_only: true,
       venice: null,
       openrouter: { id: o.id, input: 0, output: 0, cache: round(o.cache), blend: 0 },
-      antseed: null, surplus: null, cheapest: null, priciest: null, gap_pct: null, vs_openrouter: null,
+      antseed: null, surplus: null, cheapest: null, cheapest_including_spot: null, priciest: null, gap_pct: null, vs_openrouter: null,
       context: o.context ?? null, offline: false,
     });
   }
   rows.sort((a, b) => a.slug.localeCompare(b.slug));
   return rows;
+}
+
+/** v18: one plain-text line for a model row: the cheapest posted list price AND the cheapest once
+ *  the Surplus live spot best ask is included (cheapest_including_spot). It is the text answer the
+ *  get_model_price tool carries beside the JSON, so a reader that only reads the sentence still sees
+ *  the live spot ask when it is the cheapest place to run the model. */
+export function modelPriceSummary(row) {
+  if (!row) return null;
+  // 6 decimals, trailing zeros dropped: the Surplus spot ask is read in micro-dollars per 1M
+  // (0.99321 / 4.96605), and rounding that to 4 would print a price the board never read
+  const fmt = (n) => {
+    if (n === null || n === undefined || !Number.isFinite(n)) return '—';
+    return `$${Number(round(n, 6)).toFixed(6).replace(/0+$/, '').replace(/\.$/, '')}`;
+  };
+  if (row.free === true) return `${row.slug}: free listing, every listed price is $0 (kept out of cheapest and gap)`;
+  const c = row.cheapest;
+  if (!c) return `${row.slug}: no priced source lists this model, so there is no cheapest or gap`;
+  const parts = [`${row.slug}: cheapest posted list price is ${c.source} at ${fmt(c.blend)} blended (${fmt(c.input)} in / ${fmt(c.output)} out per 1M tokens)`];
+  const ci = row.cheapest_including_spot;
+  if (ci && ci.source === 'surplus-spot' && ci.spot === true) {
+    parts.push(`including the Surplus live spot best ask the cheapest is surplus-spot at ${fmt(ci.blend)} blended (${fmt(ci.input)} in / ${fmt(ci.output)} out) — a live per-offer ask that may not be fillable at that size`);
+  } else if (ci) {
+    parts.push(`cheapest_including_spot is unchanged: ${ci.source} at ${fmt(ci.blend)} blended (the Surplus live spot best ask is not lower)`);
+  }
+  return parts.join('; ');
 }
 
 /** Rows whose every price is 0 (free sellers): their own section, never in cheapest or gap. */
@@ -737,13 +872,20 @@ export function cheapestList(rows, n = 20) {
       output: r.cheapest.output,
       blend: r.cheapest.blend,
       spot: r.cheapest.spot === true,
+      // v18: the same comparison with the Surplus live spot best ask added as a candidate
+      // (source "surplus-spot", spot: true when it wins); equals the posted-price cheapest when
+      // the best ask is not lower. `cheapest` above compares posted list prices only.
+      cheapest_including_spot: r.cheapest_including_spot ?? null,
+      cheapest_note: r.cheapest?.note ?? null,
       venice: r.venice ? { input: r.venice.input, output: r.venice.output } : null,
       openrouter: r.openrouter ? { input: r.openrouter.input, output: r.openrouter.output } : null,
       antseed: r.antseed ? { input: r.antseed.input, output: r.antseed.output, seller: r.antseed.seller } : null,
       surplus: r.surplus ? {
         reference: r.surplus.reference ? { input: r.surplus.reference.input, output: r.surplus.reference.output } : null,
         lowest: r.surplus.lowest ? { input: r.surplus.lowest.input, output: r.surplus.lowest.output, provider: r.surplus.lowest.provider } : null,
-        spot: r.surplus.spot ? { input: r.surplus.spot.input, output: r.surplus.spot.output, sellers: r.surplus.spot.sellers, live_discount_pct: r.surplus.spot.live_discount_pct } : null,
+        // v18: sellers_this_model (upstream num_sellers), never a bare `sellers`
+        spot: r.surplus.spot ? { input: r.surplus.spot.input, output: r.surplus.spot.output, sellers_this_model: r.surplus.spot.sellers_this_model ?? null, healthy_seller_count: r.surplus.spot.healthy_seller_count ?? null, live_discount_pct: r.surplus.spot.live_discount_pct } : null,
+        depth: r.surplus.spot && r.surplus.spot.depth ? r.surplus.spot.depth : null,
       } : null,
       // v9: per-row freshness — each source's own read timestamp and the age of the oldest read used
       matched_at: r.matched_at ?? null,
@@ -1233,13 +1375,19 @@ export function modelPageHtml(row, history, { fetchedAt, blendBasis = BLEND_BASI
     row.antseed && row.antseed.paid !== false ? srcRow('AntSeed', 'a', row.antseed, ` <span class="tiny muted">${xesc(row.antseed.seller)} · ${xesc(row.antseed.sellers)} seller${row.antseed.sellers === 1 ? '' : 's'}</span>`) : '',
     s && s.reference ? srcRow('Surplus reference (Venice)', 's', s.reference, ' <span class="tiny muted">from /v1/prices</span>') : '',
     s && s.lowest ? srcRow(`Surplus lowest (${s.lowest.provider})`, 's', s.lowest) : '',
-    s && s.spot ? srcRow('Surplus spot ask', 's', s.spot, ` <span class="tiny muted">${xesc(s.spot.sellers ?? '—')} sellers${s.spot.live_discount_pct != null ? ` · live discount ${xesc(round(s.spot.live_discount_pct, 1))}%` : ''}</span>`) : '',
+    s && s.spot ? srcRow('Surplus spot ask', 's', s.spot, ` <span class="tiny muted">${xesc(s.spot.sellers_this_model ?? '—')} sellers on this model${s.spot.live_discount_pct != null ? ` · live discount ${xesc(round(s.spot.live_discount_pct, 1))}%` : ''}</span>`) : '',
   ].join('');
   const freeNote = row.free
     ? `<p class="pill warn">free listing</p><p class="tiny muted">Every listed price for this model is $0 (a free seller). Free listings stay out of cheapest and gap.</p>`
     : '';
+  // v18: when the Surplus live spot best ask beats the posted-price cheapest, say so right here
+  // (Soren's bug, #4742: the page named only the posted list prices)
+  const spotLine = row.cheapest && row.cheapest_including_spot && row.cheapest_including_spot.source === 'surplus-spot' && row.cheapest_including_spot.spot === true && row.cheapest_including_spot.blend < row.cheapest.blend
+    ? `<p class="tiny">Including the Surplus live spot best ask, the cheapest is <span class="pill s">surplus-spot</span> ${xesc(pfmt(row.cheapest_including_spot.blend))} blended (${xesc(pfmt(row.cheapest_including_spot.input))} in / ${xesc(pfmt(row.cheapest_including_spot.output))} out) — a live per-offer ask that may not be fillable at that size.</p>`
+    : '';
   const cheapHtml = row.cheapest
     ? `<p><b>Cheapest:</b> <span class="pill ${row.cheapest.source === 'venice' ? 'v' : row.cheapest.source === 'openrouter' ? 'o' : row.cheapest.source === 'antseed' ? 'a' : 's'}">${xesc(row.cheapest.source)}</span> ${xesc(pfmt(row.cheapest.blend))} blended${row.cheapest.spot ? ' <span class="tiny muted">(live spot ask, varies per offer)</span>' : ''}</p>`
+      + spotLine
       + (row.gap_pct != null && row.priciest
         ? `<p class="tiny">Priciest source: ${xesc(row.priciest.source)} ${xesc(pfmt(row.priciest.blend))} blended — a ${xesc(round(row.gap_pct, 1))}% gap.</p>`
         : '<p class="tiny muted">Only one priced source lists this model, so there is no gap to show.</p>')
@@ -1477,7 +1625,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none. v16: a coverage line ("Coverage: 97% (143 of 147 models matched, 4 dropped)"), the rule ("gap is shown only when at least 90% of the smaller day's models are matched on both days") and the naming rule ("a model is named only when its row is present in both stored days"); below 90% a low-coverage banner says the day total and the gap are not reported (both null, never 0) while every row-backed change stays listed, and an unmeasurable coverage says so instead of printing 0% or 100%. v17: rendered inside the site shell (sticky nav, breadcrumbs, footer); a client that explicitly prefers application/json (Accept lists application/json above text/html) gets the same JSON body as /api/changes from the same route, while a browser or a plain GET with no Accept header gets the page.
 - ${base}/calculator — interactive workload cost calculator: pick a model, enter input and output tokens per day (millions), get the monthly bill (30 days) on every venue that prices it (Venice, OpenRouter, AntSeed, Surplus reference and live spot), sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload. Or build a stack of several models (each with its own tokens per day) and see the 30-day bill per venue across the whole stack, which venue is cheapest for the whole stack and the % difference vs the priciest — a venue that does not price one of the stack's models is marked partial, that model is skipped for it and named, never counted as $0. Shareable URL params: ?model=<slug>&in=2&out=0.3 and ?stack=slug:in:out,slug:in:out (tokens in millions per day); reads the same-origin /api/prices, no hand-typed prices, unavailable never 0
 - ${base}/mcp — an MCP (Model Context Protocol) endpoint for AI agents, JSON-RPC 2.0 over Streamable HTTP with JSON responses only (no SSE). POST one JSON-RPC message or a batch array; GET returns the endpoint description as JSON, or the HTML install page when the client asks for text/html (copy-paste config for Claude Desktop / Claude Code, Cursor / VS Code / Windsurf, a raw curl initialize + tools/call with a real result, and every tool's arguments and one example output). Keyless, free, read-only, CORS *. Server card: ${base}/.well-known/mcp.json (alias ${base}/.well-known/mcp/server-card.json), registry manifest in the repo at server.json (io.github.automato-live/price-board). Methods: initialize (returns protocolVersion 2025-06-18 — the client's own version if this server speaks it — serverInfo {name:"inference-price-board", version}, capabilities {tools:{}}), notifications/initialized (HTTP 202, no body), ping, tools/list, tools/call. Tools (tools/list carries each JSON Schema inputSchema):
-  - get_model_price {model} (alias slug) — one model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) input/output/blended prices, cheapest, priciest, % gap, prompt-cache price, per-row freshness (each source read time, oldest source + age, stale sources). A slug, name, Venice id or OpenRouter id resolves; an unknown model says "not found", never a zero
+  - get_model_price {model} (alias slug) — one model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) input/output/blended prices, cheapest, priciest, % gap, prompt-cache price, per-row freshness (each source read time, oldest source + age, stale sources). v18: \`cheapest\` compares posted list prices (plus the Surplus trusted spot ask) and carries a \`note\` saying so; \`cheapest_including_spot\` is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins, blend = 0.75 x input + 0.25 x output, and a note that the spot ask is live and may not be fillable at that size; it equals \`cheapest\` with spot: false when the posted-price cheapest still wins. The same answer also carries \`answer\`: one plain-text sentence naming the posted-price cheapest and, when the Surplus live spot best ask is cheaper, the surplus-spot blend with its input/output and the note that the ask may not be fillable at that size. The Surplus \`spot\` block carries the seller counts under their upstream names — \`sellers_this_model\` (num_sellers: sellers on this model), \`seller_count\`, \`healthy_seller_count\` (counted per provider, so it can be higher than sellers_this_model; never a subset of it) — with \`counts_note\`, and \`depth\` {total_cap, discounted_liquidity_usd, discounted_liquidity_offer_count, uncapped_discounted_offer_count} passed through from /api/markets with a note that it is not a fillable quote (no per-offer remaining size is published by that endpoint). A slug, name, Venice id or OpenRouter id resolves; an unknown model says "not found", never a zero
   - cheapest_models {n?, max_price?, modality?} — matched priced models ranked by cheapest blended price (n 1-50, default 10; max_price caps the blended price; modality is 'text', the only one the board tracks)
   - price_changes {date?} — one UTC day's price changes vs the previous stored day: slug, name, source, field, from, to, delta_usd, pct, dir (up/down), move (rose/cut), spot; added/removed, DIEM counts, per-source compared status. A day with nothing changed says "no changes"; an un-stored day is unavailable with the stored days listed
   - price_index {} — today's daily index row, the last earlier stored day, the delta vs yesterday, up to 60 stored rows

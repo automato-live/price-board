@@ -29,7 +29,7 @@ export const MCP_TOOLS = [
   {
     name: 'get_model_price',
     description:
-      'What one AI model costs per 1M tokens on every source: Venice, OpenRouter, AntSeed and Surplus Intelligence (reference price, lowest listed provider, and the live spot best ask), with each source input/output/blended price, the cheapest source, the priciest, the % gap, prompt-cache prices where listed, and per-row freshness (each source read time, oldest source + age, stale sources). A free ($0) listing is flagged and kept out of cheapest and gap. Give a model slug or name, e.g. "gemini-4-carbon" or "Gemini 4 Carbon"; a Venice id or an OpenRouter id (google/gemini-4-carbon) also resolves. An unknown model says "not found" — never a zero.',
+      'What one AI model costs per 1M tokens on every source: Venice, OpenRouter, AntSeed and Surplus Intelligence (reference price, lowest listed provider, and the live spot best ask), with each source input/output/blended price, the cheapest source, the priciest, the % gap, prompt-cache prices where listed, and per-row freshness (each source read time, oldest source + age, stale sources). cheapest compares posted list prices (plus the Surplus trusted spot ask); cheapest_including_spot is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins — and is what to read when the spot ask could be cheaper. The result also carries `answer`: one plain-text sentence with the posted-price cheapest and, when the live spot best ask is cheaper, the surplus-spot blend (a live per-offer ask that may not be fillable at that size). The Surplus spot block carries sellers_this_model (upstream num_sellers, sellers on this model), seller_count and healthy_seller_count (upstream fields: healthy_seller_count is counted per provider and can exceed sellers_this_model, so it is not a subset), a counts_note, and depth (total_cap, discounted_liquidity_usd, discounted_liquidity_offer_count, uncapped_discounted_offer_count — raw upstream fields, NOT a fillable quote: this endpoint publishes no per-offer remaining size). A free ($0) listing is flagged and kept out of cheapest and gap. Give a model slug or name, e.g. "gemini-4-carbon" or "Gemini 4 Carbon"; a Venice id or an OpenRouter id (google/gemini-4-carbon) also resolves. An unknown model says "not found" — never a zero.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -395,10 +395,12 @@ export function exampleExcerpt(tool, payload) {
       fetched_at: p.fetched_at ?? null,
       found: p.found === true,
       blend_basis: p.blend_basis ?? null,
+      answer: p.answer ?? null,
       model: {
         slug: m.slug ?? null, name: m.name ?? null, matched: m.matched === true,
         venice: m.venice ?? null, openrouter: m.openrouter ?? null, antseed: m.antseed ?? null,
-        cheapest: m.cheapest ?? null, priciest: m.priciest ?? null, gap_pct: m.gap_pct ?? null,
+        cheapest: m.cheapest ?? null, cheapest_including_spot: m.cheapest_including_spot ?? null,
+        priciest: m.priciest ?? null, gap_pct: m.gap_pct ?? null,
       },
       freshness: p.freshness ? {
         matched_at: p.freshness.matched_at ?? null,

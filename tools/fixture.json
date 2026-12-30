@@ -552,57 +552,57 @@
           {
             "slug": "openai-gpt-oss-safeguard-20b",
             "live_discount_pct": 99.94,
-            "sellers": 84,
             "ask": {
               "input": 0.000072,
               "output": 0.000168,
               "blend": 0.0001,
               "source_side": "trusted"
-            }
+            },
+            "sellers_this_model": 84
           },
           {
             "slug": "venice-gpt-image-2-6-sunburst",
             "live_discount_pct": 99.9,
-            "sellers": 85,
             "ask": {
               "input": 0,
               "output": 0,
               "blend": 0,
               "source_side": "trusted"
-            }
+            },
+            "sellers_this_model": 85
           },
           {
             "slug": "gemini-3-1-flash-lite",
             "live_discount_pct": 99.5,
-            "sellers": 63,
             "ask": {
               "input": 0.00125,
               "output": 0.0075,
               "blend": 0.0028,
               "source_side": "trusted"
-            }
+            },
+            "sellers_this_model": 63
           },
           {
             "slug": "gemma-4-26b-a4b-it",
             "live_discount_pct": 99.5,
-            "sellers": 89,
             "ask": {
               "input": 0.000378,
               "output": 0.00126,
               "blend": 0.0006,
               "source_side": "trusted"
-            }
+            },
+            "sellers_this_model": 89
           },
           {
             "slug": "gemini-3-flash-preview",
             "live_discount_pct": 99.5,
-            "sellers": 93,
             "ask": {
               "input": 0.0025,
               "output": 0.015,
               "blend": 0.0056,
               "source_side": "trusted"
-            }
+            },
+            "sellers_this_model": 93
           }
         ]
       }
@@ -647,9 +647,9 @@
           "input": 0.0025,
           "output": 0.015,
           "blend": 0.0056,
-          "sellers": 93,
           "live_discount_pct": 99.5,
-          "spot_market": true
+          "spot_market": true,
+          "sellers_this_model": 93
         }
       },
       "cheapest": {
@@ -706,9 +706,9 @@
           "input": 0.000378,
           "output": 0.00126,
           "blend": 0.0006,
-          "sellers": 89,
           "live_discount_pct": 99.5,
-          "spot_market": true
+          "spot_market": true,
+          "sellers_this_model": 89
         }
       },
       "cheapest": {

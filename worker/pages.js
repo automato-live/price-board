@@ -94,7 +94,7 @@ export function pricesPageHtml({ board = {}, stats = null, fetchedAt = null, q =
       + (a ? inOut(a) : '<td class="muted">—</td><td class="muted">—</td>')
       + (ref ? `<td data-v="${esc(String(ref.input))}">${esc(p1m(ref.input))}</td><td data-v="${esc(String(ref.output))}">${esc(p1m(ref.output))}</td>` : '<td class="muted">—</td><td class="muted">—</td>')
       + (spot ? `<td data-v="${esc(String(spot.input))}">${esc(p1m(spot.input))}</td><td data-v="${esc(String(spot.output))}">${esc(p1m(spot.output))}</td>` : '<td class="muted">—</td><td class="muted">—</td>')
-      + (spot && spot.sellers !== null && spot.sellers !== undefined ? `<td data-v="${esc(String(spot.sellers))}">${esc(fmtNum(spot.sellers))}</td>` : '<td class="muted">—</td>')
+      + (spot && spot.sellers_this_model !== null && spot.sellers_this_model !== undefined ? `<td data-v="${esc(String(spot.sellers_this_model))}">${esc(fmtNum(spot.sellers_this_model))}</td>` : '<td class="muted">—</td>')
       + (gap !== null ? `<td data-v="${esc(String(gap))}">${esc(pct1(gap))}</td>` : '<td class="muted">—</td>')
       + '</tr>';
   }).join('\n');
@@ -127,7 +127,7 @@ export function pricesPageHtml({ board = {}, stats = null, fetchedAt = null, q =
 <th data-sort="num">AntSeed in<span class="arrow">↕</span></th><th data-sort="num">AntSeed out<span class="arrow">↕</span></th>
 <th data-sort="num">Surplus ref in<span class="arrow">↕</span></th><th data-sort="num">Surplus ref out<span class="arrow">↕</span></th>
 <th data-sort="num">Spot in<span class="arrow">↕</span></th><th data-sort="num">Spot out<span class="arrow">↕</span></th>
-<th data-sort="num">Spot sellers<span class="arrow">↕</span></th>
+<th data-sort="num">Spot sellers (this model)<span class="arrow">↕</span></th>
 <th data-sort="num">Gap<span class="arrow">↕</span></th>
 </tr></thead>
 <tbody id="ptbody">${body}</tbody>
@@ -155,7 +155,7 @@ ${errBanner}
 </div>
 <div class="panel flush" style="padding:10px 12px">
 ${tableHtml}
-<p class="tiny muted" style="margin:8px 0 0">Blended price = 0.75 × input + 0.25 × output, USD per 1M tokens. Click a column heading to sort. A missing price is “—”, never 0; a source that failed to answer shows in the banner above and leaves its column empty. A Surplus spot ask is a live spot market that varies per offer; its reference price is the listed one. AntSeed is the cheapest trusted seller's listed price, not a sale.</p>
+<p class="tiny muted" style="margin:8px 0 0">Blended price = 0.75 × input + 0.25 × output, USD per 1M tokens. Click a column heading to sort. A missing price is “—”, never 0; a source that failed to answer shows in the banner above and leaves its column empty. A Surplus spot ask is a live spot market that varies per offer; its reference price is the listed one. “Spot sellers (this model)” is upstream num_sellers (distinct sellers on that model); Surplus also publishes a healthy_seller_count counted per provider, which can be higher and is not a subset of it. AntSeed is the cheapest trusted seller's listed price, not a sale.</p>
 </div>
 ${free.length ? `<section class="panel" id="free">
 <h2 style="margin-top:0">Free listings ($0)</h2>
@@ -340,7 +340,7 @@ ${tile('Cheapest on', wins && wins.total ? fmtNum(wins.surplus ?? 0) : '—', wi
 <h3>Cheapest on Surplus</h3>
 ${winTable('surplus')}
 ${spotOk && Array.isArray(spStats.top) && spStats.top.length ? `<h3>Biggest live spot discounts</h3>
-<div class="scroll"><table><thead><tr><th class="left">Model</th><th>Live discount</th><th>Sellers</th><th>Spot ask / 1M</th></tr></thead><tbody>${spStats.top.slice(0, 8).map((t) => `<tr><td class="left"><a href="/m/${encodeURIComponent(t.slug)}">${esc(t.name ?? t.slug)}</a></td><td>${esc(pct1(t.live_discount_pct))}</td><td>${esc(fmtNum(t.sellers))}</td><td>${t.input === null || t.input === undefined ? '—' : `${esc(p1m(t.input))} / ${esc(p1m(t.output))}`}</td></tr>`).join('')}</tbody></table></div>` : ''}
+<div class="scroll"><table><thead><tr><th class="left">Model</th><th>Live discount</th><th>Sellers (this model)</th><th>Spot ask / 1M</th></tr></thead><tbody>${spStats.top.slice(0, 8).map((t) => `<tr><td class="left"><a href="/m/${encodeURIComponent(t.slug)}">${esc(t.name ?? t.slug)}</a></td><td>${esc(pct1(t.live_discount_pct))}</td><td>${esc(fmtNum(t.sellers_this_model))}</td><td>${t.input === null || t.input === undefined ? '—' : `${esc(p1m(t.input))} / ${esc(p1m(t.output))}`}</td></tr>`).join('')}</tbody></table></div>` : ''}
 <p class="tiny muted">JSON: <a href="/api/surplus" class="mono">/api/surplus</a>. The spot ask is left out of cheapest and gap when the live market was not read.</p>
 </section>`;
 

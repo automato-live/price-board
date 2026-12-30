@@ -400,7 +400,9 @@ export function surplusStats(markets) {
   const list = Array.isArray(markets) ? markets : [];
   const withAsk = list.filter((m) => m && m.ask && m.ask.blend !== null && m.ask.blend !== undefined);
   const disc = list.map((m) => m?.live_discount_pct).filter((n) => typeof n === 'number' && Number.isFinite(n));
-  const sellers = list.map((m) => m?.sellers).filter((n) => typeof n === 'number' && Number.isFinite(n));
+  // v18: sellers_this_model (upstream num_sellers) — the only per-model seller count the list
+  // endpoint carries that is actually a count of sellers on this model (see SURPLUS_COUNTS_NOTE)
+  const sellers = list.map((m) => m?.sellers_this_model).filter((n) => typeof n === 'number' && Number.isFinite(n));
   const vols = list.map((m) => m?.volume_24h).filter((n) => typeof n === 'number' && Number.isFinite(n));
   const reqs = list.map((m) => m?.requests_24h).filter((n) => typeof n === 'number' && Number.isFinite(n));
   const top = list
@@ -410,7 +412,8 @@ export function surplusStats(markets) {
     .map((m) => ({
       slug: m.slug,
       live_discount_pct: m.live_discount_pct,
-      sellers: m.sellers ?? null,
+      // v18: named after the upstream field it comes from (num_sellers), never a bare `sellers`
+      sellers_this_model: m.sellers_this_model ?? null,
       ask: m.ask && m.ask.blend !== null && m.ask.blend !== undefined ? { input: m.ask.input, output: m.ask.output, blend: m.ask.blend, source_side: m.ask.source_side ?? null } : null,
     }));
   const medDisc = median(disc);
@@ -498,7 +501,7 @@ export function surplusSpotStats(rows, spStats = null) {
     .map((r) => r.surplus.spot.live_discount_pct)
     .filter((n) => typeof n === 'number' && Number.isFinite(n));
   const rowSellers = spotRows
-    .map((r) => r.surplus.spot.sellers)
+    .map((r) => r.surplus.spot.sellers_this_model)
     .filter((n) => typeof n === 'number' && Number.isFinite(n));
   const agg = spStats && typeof spStats === 'object' ? spStats : {};
   const medDisc = rowDisc.length ? median(rowDisc) : null;
@@ -511,7 +514,8 @@ export function surplusSpotStats(rows, spStats = null) {
       slug: r.slug,
       name: r.name ?? r.slug,
       live_discount_pct: r.surplus.spot.live_discount_pct,
-      sellers: r.surplus.spot.sellers ?? null,
+      // v18: the count of sellers on this model (upstream num_sellers), never a bare `sellers`
+      sellers_this_model: r.surplus.spot.sellers_this_model ?? null,
       input: r.surplus.spot.input ?? null,
       output: r.surplus.spot.output ?? null,
     }));
@@ -530,7 +534,7 @@ export function surplusSpotStats(rows, spStats = null) {
     markets_with_ask: num(agg.with_ask) === null ? null : Math.round(Number(agg.with_ask)),
     volume_24h_sum: pick(num(agg.volume_24h_sum), null),
     top,
-    note: 'median live_discount_pct across matched models with a live spot ask; the spot ask is a live market that varies per offer, not a listed price; median sellers is per spot market',
+    note: 'median live_discount_pct across matched models with a live spot ask; the spot ask is a live market that varies per offer, not a listed price; median_sellers is the median of sellers_this_model (upstream num_sellers, sellers on that model) per spot market',
   };
 }
 
