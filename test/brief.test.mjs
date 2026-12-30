@@ -11,6 +11,9 @@ import assert from 'node:assert/strict';
 import {
   moveDirection, briefChanges, dailyBrief, briefHeadline, briefText, fmtPrice, snapshotPairs,
   checkTextAgainstBrief, snapshotGaps, briefGaps, moveWord,
+  diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageHeadline, coverageText,
+  coverageGates, gateAggregate, presentBothDays, namedModels, coverageBit,
+  COVERAGE_RULE, COVERAGE_NAMING_RULE, COVERAGE_THRESHOLD,
   BRIEF_TEXT_MAX, BRIEF_BOARD_URL, BRIEF_CACHE_SECONDS, BRIEF_TOP_MOVERS,
 } from '../worker/brief.js';
 import { CARD_NAMES, cardDrawList, statCardSvg, statCardPng, resolveCardName } from '../worker/cards.js';
@@ -23,6 +26,9 @@ const test = async (name, fn) => {
 };
 
 // ── fixtures: two stored snapshots in the compact shape makeSnapshot writes ──
+// FILLER: 36 unchanged models on both days, so the pair is a normal (high-coverage) day:
+// 39 of 40 matched = 97.5%, alarm false. The coverage alarm's own cases are tested separately below.
+const FILLER = Array.from({ length: 36 }, (_, i) => ({ k: `filler${i}`, s: `filler-${i}`, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 }));
 const PREV = {
   day: '2026-12-28',
   fetched_at: '2026-12-28T05:00:00.000Z',
@@ -31,6 +37,7 @@ const PREV = {
     { k: 'glm53', s: 'glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.25, 0.6], x: null, f: 0 },
     { k: 'samemodel', s: 'same-model', v: [1, 2], o: [1, 2], a: null, x: null, f: 0 },
     { k: 'goneModel', s: 'old-model', v: [1, 2], o: null, a: null, x: null, f: 0 },
+    ...FILLER,
   ],
 };
 const CUR = {
@@ -41,6 +48,7 @@ const CUR = {
     { k: 'glm53', s: 'glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.5, 0.6], x: null, f: 0 },
     { k: 'samemodel', s: 'same-model', v: [1, 2], o: [1, 2], a: null, x: null, f: 0 },
     { k: 'newmodel', s: 'new-model', v: [2, 3], o: null, a: null, x: null, f: 0 },
+    ...FILLER,
   ],
 };
 
@@ -939,6 +947,433 @@ await test('checkTextAgainstBrief: a wrong direction word or an invented price i
   });
   assert.deepEqual(checkTextAgainstBrief(none, none.text), { ok: true, problems: [] }, 'the no-change text passes');
   assert.equal(checkTextAgainstBrief(none, 'Venice cut prices today').ok, false, 'no move: a direction word is refused');
+});
+
+
+// ── v16: the coverage alarm on the daily diff (promised to gohort) ──
+// The diff compares only the models matched on both days, so a partial fetch can silently shrink
+// it. TWO GATES IN SERIES: per-row presence decides whether a model may be NAMED (its row is in
+// both stored days), and the overlap share (90% of the smaller day) gates only the AGGREGATE — the
+// day total, the by-venue split, the dominant-venue claim and the gap (all null, never 0).
+
+/** n shared models, then `extra` only on prev and `fresh` only on today. */
+const mk = (day, n, extra = 0, fresh = 0, price = 1) => ({
+  day,
+  rows: [
+    ...Array.from({ length: n }, (_, i) => ({ k: `m${i}`, s: `m-${i}`, v: [price, price * 2], o: null, a: null, x: null, f: 0 })),
+    ...Array.from({ length: extra }, (_, i) => ({ k: `old${i}`, s: `old-${i}`, v: [1, 2], o: null, a: null, x: null, f: 0 })),
+    ...Array.from({ length: fresh }, (_, i) => ({ k: `new${i}`, s: `new-${i}`, v: [1, 2], o: null, a: null, x: null, f: 0 })),
+  ],
+});
+
+await test('diffCoverage: full overlap — coverage 1, alarm false, dropped 0, label and rule stated', () => {
+  const cov = diffCoverage(mk('2026-12-28', 100), mk('2026-12-29', 100, 0, 0, 0.5));
+  assert.equal(cov.coverage, 1);
+  assert.equal(cov.overlap, 100);
+  assert.equal(cov.smaller_day, 100);
+  assert.equal(cov.alarm, false);
+  assert.equal(cov.dropped, 0);
+  assert.equal(cov.added, 0);
+  assert.equal(cov.threshold, 0.9);
+  assert.equal(COVERAGE_THRESHOLD, 0.9);
+  assert.equal(cov.rule, COVERAGE_RULE);
+  assert.ok(cov.rule.includes('at least 90%'), cov.rule);
+  assert.equal(cov.label, 'Coverage: 100% (100 of 100 models matched, 0 dropped)');
+  assert.equal(coverageLabel(cov), cov.label);
+  // a real dropped row: 4 models left the board today (100 rows yesterday, 96 today), 96 of 96 matched
+  const dropped = diffCoverage(mk('2026-12-28', 96, 4, 0), mk('2026-12-29', 96, 0, 0));
+  assert.equal(dropped.overlap, 96);
+  assert.equal(dropped.smaller_day, 96, 'the smaller day is today: 96 rows');
+  assert.equal(dropped.coverage, 1, 'every model on the smaller day matched');
+  assert.equal(dropped.dropped, 4);
+  assert.equal(dropped.added, 0);
+  assert.equal(dropped.alarm, false);
+  assert.equal(dropped.label, 'Coverage: 100% (96 of 96 models matched, 4 dropped)');
+  // 4 dropped of 100 matched the other way: 100 rows both days, 96 of 100 matched = 96%, no alarm
+  const dropped2 = diffCoverage(mk('2026-12-28', 96, 4, 0), mk('2026-12-29', 96, 0, 4));
+  assert.equal(dropped2.overlap, 96);
+  assert.equal(dropped2.smaller_day, 100);
+  assert.equal(dropped2.coverage, 0.96);
+  assert.equal(dropped2.dropped, 4);
+  assert.equal(dropped2.added, 4);
+  assert.equal(dropped2.alarm, false, '96% is above the threshold: the gap is shown with 4 dropped beside it');
+  assert.equal(dropped2.label, 'Coverage: 96% (96 of 100 models matched, 4 dropped)');
+});
+
+await test('diffCoverage: 92% of the smaller day — alarm false, gap shown, dropped count carried', () => {
+  // 100 models yesterday, 100 today, 8 of yesterday absent today and 8 new: 92 matched of 100
+  const cov = diffCoverage(mk('2026-12-28', 92, 8, 0), mk('2026-12-29', 92, 0, 8));
+  assert.equal(cov.overlap, 92);
+  assert.equal(cov.smaller_day, 100);
+  assert.equal(cov.coverage, 0.92);
+  assert.equal(cov.alarm, false, '92% is at or above the 90% threshold');
+  assert.equal(cov.dropped, 8);
+  assert.equal(cov.added, 8);
+  assert.equal(cov.label, 'Coverage: 92% (92 of 100 models matched, 8 dropped)');
+  // the brief shows the gap and carries the dropped count, not an alarm
+  const b = dailyBrief({ cur: mk('2026-12-29', 92, 0, 8, 0.5), prev: mk('2026-12-28', 92, 8, 0) });
+  assert.equal(b.low_coverage, false);
+  assert.equal(b.coverage.alarm, false);
+  assert.equal(b.coverage.dropped, 8);
+  assert.equal(b.gaps.suppressed, undefined, 'the gap is measured, not suppressed');
+  assert.ok(Number.isInteger(b.gaps.models_with_gap), 'the gap count is a number');
+  assert.ok(/cut|halved/.test(b.text), `a normal day still states its direction: ${b.text}`);
+});
+
+// v16 (gohort's rule): the two gates in series. Per-row presence decides whether a model may be
+// NAMED (a row present in both stored days carries two stored values, so its move is true whatever
+// the day's overlap); the overlap share gates only the AGGREGATE — the day total, the by-venue
+// split, the dominant-venue claim and the gap, which are summed over a partial comparison.
+await test('diffCoverage: 85% of the smaller day — aggregate suppressed, the row-backed move still named', () => {
+  // 100 models yesterday (85 shared + 15 gone), 100 today (85 shared + 15 new): 85 of 100 matched
+  const prev = mk('2026-12-28', 85, 15, 0);
+  const cur = mk('2026-12-29', 85, 0, 15, 0.5);
+  const cov = diffCoverage(prev, cur);
+  assert.equal(cov.overlap, 85);
+  assert.equal(cov.smaller_day, 100);
+  assert.equal(cov.coverage, 0.85);
+  assert.equal(cov.alarm, true, '85% is below the 90% threshold');
+  assert.equal(cov.dropped, 15);
+  assert.equal(cov.added, 15);
+  assert.equal(cov.label, 'Coverage: 85% (85 of 100 models matched, 15 dropped)');
+  assert.equal(cov.naming_rule, COVERAGE_NAMING_RULE, 'the coverage object carries the naming rule too');
+  const b = dailyBrief({ cur, prev });
+  assert.equal(b.low_coverage, true);
+  assert.equal(b.coverage.alarm, true);
+  // the gates: per-row naming always on, the aggregate off
+  assert.deepEqual(b.gates, { per_row: 'always', aggregate: false, state: 'low_coverage', threshold: 0.9, rule: COVERAGE_RULE, naming_rule: COVERAGE_NAMING_RULE });
+  // the AGGREGATE is suppressed: every count null, never 0
+  assert.equal(b.counts.suppressed, true);
+  assert.equal(b.counts.changes, null, 'the day total is null, never 0');
+  assert.equal(b.counts.models, null);
+  assert.equal(b.counts.cut, null);
+  assert.equal(b.counts.raised, null);
+  assert.equal(b.counts.halved, null);
+  assert.equal(b.counts.doubled, null);
+  assert.ok(b.counts.reason.includes('coverage 85% is below the 90% threshold'), b.counts.reason);
+  assert.equal(b.by_venue, null, 'no by-venue split: it is an aggregate');
+  assert.equal(b.dominant, null, 'no dominant-venue claim: it is an aggregate');
+  // the gap is suppressed: null, never 0
+  assert.equal(b.gaps.suppressed, true);
+  assert.equal(b.gaps.models_with_gap, null, 'the gap count is null, never 0');
+  assert.equal(b.gaps.median_gap_pct, null);
+  assert.equal(b.gaps.widest, null);
+  assert.equal(b.gaps.alarm, true);
+  assert.equal(b.gaps.reason, 'no gap: coverage 85% is below the 90% threshold');
+  assert.equal(coverageGapReason(b.coverage), b.gaps.reason);
+  // the row-backed move IS named: m-0's row is in both stored days, 1.00 -> 0.50 on venice output
+  assert.ok(b.biggest, 'a row-backed move is carried');
+  assert.equal(b.biggest.slug, 'm-0');
+  assert.equal(b.biggest.direction, 'halved');
+  assert.deepEqual(b.named_models, ['m-0'], 'exactly the row-backed model is named');
+  assert.ok(b.nameable_models === 85, '85 rows are present in both stored days');
+  assert.ok(b.named_models.every((s) => /^m-\d+$/.test(s)), `no one-day-only row is named: ${b.named_models}`);
+  // the brief text and headline carry the coverage line, name the row-backed move, and claim NO
+  // day total and NO gap
+  assert.ok(b.headline.includes('85%'), `headline names the coverage: ${b.headline}`);
+  assert.ok(b.headline.includes('below the 90% threshold'), b.headline);
+  assert.ok(b.headline.includes('m-0') && b.headline.includes('halved'), `headline names the row-backed move: ${b.headline}`);
+  assert.ok(b.text.includes('85%'), b.text);
+  assert.ok(b.text.includes('m-0'), b.text);
+  assert.ok(b.text.includes(BRIEF_BOARD_URL), 'still carries the board link');
+  assert.ok(b.text.length <= BRIEF_TEXT_MAX, `text ${b.text.length} <= 250`);
+  for (const field of ['headline', 'text']) {
+    assert.equal(/\bgaps?\b/i.test(b[field]), false, `${field} states no gap on a low-coverage day: ${b[field]}`);
+    assert.equal(/\b\d+ price change/.test(b[field]), false, `${field} states no day total on a low-coverage day: ${b[field]}`);
+    assert.ok(/not reported/.test(b[field]), `${field} says the day total is not reported: ${b[field]}`);
+  }
+  // the direction word in the text is the one read off the row-backed pair (never typed in)
+  assert.equal(b.directions_from.length > 0, true, 'the pairs are still listed');
+  assert.equal(b.directions_from.every((d) => /^m-\d+$/.test(d.slug)), true, 'every listed pair is on a row in both days');
+  // checkTextAgainstBrief: the brief own text passes; a day total, a gap and a wrong word are refused
+  assert.deepEqual(checkTextAgainstBrief(b, b.text), { ok: true, problems: [] });
+  assert.deepEqual(checkTextAgainstBrief(b, b.headline), { ok: true, problems: [] });
+  const total = checkTextAgainstBrief(b, '12-29: 85 price changes across 85 models. https://app-runway.automato.workers.dev');
+  assert.equal(total.ok, false, 'a day total is refused on a low-coverage day');
+  assert.ok(total.problems.some((p) => /day total/.test(p)), total.problems.join('; '));
+  const gap = checkTextAgainstBrief(b, '12-29: Venice cut m-0 input 1.00 -> 0.50, gaps on 3 models. https://app-runway.automato.workers.dev');
+  assert.equal(gap.ok, false, 'a gap claim is refused on a low-coverage day');
+  assert.ok(gap.problems.some((p) => /gap/.test(p)), gap.problems.join('; '));
+  const wrongWord = checkTextAgainstBrief(b, '12-29: Venice doubled m-0 input 1.00 -> 0.50. https://app-runway.automato.workers.dev');
+  assert.equal(wrongWord.ok, false, 'a direction word the row-backed pair does not support is refused');
+  const otherModel = checkTextAgainstBrief(b, '12-29: Venice halved m-1 input 1.00 -> 0.50. https://app-runway.automato.workers.dev');
+  assert.equal(otherModel.ok, false, 'a second model cannot be named on a low-coverage day');
+  // the card draws the coverage, the row-backed move, and no gap count
+  const svg = statCardSvg('brief', { fetched_at: '2026-12-29T06:00:00.000Z', brief: b }, { at: '2026-12-29T06:00:00.000Z' });
+  assert.ok(svg.includes('LOW COVERAGE'), 'the card says low coverage');
+  assert.ok(svg.includes('85%'), 'and prints the coverage %');
+  assert.ok(svg.includes('m-0'), 'and names the row-backed model');
+  assert.ok(svg.includes('NO DAY TOTAL'), 'and that the day total is not reported');
+  assert.ok(!/gaps on/.test(svg), 'no gap count drawn on a low-coverage day');
+  assert.ok(!/NaN|undefined/.test(svg));
+});
+
+await test('coverageGates, gateAggregate, presentBothDays, namedModels: the two gates as plain functions', () => {
+  // gates: per-row always on; aggregate only when the coverage is measured and at or above 90%
+  const shown = coverageGates({ coverage: 0.95, alarm: false, threshold: 0.9 });
+  assert.equal(shown.per_row, 'always');
+  assert.equal(shown.aggregate, true);
+  assert.equal(shown.state, 'shown');
+  assert.equal(shown.naming_rule, COVERAGE_NAMING_RULE);
+  const low = coverageGates({ coverage: 0.85, alarm: true, threshold: 0.9 });
+  assert.equal(low.aggregate, false);
+  assert.equal(low.state, 'low_coverage');
+  assert.equal(low.per_row, 'always', 'a thin day does not switch the per-row gate off');
+  const un = coverageGates({ coverage: null, alarm: null, threshold: 0.9 });
+  assert.equal(un.aggregate, false, 'an unmeasurable coverage gates the aggregate off');
+  assert.equal(un.state, 'not_measurable');
+  assert.equal(coverageGates(null).aggregate, false);
+  // gateAggregate: a shown day keeps its counts untouched (no extra keys), a gated day nulls each
+  const counts = { changes: 5, models: 3, cut: 2, raised: 3, halved: 1, doubled: 0 };
+  assert.deepEqual(gateAggregate(counts, { coverage: 0.95, alarm: false, threshold: 0.9 }), counts, 'a shown day keeps its counts as-is');
+  const gated = gateAggregate(counts, { coverage: 0.85, alarm: true, threshold: 0.9 });
+  for (const k of Object.keys(counts)) assert.equal(gated[k], null, `${k} is null, never 0`);
+  assert.equal(gated.suppressed, true);
+  assert.equal(gated.state, 'low_coverage');
+  assert.ok(gated.reason.includes('coverage 85% is below the 90% threshold'), gated.reason);
+  assert.equal(gated.naming_rule, COVERAGE_NAMING_RULE);
+  const gatedUn = gateAggregate(counts, { coverage: null, alarm: null, threshold: 0.9 });
+  assert.equal(gatedUn.changes, null);
+  assert.equal(gatedUn.state, 'not_measurable');
+  assert.ok(/could not be measured/.test(gatedUn.reason), gatedUn.reason);
+  // presentBothDays: only the keys in both snapshots
+  const a = { day: 'a', rows: [{ k: 'x' }, { k: 'y' }, { k: 'z' }] };
+  const b = { day: 'b', rows: [{ k: 'y' }, { k: 'z' }, { k: 'w' }] };
+  assert.deepEqual([...presentBothDays(a, b)].sort(), ['y', 'z']);
+  assert.equal(presentBothDays(a, { day: 'c', rows: [] }).size, 0);
+  assert.equal(presentBothDays(null, b).size, 0);
+  // namedModels: which slugs a text names, longest first so a prefix slug cannot hide a longer one
+  assert.deepEqual(namedModels('Venice cut gemini-4-carbon input 1.00 -> 0.50', ['gemini-4-carbon', 'gemini-4']), ['gemini-4-carbon']);
+  assert.deepEqual(namedModels('nothing named here', ['gemini-4-carbon']), []);
+  assert.deepEqual(namedModels('x', []), []);
+  // coverageBit: the one-line coverage phrase both the headline and the text share
+  assert.ok(coverageBit({ coverage: 0.85, overlap: 85, smaller_day: 100, dropped: 15, threshold: 0.9 }).includes('85%'));
+  assert.ok(coverageBit(null).includes('could not be measured'));
+});
+
+await test('gohort rule: a row present on one day only is never named, at any coverage', () => {
+  // yesterday has old-0 (dropped today), today has new-0 (added today): neither row is in both days,
+  // so neither can be a price change or be named, while m-0 is in both and halved
+  const prev = mk('2026-12-28', 95, 5, 0, 1);
+  const cur = mk('2026-12-29', 95, 0, 5, 0.5);
+  const b = dailyBrief({ cur, prev });
+  assert.equal(b.low_coverage, false, '95 of 100 matched: 95% coverage');
+  assert.equal(b.named_models.includes('old-0'), false, 'a dropped row is never named');
+  assert.equal(b.named_models.includes('new-0'), false, 'an added row is never named');
+  assert.equal(b.directions_from.some((d) => d.slug === 'old-0' || d.slug === 'new-0'), false, 'no pair is reported for a one-day row');
+  assert.ok(b.directions_from.every((d) => /^m-\d+$/.test(d.slug)), 'every pair is on a row present in both days');
+  // and the low-coverage path of the same pair names only the row-backed model
+  const thin = dailyBrief({ cur: mk('2026-12-29', 85, 0, 15, 0.5), prev: mk('2026-12-28', 85, 15, 0, 1) });
+  assert.equal(thin.low_coverage, true);
+  assert.deepEqual(thin.named_models, ['m-0']);
+  assert.equal(thin.counts.changes, null, 'the day total is gated by the overlap, not by the row');
+  assert.equal(thin.nameable_models, 85);
+});
+
+await test('gohort rule: a low-coverage day with no row-backed move states the coverage only', () => {
+  // 85 shared rows that did not move, 15 gone yesterday and 15 new today: 85% coverage, no move
+  const prev = mk('2026-12-28', 85, 15, 0, 1);
+  const cur = mk('2026-12-29', 85, 0, 15, 1);
+  const b = dailyBrief({ cur, prev });
+  assert.equal(b.low_coverage, true);
+  assert.equal(b.biggest, null, 'no row-backed move at all');
+  assert.deepEqual(b.named_models, [], 'nothing is named');
+  assert.ok(/no move on a row present in both days/i.test(b.headline), b.headline);
+  assert.ok(b.headline.includes('85%'), b.headline);
+  assert.ok(b.text.includes(BRIEF_BOARD_URL));
+  assert.ok(b.text.length <= BRIEF_TEXT_MAX);
+  assert.equal(/\b(cut|raised|halved|doubled)\b/i.test(`${b.headline} ${b.text}`), false, 'no direction word at all');
+  assert.equal(/\b\d+ price changes?\b/i.test(`${b.headline} ${b.text}`), false, 'no day total either');
+  assert.equal(b.counts.changes, null);
+  assert.deepEqual(checkTextAgainstBrief(b, b.text), { ok: true, problems: [] });
+  assert.equal(checkTextAgainstBrief(b, 'Venice cut prices on 40 models').ok, false);
+  const svg = statCardSvg('brief', { fetched_at: '2026-12-29T06:00:00.000Z', brief: b }, { at: '2026-12-29T06:00:00.000Z' });
+  assert.ok(svg.includes('LOW COVERAGE'));
+  assert.ok(svg.includes('no row-backed move'), 'the card says there is no row-backed move');
+  assert.ok(!/\bcut \d|\braised \d/.test(svg));
+  assert.ok(!/NaN|undefined/.test(svg));
+});
+
+await test('diffCoverage: one day missing or empty — coverage null, never 0%, never a 100% claim, never a 0 gap', () => {
+  const day = mk('2026-12-29', 10);
+  for (const [label, prev, cur] of [
+    ['no earlier day', null, day],
+    ['no today', day, null],
+    ['both missing', null, null],
+    ['earlier day has no rows', { day: '2026-12-28', rows: [] }, day],
+    ['today has no rows', day, { day: '2026-12-29', rows: [] }],
+  ]) {
+    const cov = diffCoverage(prev, cur);
+    assert.equal(cov.coverage, null, `${label}: coverage is null, not a number`);
+    assert.equal(cov.overlap, null, `${label}: no overlap count`);
+    assert.equal(cov.alarm, null, `${label}: alarm is null (unknown is not "fine")`);
+    assert.notEqual(cov.coverage, 0, `${label}: never 0 for missing data`);
+    assert.notEqual(cov.coverage, 1, `${label}: never a 100% claim it cannot back`);
+    assert.equal(cov.threshold, 0.9);
+    assert.equal(cov.rule, COVERAGE_RULE);
+    assert.ok(cov.label.includes('not measurable'), `${label}: the label says it could not be measured`);
+    assert.ok(cov.reason, `${label}: and says why`);
+  }
+  // with a stored pair where today has no rows: the coverage is null, the gap is suppressed, never 0
+  const emptyToday = dailyBrief({ cur: { day: '2026-12-29', rows: [] }, prev: day });
+  assert.equal(emptyToday.coverage.coverage, null);
+  assert.equal(emptyToday.coverage.alarm, null, 'unknown coverage never claims the alarm is off');
+  assert.equal(emptyToday.gaps.suppressed, true);
+  assert.equal(emptyToday.gaps.models_with_gap, null, 'never a 0 gap');
+  assert.equal(emptyToday.gaps.reason, 'no gap: coverage could not be measured for this day pair');
+  // suppressGaps passes a measured, non-alarmed block through untouched
+  const measured = { models_with_gap: 3, median_gap_pct: 12.5, delta: 1, widest: null, unavailable: undefined };
+  assert.equal(suppressGaps(measured, { coverage: 0.95, alarm: false, threshold: 0.9 }), measured, 'a normal day keeps its gap');
+  const suppressed = suppressGaps(measured, { coverage: 0.5, alarm: true, threshold: 0.9 });
+  assert.equal(suppressed.models_with_gap, null);
+  assert.equal(suppressed.median_gap_pct, null);
+  assert.equal(suppressed.reason, 'no gap: coverage 50% is below the 90% threshold');
+});
+
+await test('coverageHeadline and coverageText: a low-coverage day states the coverage, never a direction word', () => {
+  const cov = { coverage: 0.85, overlap: 85, smaller_day: 100, dropped: 15, added: 15, threshold: 0.9, alarm: true };
+  const h = coverageHeadline('2026-12-29', cov);
+  assert.ok(h.includes('85%') && h.includes('85 of 100') && h.includes('90%'), h);
+  assert.equal(/\b(cut|raised|halved|doubled)\b/i.test(h), false);
+  const t = coverageText('2026-12-29', cov);
+  assert.ok(t.includes('85%') && t.includes('12-29') && t.includes(BRIEF_BOARD_URL), t);
+  assert.ok(t.length <= BRIEF_TEXT_MAX, `coverage text ${t.length} <= 250`);
+  assert.equal(/\b(cut|raised|halved|doubled)\b/i.test(t), false, 'no direction word');
+  // an unmeasurable coverage says so and claims nothing
+  const un = { coverage: null, alarm: null, threshold: 0.9, rule: COVERAGE_RULE };
+  assert.ok(/could not be measured/i.test(coverageHeadline('2026-12-29', un)));
+  assert.ok(/could not be measured/i.test(coverageText('2026-12-29', un)));
+  assert.ok(coverageText('2026-12-29', un).length <= BRIEF_TEXT_MAX);
+});
+
+await test('worker: /api/daily-brief and /api/changes expose the SAME coverage object for the same two stored days', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const { db, yday, dbyday } = seededDb();
+  const env = { DB: db };
+  const brief = await call(worker, env, '/api/daily-brief?fresh=1');
+  const changes = await call(worker, env, '/api/changes');
+  assert.equal(brief.res.status, 200);
+  assert.equal(changes.res.status, 200);
+  assert.ok(brief.body.coverage, '/api/daily-brief carries a coverage object');
+  assert.ok(changes.body.coverage, '/api/changes carries a coverage object');
+  // the two routes read the same stored pair (dbyday, yday), so the coverage is the same object
+  assert.deepEqual(brief.body.coverage, changes.body.coverage, 'the same coverage object on both routes');
+  assert.equal(brief.body.coverage.coverage, 1, 'the seeded pair shares both models: 100% matched');
+  assert.equal(brief.body.coverage.overlap, 2);
+  assert.equal(brief.body.coverage.smaller_day, 2);
+  assert.equal(brief.body.coverage.threshold, 0.9);
+  assert.equal(brief.body.coverage.alarm, false);
+  assert.equal(brief.body.coverage.dropped, 0);
+  assert.equal(brief.body.coverage.added, 0);
+  assert.ok(brief.body.coverage.rule.includes('at least 90%'));
+  assert.equal(brief.body.low_coverage, false);
+  assert.equal(changes.body.low_coverage, false);
+  // and the gap it gates: shown, with the dropped-row count beside it
+  assert.equal(changes.body.gap.suppressed, false);
+  assert.ok(Number.isInteger(changes.body.gap.models_with_gap));
+  // the /changes page carries the coverage line
+  const page = await call(worker, env, '/changes');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.text.includes('id="coverage"'), 'the coverage line is on the page');
+  assert.ok(page.text.includes('Coverage: 100% (2 of 2 models matched, 0 dropped)'), 'the line prints the numbers');
+  assert.ok(page.text.includes('Gap is shown only when at least 90% of the smaller day'), 'and states the rule');
+  assert.ok(!page.text.includes('id="low-coverage"'), 'no alarm banner on a full-coverage day');
+});
+
+await test('worker: a low-coverage pair alarms on /api/daily-brief, /api/changes and the /changes page, gap null', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = DAY(0);
+  const yday = DAY(1);
+  // yesterday 100 models (85 shared + 15 gone), today 100 (85 shared + 15 new): 85% coverage
+  const mkRows = (n, extra = 0, fresh = 0, price = 1) => [
+    ...Array.from({ length: n }, (_, i) => ({ k: `m${i}`, s: `m-${i}`, v: [price, price * 2], o: [4, 8], a: null, x: null, f: 0 })),
+    ...Array.from({ length: extra }, (_, i) => ({ k: `old${i}`, s: `old-${i}`, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
+    ...Array.from({ length: fresh }, (_, i) => ({ k: `new${i}`, s: `new-${i}`, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
+  ];
+  db.rows.set(yday, { day: yday, json: JSON.stringify({ day: yday, fetched_at: `${yday}T05:00:00.000Z`, rows: mkRows(85, 15, 0), diem: null, antseed: null, surplus: null }), created_at: `${yday}T05:00:00.000Z` });
+  db.rows.set(today, { day: today, json: JSON.stringify({ day: today, fetched_at: `${today}T05:00:00.000Z`, rows: mkRows(85, 0, 15, 0.5), diem: null, antseed: null, surplus: null }), created_at: `${today}T05:00:00.000Z` });
+  const brief = await call(worker, env, '/api/daily-brief?fresh=1');
+  const changes = await call(worker, env, '/api/changes');
+  assert.equal(brief.res.status, 200);
+  assert.equal(changes.res.status, 200);
+  assert.deepEqual(brief.body.coverage, changes.body.coverage, 'same coverage object on both routes');
+  for (const cov of [brief.body.coverage, changes.body.coverage]) {
+    assert.equal(cov.coverage, 0.85);
+    assert.equal(cov.overlap, 85);
+    assert.equal(cov.smaller_day, 100);
+    assert.equal(cov.alarm, true);
+    assert.equal(cov.dropped, 15);
+    assert.equal(cov.added, 15);
+  }
+  // the gap is suppressed on both: null, never 0
+  assert.equal(brief.body.gaps.models_with_gap, null, 'brief gap count null');
+  assert.equal(brief.body.gaps.suppressed, true);
+  assert.equal(changes.body.gap.models_with_gap, null, 'changes gap count null');
+  assert.equal(changes.body.gap.suppressed, true);
+  assert.equal(changes.body.gap.reason, 'no gap: coverage 85% is below the 90% threshold');
+  // v16 (gohort's rule): the two gates are on the payload of both routes
+  for (const body of [brief.body, changes.body]) {
+    assert.equal(body.gates.per_row, 'always', 'per-row naming is always on');
+    assert.equal(body.gates.aggregate, false, 'the aggregate is gated off below 90%');
+    assert.equal(body.gates.state, 'low_coverage');
+    assert.equal(body.gates.naming_rule, COVERAGE_NAMING_RULE);
+  }
+  // the day TOTAL is suppressed on both: null, never 0
+  assert.equal(brief.body.counts.changes, null, 'brief day total null');
+  assert.equal(brief.body.counts.models, null);
+  assert.equal(brief.body.counts.suppressed, true);
+  assert.equal(changes.body.counts.changes, null, 'changes day total null');
+  assert.equal(changes.body.counts.rose, null);
+  assert.equal(changes.body.counts.suppressed, true);
+  // the row-backed move is still named (m-0 is in both stored days), no day total, no gap
+  assert.equal(brief.body.low_coverage, true);
+  assert.deepEqual(brief.body.named_models, ['m-0'], 'only the row-backed model is named');
+  assert.ok(brief.body.text.includes('85%'), brief.body.text);
+  assert.ok(brief.body.text.includes('m-0'), brief.body.text);
+  assert.equal(/\b\d+ price changes?\b/i.test(brief.body.text), false, brief.body.text);
+  assert.equal(/\bgaps?\b/i.test(brief.body.text), false, brief.body.text);
+  assert.deepEqual(brief.body.post.direction_words, ['halved'], 'a low-coverage post carries only the row-backed word');
+  assert.equal(brief.body.post.day_total, null, 'no day total is posted on a low-coverage day');
+  assert.equal(brief.body.post.low_coverage, true);
+  assert.equal(brief.body.post.checked, true, 'its own coverage text still passes the check');
+  // the /changes page shows the low-coverage banner and the coverage line, and no gap number;
+  // the row-backed moves stay listed (each is a model present in both stored days)
+  const page = await call(worker, env, '/changes');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.text.includes('id="low-coverage"'), 'the low-coverage banner is on the page');
+  assert.ok(page.text.includes('low coverage'), 'and names it');
+  assert.ok(page.text.includes('Coverage: 85% (85 of 100 models matched, 15 dropped)'), 'the coverage line prints the numbers');
+  assert.ok(page.text.includes('no gap: coverage 85% is below the 90% threshold'), 'the gap is named as suppressed, not 0');
+  assert.ok(page.text.includes('day total not reported'), 'the day total is named as not reported');
+  assert.ok(page.text.includes('id="changes-table"'), 'the row-backed moves are still listed');
+  assert.ok(!/Gap: \d/.test(page.text), 'no gap count is printed');
+  assert.ok(!/NaN|undefined/.test(page.text));
+  // the brief card draws the low-coverage state, the row-backed move, and no gap count
+  const svg = await call(worker, env, '/card/brief.svg?fresh=1');
+  assert.equal(svg.res.status, 200);
+  assert.ok(svg.text.includes('LOW COVERAGE'), 'the card says low coverage');
+  assert.ok(svg.text.includes('m-0'), 'and names the row-backed model');
+  assert.ok(svg.text.includes('NO DAY TOTAL'), 'and that the day total is not reported');
+  assert.ok(!/gaps on/.test(svg.text), 'no gap count drawn');
+  assert.ok(!/NaN|undefined/.test(svg.text));
+  // the MCP price_changes tool carries the same coverage object, the gates and the suppressed gap
+  const mcp = await call(worker, env, '/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'price_changes', arguments: {} } }) });
+  const payload = JSON.parse(mcp.text);
+  const tool = payload.result ?? payload;
+  const data = tool.structuredContent ?? JSON.parse(tool.content?.[0]?.text ?? '{}');
+  assert.deepEqual(data.coverage, changes.body.coverage, 'the MCP tool carries the same coverage object');
+  assert.equal(data.low_coverage, true);
+  assert.equal(data.gates.aggregate, false, 'the MCP payload carries the gates');
+  assert.equal(data.counts.changes, null, 'the day total is null through MCP too');
+  assert.equal(data.changes_count, null, 'and changes_count is null, never the partial total');
+  assert.ok(data.changes.length > 0, 'the row-backed moves are still listed');
+  assert.equal(data.changes.every((c) => /^m-\d+$/.test(c.slug)), true, 'every listed change is a row present in both days');
+  assert.equal(data.gap.models_with_gap, null);
+  assert.equal(data.gap.suppressed, true);
 });
 
 console.log(`\n${passed} brief tests passed${failed ? ` (${failed} failed)` : ''}`);

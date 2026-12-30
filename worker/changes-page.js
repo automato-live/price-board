@@ -49,6 +49,7 @@ th{color:var(--dim);font-weight:600;font-size:12px}th.left,td.left{text-align:le
 .daybar a,.daybar span.cur{display:inline-block;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);font-size:12.5px;white-space:nowrap}
 .daybar span.cur{color:var(--txt);border-color:#2c5237;background:#16241c}
 .delta{margin:10px 0 2px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);font-size:13.5px}
+.delta.lowcov{border-color:#5a2626;background:#20161a}
 ul{margin:6px 0 0;padding-left:20px}li{margin:4px 0}
 footer{margin-top:24px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}`;
 
@@ -84,11 +85,16 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
   if (older) navBits.push(`<a href="/changes?date=${encodeURIComponent(older)}">← ${xesc(older)}</a>`);
   if (newer) navBits.push(`<a href="/changes?date=${encodeURIComponent(newer)}">${xesc(newer)} →</a>`);
 
-  // per-source counts: a source that was not read on both days says unavailable, never 0
+  // per-source counts: a source that was not read on both days says unavailable, never 0; on a
+  // low-coverage day the count is an aggregate and says "not reported" (null, never 0)
   const sourceRows = Object.keys(SOURCE_LABEL).map((src) => {
     const s = bySource[src] ?? { changes: null, compared: false, unavailable: 'not compared' };
-    const n = s.compared ? String(s.changes ?? 0) : '<span class="pill warn">unavailable</span>';
-    const note = s.compared ? (s.changes === 0 ? 'no changes' : '') : xesc(s.unavailable ?? 'not compared');
+    const n = s.compared
+      ? (s.changes === null || s.changes === undefined ? '<span class="pill warn">not reported</span>' : String(s.changes))
+      : '<span class="pill warn">unavailable</span>';
+    const note = s.compared
+      ? (s.changes === null || s.changes === undefined ? xesc(s.unavailable ?? 'not reported: low coverage for this day pair') : (s.changes === 0 ? 'no changes' : ''))
+      : xesc(s.unavailable ?? 'not compared');
     return `<tr><td class="left">${xesc(SOURCE_LABEL[src])}</td><td>${n}</td><td class="left tiny muted">${note}</td></tr>`;
   }).join('');
 
@@ -111,6 +117,33 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
     ? `<p class="delta" id="missing-day"><span class="pill warn">no snapshot</span> <span class="tiny muted">No snapshot is stored for ${xesc(requested)}. Pick a stored day below.</span></p>`
     : '';
 
+  // v16: the coverage alarm — how much of the two days was actually compared. The diff is computed
+  // only from models matched on both days, so a partial fetch can silently shrink it. Two gates in
+  // series (gohort's rule): every row in the table below is row-backed (its model is present in
+  // both stored days) and stays listed, but below 90% of the smaller day the day's TOTAL and the
+  // gap are not reported (null, never 0) and a banner says so.
+  const cov = v.coverage ?? null;
+  const lowCov = cov?.alarm === true;
+  const covPct = cov && cov.coverage !== null && cov.coverage !== undefined ? Math.round(cov.coverage * 100) : null;
+  const covTh = cov && cov.threshold ? Math.round(cov.threshold * 100) : 90;
+  const covLine = covPct === null
+    ? '<p class="tiny muted" id="coverage">Coverage: not measurable for this day pair (no day total and no gap is reported).</p>'
+    : `<p class="tiny muted" id="coverage">Coverage: ${covPct}% (${xesc(cov.overlap)} of ${xesc(cov.smaller_day)} models matched, ${xesc(cov.dropped)} dropped)${cov.added ? `, ${xesc(cov.added)} added` : ''}. Every row listed below is a model present in both stored days. Gap is shown only when at least ${covTh}% of the smaller day's models are matched on both days, and the day total with it.</p>`;
+  const covBanner = lowCov
+    ? `<p class="delta lowcov" id="low-coverage"><span class="pill bad">low coverage</span> <span class="tiny muted">Coverage ${covPct}% (${xesc(cov.overlap)} of ${xesc(cov.smaller_day)} models matched, ${xesc(cov.dropped)} dropped) is below the ${covTh}% threshold, so the day total is not reported and neither is the gap (no gap: coverage ${covPct}% is below the ${covTh}% threshold). The ${xesc(list.length)} row${list.length === 1 ? '' : 's'} below are each a model present in both stored days, with its own old and new price.</span></p>`
+    : '';
+  const numOrDash = (n) => (n === null || n === undefined ? '—' : String(n));
+  const totalNote = lowCov ? 'day total not reported (low coverage)' : (day ? `for ${day}` : '');
+  const gapBlock = (() => {
+    const g = v.gap ?? null;
+    if (!g) return '';
+    if (g.suppressed) {
+      return `<p class="tiny muted" id="gap">${xesc(g.reason ?? 'no gap could be measured for this day')}.</p>`;
+    }
+    if (g.models_with_gap === null || g.models_with_gap === undefined) return '';
+    return `<p class="tiny muted" id="gap">Gap: ${xesc(g.models_with_gap)} model${g.models_with_gap === 1 ? '' : 's'} with a gap${g.median_gap_pct !== null && g.median_gap_pct !== undefined ? `, median ${xesc(g.median_gap_pct)}%` : ''}.</p>`;
+  })();
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -131,13 +164,16 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
 <section class="panel" id="day">
   <h2>The day</h2>
   ${missingDay}
+  ${covBanner}
   <div class="tiles">
-    ${tile('Price changes', String(c.changes ?? 0), day ? `for ${day}` : '')}
-    ${tile('Models changed', String(c.models ?? 0), 'distinct models')}
-    ${tile('Rose', String(c.rose ?? 0), 'higher price')}
-    ${tile('Cut', String(c.cut ?? 0), 'lower price')}
+    ${tile('Price changes', numOrDash(c.changes), totalNote)}
+    ${tile('Models changed', numOrDash(c.models), lowCov ? 'day total not reported' : 'distinct models')}
+    ${tile('Rose', numOrDash(c.rose), lowCov ? 'day total not reported' : 'higher price')}
+    ${tile('Cut', numOrDash(c.cut), lowCov ? 'day total not reported' : 'lower price')}
   </div>
   <p class="tiny muted">${v.note ? `${xesc(v.note)}. ` : ''}${v.against_day ? `Compared against ${xesc(v.against_day)}.` : 'Nothing earlier to compare against yet.'}</p>
+  ${covLine}
+  ${gapBlock}
   ${navBits.length ? `<div class="daybar">${navBits.join(' ')}</div>` : ''}
   <h3>Stored days</h3>
   ${dayLinks}
@@ -151,7 +187,7 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
 </section>
 
 <section class="panel" id="changes">
-  <h2>Every price change${list.length ? ` (${list.length})` : ''}</h2>
+  <h2>Every price change${list.length && !lowCov ? ` (${list.length})` : ''}${lowCov ? ` <span class="pill warn">${list.length} row${list.length === 1 ? '' : 's'} on models in both days · day total not reported</span>` : ''}</h2>
   ${rows}
   ${added}
   ${removed}

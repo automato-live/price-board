@@ -18,6 +18,20 @@
 // 'halved' | 'cut' | 'doubled' | 'raised'.
 //
 // Pure functions only: no network, no D1, no env. The worker passes in the two snapshots.
+//
+// v16: coverage alarm (promised to gohort), TWO GATES IN SERIES. The diff compares only the models
+// matched on both days, so a partial fetch can silently shrink it. Gate 1 (per-row presence, always
+// on): a model may be NAMED only when its row is present in both stored days — briefChanges compares
+// only those rows, so a named move is two stored values on the same row. Gate 2 (overlap share, 90%
+// of the smaller day, diffCoverage() in worker/lib.js): gates only the AGGREGATE — the day total,
+// the by-venue split, the dominant-venue claim and the gap. Below 0.90 the day is low-coverage: the
+// total and the gap are suppressed (null, never 0) and the brief carries the coverage line plus the
+// one row-backed move it may name, saying the day total is not reported. An unmeasurable coverage (a
+// day missing or with no rows) is null, never 0% and never 100%, and gates the aggregate off too.
+
+import { diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageGates, gateAggregate, presentBothDays, COVERAGE_RULE, COVERAGE_NAMING_RULE, COVERAGE_THRESHOLD } from './lib.js';
+
+export { diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageGates, gateAggregate, presentBothDays, COVERAGE_RULE, COVERAGE_NAMING_RULE, COVERAGE_THRESHOLD };
 
 export const BRIEF_CACHE_SECONDS = 300; // 5 minutes
 export const BRIEF_TEXT_MAX = 250; // the ready-to-post text is at most this many characters
@@ -294,31 +308,51 @@ export function dailyBrief({ cur = null, prev = null } = {}) {
     : null;
   const example = sameDir ? briefMove(sameDir) : null;
 
-  const headline = briefHeadline(summary, big);
-  const text = briefText({ day, summary, big, example });
+  // v16: coverage of the two stored days — the alarm rule (promised to gohort). Two gates in
+  // series: per-row presence decides whether a model may be NAMED (briefChanges compares only rows
+  // whose key is in both stored days, so a move it reports is read off two stored values on the
+  // same row and stays true whatever the day's overlap), and the overlap share gates only the
+  // AGGREGATE — the day's change count, the by-venue split, the dominant-venue share and the gap.
+  // On a low-coverage day the aggregate is suppressed (null, never 0) and a coverage line is stated
+  // beside the row-backed move; a row present on one day only is never named.
+  const coverage = diffCoverage(prev, cur);
+  const gates = coverageGates(coverage);
+  const lowCoverage = coverage.alarm === true;
+
+  const counts = gateAggregate({
+    changes: summary.changes,
+    models: summary.models,
+    cut: summary.cut,
+    raised: summary.raised,
+    halved: summary.halved,
+    doubled: summary.doubled,
+  }, coverage);
+
+  const headline = lowCoverage ? coverageHeadline(day, coverage, big) : briefHeadline(summary, big);
+  const text = lowCoverage ? coverageText(day, coverage, big) : briefText({ day, summary, big, example });
   const perVenue = {};
   for (const s of BRIEF_SOURCES) perVenue[s] = bySource[s];
   // the day's top movers: the largest |USD per 1M| moves, each with the old -> new pair its word
   // came from (changes is already sorted biggest first), so a reader sees more than the single top one
   const topMovers = changes.slice(0, BRIEF_TOP_MOVERS).map(briefMove);
-  // the gap count, measured on the same two stored snapshots (never on a live read)
-  const gaps = briefGaps(cur, prev);
+  // the gap count, measured on the same two stored snapshots (never on a live read); suppressed
+  // (null, never 0) when the day is low-coverage or the coverage could not be measured
+  const gaps = suppressGaps(briefGaps(cur, prev), coverage);
+  // the models the headline and the text name, and the rows that may be named at all (present in
+  // both stored days): the per-row gate, checkable from the payload
+  const nameable = [...presentBothDays(prev, cur)];
 
   return {
     day,
     prev_day,
+    coverage,
+    gates,
+    low_coverage: lowCoverage,
     headline,
-    counts: {
-      changes: summary.changes,
-      models: summary.models,
-      cut: summary.cut,
-      raised: summary.raised,
-      halved: summary.halved,
-      doubled: summary.doubled,
-    },
-    by_venue: perVenue,
+    counts,
+    by_venue: gates.aggregate ? perVenue : null,
     compared_sources: summary.compared_sources,
-    dominant,
+    dominant: gates.aggregate ? dominant : null,
     skipped,
     biggest: big,
     top_movers: topMovers,
@@ -327,11 +361,90 @@ export function dailyBrief({ cur = null, prev = null } = {}) {
     // the direction words in `headline` and `text` come from these old -> new pairs (never typed by hand)
     diff_checked: true,
     directions_from: changes.map((c) => ({ slug: c.slug, source: c.source, field: c.field, from: c.from, to: c.to, word: c.word, direction: c.direction })),
+    named_models: namedModels(`${headline} ${text}`, changes.map((c) => c.slug)),
+    nameable_models: nameable.length,
     text,
     text_chars: text.length,
     board_url: BRIEF_BOARD_URL,
-    note: 'computed only from the two stored snapshots (the latest stored UTC day against the previous stored day); every direction word comes from the old -> new pair beside it; equal prices, a missing source and a model absent on one day are skipped, never counted',
+    note: `computed only from the two stored snapshots (the latest stored UTC day against the previous stored day); every direction word comes from the old -> new pair beside it; equal prices, a missing source and a model absent on one day are skipped, never counted; ${COVERAGE_RULE}; ${COVERAGE_NAMING_RULE}`,
   };
+}
+
+/** Which of a day's changed model slugs a piece of text names (longest first, so a slug that is a
+ *  prefix of another does not hide it). Used to check the per-row gate: every slug named in the
+ *  headline or the text must be a row present in both stored days. */
+export function namedModels(text, slugs = []) {
+  const s = String(text ?? '');
+  const out = [];
+  const list = [...new Set((slugs ?? []).filter((x) => typeof x === 'string' && x))].sort((a, b) => b.length - a.length);
+  for (const slug of list) {
+    if (s.includes(slug) && !out.some((o) => o.includes(slug))) out.push(slug);
+  }
+  return out;
+}
+
+/** "coverage 85% (85 of 100 models matched on both days, 15 dropped), below the 90% threshold" */
+export function coverageBit(cov) {
+  const th = Math.round((cov?.threshold ?? COVERAGE_THRESHOLD) * 100);
+  if (!cov || cov.coverage === null || cov.coverage === undefined) return 'coverage could not be measured for this day pair';
+  const pct = Math.round(cov.coverage * 100);
+  return `coverage ${pct}% (${cov.overlap} of ${cov.smaller_day} models matched on both days, ${cov.dropped} dropped), below the ${th}% threshold`;
+}
+
+/** v16 (gohort's rule): the headline for a low-coverage day. The row-backed move may be named — its
+ *  old and new price sit on the same row in both stored days — but the day's total is not reported,
+ *  and the coverage line says why. With no row-backed move at all, the headline is the coverage. */
+export function coverageHeadline(day, cov, big = null) {
+  const d = String(day ?? '');
+  const bit = coverageBit(cov);
+  if (!big) return `Low coverage on ${d}: ${bit} — no move on a row present in both days`;
+  const venue = VENUE_LABEL[big.source] ?? big.source;
+  const word = moveWord(big);
+  const from = fmtPrice(big.from);
+  const to = fmtPrice(big.to);
+  return `${venue} ${dominantVerb(word)} ${big.slug} ${big.field} ${from} -> ${to} per 1M on a row in both days: ${bit}, so the day total is not reported`;
+}
+
+/** v16 (gohort's rule): the ready-to-post text for a low-coverage day (<= BRIEF_TEXT_MAX): the one
+ *  row-backed move it may name, the coverage line, and the board link. No day total and no gap. */
+export function coverageText(day, cov, big = null) {
+  const dayBit = day ? String(day).slice(5) : null;
+  const lead = dayBit ? `${dayBit}: ` : '';
+  const bit = coverageBit(cov);
+  const link = BRIEF_BOARD_URL;
+  const pctOf = cov && Number.isFinite(cov.coverage) ? Math.round(cov.coverage * 100) : null;
+  const th = Math.round((cov?.threshold ?? COVERAGE_THRESHOLD) * 100);
+  const shortBit = pctOf === null ? 'coverage not measurable' : `coverage ${pctOf}% (${cov.overlap} of ${cov.smaller_day} matched), below ${th}%`;
+  const tinyBit = pctOf === null ? 'coverage not measurable' : `coverage ${pctOf}%, below ${th}%`;
+  if (!big) {
+    const cands = [
+      `${lead}${bit}: no move on a row present in both days, so no price-change reading. ${link}`,
+      `${lead}${bit}: no price-change reading. ${link}`,
+      `${lead}${shortBit}: no price-change reading. ${link}`,
+      `${lead}${tinyBit}: no price-change reading. ${link}`,
+    ];
+    return cands.find((c) => c.length <= BRIEF_TEXT_MAX) ?? `${lead}${tinyBit}. ${link}`.slice(0, BRIEF_TEXT_MAX);
+  }
+  const venue = VENUE_LABEL[big.source] ?? big.source;
+  const word = moveWord(big);
+  const from = fmtPrice(big.from);
+  const to = fmtPrice(big.to);
+  const pct = big.pct === null || big.pct === undefined ? '' : ` (${big.pct > 0 ? '+' : ''}${pct1(big.pct)})`;
+  const moveFull = `${lead}${venue} ${dominantVerb(word)} ${big.slug} ${big.field} ${from} -> ${to}${pct} per 1M, on a row present in both days.`;
+  const moveShort = `${lead}${venue} ${dominantVerb(word)} ${big.slug} ${from} -> ${to} on a row in both days.`;
+  const moveTiny = `${lead}${venue} ${dominantVerb(word)} ${big.slug} ${from} -> ${to}.`;
+  const tailFull = `${bit}: the day total is not reported.`;
+  const tailShort = `${shortBit}: day total not reported.`;
+  const tailTiny = `${tinyBit}: day total not reported.`;
+  const cands = [
+    `${moveFull} ${tailFull} ${link}`,
+    `${moveFull} ${tailShort} ${link}`,
+    `${moveShort} ${tailShort} ${link}`,
+    `${moveShort} ${tailTiny} ${link}`,
+    `${moveTiny} ${tailTiny} ${link}`,
+    `${moveTiny} ${tinyBit}. ${link}`,
+  ];
+  return cands.find((c) => c.length <= BRIEF_TEXT_MAX) ?? `${moveTiny} ${link}`.slice(0, BRIEF_TEXT_MAX);
 }
 
 const VENUE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', surplus: 'Surplus' };
@@ -533,6 +646,35 @@ export function checkTextAgainstBrief(brief, text) {
   // the headline and the text the brief itself built are the two shapes a post can take
   const allowed = new Set([brief.headline, brief.text].filter(Boolean));
   if (allowed.has(s)) return { ok: true, problems: [] };
+  // v16 (gohort's rule): a low-coverage brief may name a row-backed move — one whose row is in
+  // both stored days — but no day total and no gap, because those are the aggregate the overlap
+  // gates. A direction word is accepted only when the diff has that move on a row present in both
+  // days; a total ("N price changes") or a gap claim is refused outright.
+  if (brief.low_coverage === true) {
+    // the one move a low-coverage day may name: the biggest row-backed change (its row is in both
+    // stored days, so its old and new price are two stored values on the same row)
+    const big = brief.biggest ?? null;
+    const bigDir = big ? (moveDirection(big.from, big.to)?.direction ?? big.direction ?? big.word ?? null) : null;
+    const bigWord = big ? (moveDirection(big.from, big.to)?.word ?? big.word ?? null) : null;
+    const slugs = [...new Set((brief.directions_from ?? []).map((d) => d.slug).filter(Boolean))];
+    const named = namedModels(s, slugs);
+    for (const slug of named) {
+      if (!big || slug !== big.slug) problems.push(`the text names ${slug}, which is not the row-backed move this low-coverage day carries`);
+    }
+    for (const m of s.matchAll(/\b(cut|cutting|raised|halved|doubled)\b/gi)) {
+      const w = m[1].toLowerCase();
+      const d = WORD_TO_DIRECTION[w];
+      const okWord = !big ? false
+        : d === 'cut' ? (bigWord === 'cut' || bigDir === 'cut' || bigDir === 'halved')
+          : d === 'raised' ? (bigWord === 'raised' || bigDir === 'raised' || bigDir === 'doubled')
+            : bigDir === d;
+      if (!okWord) problems.push(`the text says "${m[1]}" but the day is low-coverage and no move on a row present in both days goes that way`);
+      else if (!s.includes(big.slug)) problems.push(`the text says "${m[1]}" without naming the row-backed move (${big.slug}) it was read from`);
+    }
+    if (/\bgaps?\b/i.test(s)) problems.push('the text states a gap but the day is low-coverage: no gap is backed by the diff');
+    if (/\b\d+\s+price\s+changes?\b/i.test(s)) problems.push('the text states a day total but the day is low-coverage: the total is not backed by the diff');
+    return { ok: problems.length === 0, problems };
+  }
   for (const m of s.matchAll(/\b(cut|cutting|raised|halved|doubled)\b/gi)) {
     const w = m[1].toLowerCase();
     const d = WORD_TO_DIRECTION[w];

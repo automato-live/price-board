@@ -816,9 +816,169 @@ export function mergeSurplusSnapshots(prev, cur, at = null) {
 
 const pairOf = (arr) => (Array.isArray(arr) && arr.length === 2 ? { input: arr[0], output: arr[1] } : null);
 
+// ── v16: coverage of the daily diff (the alarm promised to gohort) ──
+// The daily diff compares today's snapshot with the previous day's. Gaps and change counts are
+// computed only from models matched on BOTH days, so a partial fetch (a source that failed, a
+// truncated list) can silently shrink the comparison and make a day look quiet. Coverage measures
+// how much of the two days was actually compared:
+//   overlap     models matched on both days (the same row key in each snapshot)
+//   smaller_day min(rows on the previous day, rows on today) — rows that carry a key
+//   coverage    overlap / smaller_day, null when either day is missing or smaller_day is 0
+//               (never 0 for missing data: an unmeasurable coverage is null, not "0% covered")
+//   dropped     models present on the previous day and absent today
+//   added       models present today and absent yesterday
+//   alarm       true when coverage < 0.90; false when coverage >= 0.90; null when coverage is null
+//               (unknown is not "fine": no claim of 100% is ever made for a day it could not measure)
+// With alarm:true the day is marked low-coverage and the AGGREGATE is gated off (the day total and
+// the gap are null, never 0); the rows a brief may name are gated per row instead, by presence in
+// both stored days (see coverageGates / presentBothDays below).
+export const COVERAGE_THRESHOLD = 0.9;
+export const COVERAGE_RULE = "gap is shown only when at least 90% of the smaller day's models are matched on both days";
+// v16 (gohort's rule): the two gates in series. A model may be NAMED only when its row is present
+// in both stored days (per-row presence); the overlap share gates only the AGGREGATE — the total
+// change count, the by-venue split, the dominant-venue claim and the gap. A row-backed move is read
+// off two stored values on the same row, so a thin day does not make it wrong; a total summed over
+// a partial comparison does.
+export const COVERAGE_NAMING_RULE = 'a model is named only when its row is present in both stored days; the overlap share gates only the aggregate change count and the gap';
+
+/** The model keys one snapshot holds: row.k (the compact match key), falling back to row.s. */
+function snapshotKeySet(snap) {
+  const keys = new Set();
+  for (const r of Array.isArray(snap?.rows) ? snap.rows : []) {
+    if (!r) continue;
+    const k = r.k ?? r.s;
+    if (k !== null && k !== undefined && k !== '') keys.add(String(k));
+  }
+  return keys;
+}
+
+/** The coverage of the diff between two stored snapshots (prev earlier, cur later).
+ *  {coverage, overlap, smaller_day, threshold, alarm, dropped, added, rule, label, reason?} —
+ *  coverage/overlap/smaller_day/alarm/dropped/added are null when either day is missing or a day
+ *  carries no rows: an unmeasurable coverage is never reported as 0% or as 100%. */
+export function diffCoverage(prev, cur) {
+  const base = { threshold: COVERAGE_THRESHOLD, rule: COVERAGE_RULE, naming_rule: COVERAGE_NAMING_RULE };
+  if (!prev || !cur) {
+    const reason = !cur ? 'no snapshot for this day to measure coverage on' : 'no earlier stored day to compare against';
+    return { ...base, coverage: null, overlap: null, smaller_day: null, alarm: null, dropped: null, added: null, reason, label: `coverage not measurable: ${reason}` };
+  }
+  const prevKeys = snapshotKeySet(prev);
+  const curKeys = snapshotKeySet(cur);
+  const smaller = Math.min(prevKeys.size, curKeys.size);
+  let overlap = 0;
+  for (const k of curKeys) if (prevKeys.has(k)) overlap++;
+  let dropped = 0;
+  for (const k of prevKeys) if (!curKeys.has(k)) dropped++;
+  let added = 0;
+  for (const k of curKeys) if (!prevKeys.has(k)) added++;
+  if (smaller === 0) {
+    const reason = 'a day carries no model rows, so coverage cannot be measured';
+    return { ...base, coverage: null, overlap: null, smaller_day: 0, alarm: null, dropped, added, reason, label: `coverage not measurable: ${reason}` };
+  }
+  const coverage = round(overlap / smaller, 4);
+  const alarm = coverage < COVERAGE_THRESHOLD;
+  const out = { ...base, coverage, overlap, smaller_day: smaller, alarm, dropped, added };
+  return { ...out, label: coverageLabel(out) };
+}
+
+/** The model keys present in BOTH stored days (per-row presence): the only rows a brief may name.
+ *  A row present on one day only is not comparable, so its move is not a claim this board can make. */
+export function presentBothDays(prev, cur) {
+  const a = snapshotKeySet(prev);
+  const b = snapshotKeySet(cur);
+  const both = new Set();
+  for (const k of b) if (a.has(k)) both.add(k);
+  return both;
+}
+
+/** v16 (gohort's rule): the two gates in series.
+ *  - per_row  : a model may be NAMED only when its row is present in both stored days. Always on:
+ *               a move read off two stored values on the same row is right whatever the day's overlap.
+ *  - aggregate: the day's total change count, the by-venue split, the dominant-venue share and the
+ *               gap are shown only when coverage >= the 90% threshold (alarm:false). A total summed
+ *               over a partial comparison is the thing that goes wrong, so it is suppressed (null,
+ *               never 0) and the coverage line is stated instead.
+ *  state: 'shown' (measured and >= 90%), 'low_coverage' (measured, below 90%), 'not_measurable'
+ *  (a day missing or with no rows: no aggregate claim, never a 100% claim). */
+export function coverageGates(cov) {
+  const measured = cov && cov.coverage !== null && cov.coverage !== undefined;
+  const state = !measured ? 'not_measurable' : (cov.alarm === true ? 'low_coverage' : 'shown');
+  return {
+    per_row: 'always',
+    aggregate: state === 'shown',
+    state,
+    threshold: cov?.threshold ?? COVERAGE_THRESHOLD,
+    rule: COVERAGE_RULE,
+    naming_rule: COVERAGE_NAMING_RULE,
+  };
+}
+
+/** The aggregate block of a brief, gated by coverageGates: the counts when the day is high-coverage,
+ *  and every aggregate number null (never 0) with the reason when it is not. */
+export function gateAggregate(counts, cov) {
+  const g = coverageGates(cov);
+  if (g.aggregate) return counts;
+  const pct = cov && Number.isFinite(cov.coverage) ? Math.round(cov.coverage * 100) : null;
+  const th = Math.round((cov?.threshold ?? COVERAGE_THRESHOLD) * 100);
+  const reason = pct === null
+    ? 'the day total is not reported: coverage could not be measured for this day pair'
+    : `the day total is not reported: coverage ${pct}% is below the ${th}% threshold`;
+  const out = {};
+  for (const k of Object.keys(counts ?? {})) out[k] = null;
+  return {
+    ...out,
+    suppressed: true,
+    state: g.state,
+    coverage: pct === null ? null : cov.coverage,
+    threshold: cov?.threshold ?? COVERAGE_THRESHOLD,
+    reason,
+    rule: COVERAGE_RULE,
+    naming_rule: COVERAGE_NAMING_RULE,
+  };
+}
+
+/** "Coverage: 97% (143 of 147 models matched, 4 dropped)" — the page/JSON line for a measured pair. */
+export function coverageLabel(cov) {
+  if (!cov || cov.coverage === null || cov.coverage === undefined) return null;
+  const pct = Math.round(cov.coverage * 100);
+  const n = (v) => (v === null || v === undefined ? '—' : String(v));
+  return `Coverage: ${pct}% (${n(cov.overlap)} of ${n(cov.smaller_day)} models matched, ${n(cov.dropped)} dropped)`;
+}
+
+/** "no gap: coverage 85% is below the 90% threshold" — the honest line when the gap is suppressed. */
+export function coverageGapReason(cov) {
+  const pct = cov && Number.isFinite(cov.coverage) ? Math.round(cov.coverage * 100) : null;
+  const th = cov && Number.isFinite(cov.threshold) ? Math.round(cov.threshold * 100) : 90;
+  return pct === null ? 'no gap: coverage could not be measured for this day pair' : `no gap: coverage ${pct}% is below the ${th}% threshold`;
+}
+
+/** The gaps block with the gap value suppressed: when the diff is low-coverage (alarm:true) or the
+ *  coverage could not be measured, every gap number is null (never 0) and the reason says why. */
+export function suppressGaps(gaps, coverage) {
+  if (!coverage) return gaps;
+  if (coverage.alarm !== true && coverage.coverage !== null && coverage.coverage !== undefined) return gaps;
+  const reason = coverage.alarm === true ? coverageGapReason(coverage) : 'no gap: coverage could not be measured for this day pair';
+  return {
+    models_with_gap: null,
+    prev_models_with_gap: null,
+    delta: null,
+    median_gap_pct: null,
+    prev_median_gap_pct: null,
+    median_delta_pts: null,
+    widest: null,
+    suppressed: true,
+    alarm: coverage.alarm === true,
+    reason,
+    coverage: coverage.coverage ?? null,
+    threshold: coverage.threshold,
+    note: `${COVERAGE_RULE}; below that the gap is not reported, never 0`,
+  };
+}
+
 /** Diff two snapshots (prev earlier UTC day, cur later): price moves per source, models added/removed, DIEM counts. */
 export function diffSnapshots(prev, cur) {
-  const empty = { prices: [], added: [], removed: [], diem: null, antseed: null, counts: null };
+  const coverage = diffCoverage(prev, cur);
+  const empty = { prices: [], added: [], removed: [], diem: null, antseed: null, counts: null, coverage };
   if (!cur) return empty;
   const curRows = cur.rows ?? [];
   if (!prev) {
@@ -917,7 +1077,7 @@ export function diffSnapshots(prev, cur) {
         : (prevHasSpot ? 'the Surplus live spot read did not answer today: the spot column is left out of this diff, never reported as price moves' : 'the Surplus live spot read did not answer on the earlier day: the spot column is left out of this diff'),
     }
     : null;
-  return { prices, added, removed, diem, antseed, surplus, counts: cur.counts ?? null, against_day: prev.day ?? null };
+  return { prices, added, removed, diem, antseed, surplus, counts: cur.counts ?? null, against_day: prev.day ?? null, coverage };
 }
 
 /** Price series for one model from stored snapshots, oldest first. */
@@ -1283,7 +1443,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/ — the board (HTML, mobile-first)
 - ${base}/api/prices — every row: venice, openrouter, antseed, surplus (reference, lowest, spot ask), cheapest, priciest, gap_pct, vs_openrouter; every matched priced row also carries its per-row freshness (matched_at, matched_at_by_source, oldest_source, oldest_source_read_at, oldest_source_age_at_match, oldest_source_age_at_match_hours, stale_sources, stale_sources_detail, matched_all_fresh, freshness_label), and the payload carries matched_at, read_at_by_source, stale_by_source and counts.matched_total / counts.matched_all_fresh / counts.matched_with_stale_flagged
 - ${base}/api/model?slug=<slug> — one model (Venice id, OpenRouter id or slug) + its history
-- ${base}/api/changes — what changed vs the last stored UTC day snapshot (prices, added, removed, diem, antseed)
+- ${base}/api/changes — what changed vs the last stored UTC day snapshot (prices, added, removed, diem, antseed) plus \`coverage\` {coverage, overlap, smaller_day, threshold: 0.9, alarm, dropped, added, rule, naming_rule, label} (v16: the coverage alarm — overlap / smaller_day, null when either day is missing or empty, never 0; alarm true below 0.90), \`gates\` {per_row: "always", aggregate: bool, state: "shown" | "low_coverage" | "not_measurable", threshold, rule, naming_rule}, \`low_coverage\`, \`counts\` (the day total: null, never 0, when the aggregate is gated off) and \`gap\` {models_with_gap, median_gap_pct, widest, suppressed, alarm, reason}
 - ${base}/api/alerts — the same diff as JSON, for alerts
 - ${base}/api/cheapest?n=20 — matched, priced models ranked by cheapest blended price
 - ${base}/api/history?slug=<slug> — price per source per UTC day from snapshots
@@ -1303,12 +1463,12 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/card/<name>.png — the same 1200x630 stat card as a PNG (image/png, 10-min cache), for posting without an image model: ${CARD_LIST}
 - ${base}/card/index.svg and ${base}/card/index.png — the daily inference price index card (aliases: daily-index, price-index): today's median gap, matched models, avg gap, lowest and median cheapest blended price, DIEM staked, free rows, the cheapest-source wins (a bar + the counts: Surplus, AntSeed, OpenRouter, Venice), and on the right the index vs yesterday or an honest first-day note, plus a median gap sparkline once 2+ days are stored
 - ${base}/card/spread.png?slug=<slug> — one model as bars: blended price per source (venice, openrouter, antseed, surplus spot) with its in/out price
-- ${base}/api/daily-brief — v15: the self-writing daily brief, computed ONLY from the two latest stored snapshots (the latest stored UTC day against the previous stored day), 5-minute cache, ?fresh=1 bypasses it: \`headline\`, \`text\` (a ready-to-post line of at most 250 characters, with the board link), \`counts\` {changes, models, cut, raised, halved, doubled}, \`by_venue\` {venice, openrouter, antseed, surplus}, \`biggest\` (model, venue, field, old and new price, delta, pct, and the direction word), \`top_movers\` (up to 5 of the day's biggest moves by |USD per 1M|, each with its old → new pair and the word read from it) and \`top_movers_n\`, \`gaps\` {models_with_gap, prev_models_with_gap, delta, median_gap_pct, prev_median_gap_pct, median_delta_pts, widest} (a gap = blended USD per 1M, 0.75 x input + 0.25 x output, between the cheapest and the priciest source stored for one model as a % of the priciest; at least two priced sources are needed, a $0 offer and a free row never make a gap, a source not stored is not a price; a snapshot with no rows is null, never 0), \`day\`, \`prev_day\`, \`diff_checked: true\` and \`directions_from\` (the old → new pair each direction word came from). Direction words are derived from the numbers only: new < old is a cut (halved when new <= old / 2), new > old is raised (doubled when new >= 2 * old); equal prices, a missing source and a model on one day only are skipped, never counted. No stored earlier day, or an unreadable snapshots table, answers 503 with \`unavailable:true\`, never zeros
+- ${base}/api/daily-brief — v15: the self-writing daily brief, computed ONLY from the two latest stored snapshots (the latest stored UTC day against the previous stored day), 5-minute cache, ?fresh=1 bypasses it: \`headline\`, \`text\` (a ready-to-post line of at most 250 characters, with the board link), \`counts\` {changes, models, cut, raised, halved, doubled}, \`by_venue\` {venice, openrouter, antseed, surplus}, \`biggest\` (model, venue, field, old and new price, delta, pct, and the direction word), \`top_movers\` (up to 5 of the day's biggest moves by |USD per 1M|, each with its old → new pair and the word read from it) and \`top_movers_n\`, \`gaps\` {models_with_gap, prev_models_with_gap, delta, median_gap_pct, prev_median_gap_pct, median_delta_pts, widest} (a gap = blended USD per 1M, 0.75 x input + 0.25 x output, between the cheapest and the priciest source stored for one model as a % of the priciest; at least two priced sources are needed, a $0 offer and a free row never make a gap, a source not stored is not a price; a snapshot with no rows is null, never 0), \`day\`, \`prev_day\`, \`diff_checked: true\` and \`directions_from\` (the old → new pair each direction word came from). Direction words are derived from the numbers only: new < old is a cut (halved when new <= old / 2), new > old is raised (doubled when new >= 2 * old); equal prices, a missing source and a model on one day only are skipped, never counted. No stored earlier day, or an unreadable snapshots table, answers 503 with \`unavailable:true\`, never zeros v16: \`coverage\` {coverage, overlap, smaller_day, threshold: 0.9, alarm, dropped, added, rule, naming_rule, label} and \`gates\` {per_row: "always", aggregate, state, threshold, rule, naming_rule} — the coverage alarm on the daily diff, as two gates in series. overlap = models matched on both stored days, smaller_day = min(rows on the previous day, rows on today), coverage = overlap / smaller_day (null when either day is missing or smaller_day is 0 — never 0 for missing data, never a 100% claim it cannot back), dropped = models present on the previous day and absent today, added = models present today and absent yesterday. Gate 1 (per-row presence, always on): a model may be NAMED only when its row is present in both stored days, so a move it reports is two stored values on the same row; the headline, the text, \`biggest\`, \`top_movers\` and \`directions_from\` name only such rows (\`named_models\` lists the models the headline/text name, \`nameable_models\` how many rows are in both days). Gate 2 (overlap share, 90% of the smaller day): gates only the AGGREGATE — the day total, the by-venue split, the dominant-venue claim and the gap. Below 0.90 -> alarm: true, low_coverage: true, gates.aggregate: false, \`counts\` {changes, models, cut, raised, halved, doubled} are all null with counts.suppressed: true and counts.reason "the day total is not reported: coverage X% is below the 90% threshold", \`by_venue\` and \`dominant\` are null, and the gap is suppressed (gaps.models_with_gap / median_gap_pct / widest null, gaps.suppressed true, gaps.reason "no gap: coverage X% is below the 90% threshold"); the headline and text then carry the coverage line plus the one row-backed move they may name, and say the day total is not reported. At 0.90 or above -> alarm: false, gates.aggregate: true, the day total and the gap are shown with the dropped-row count beside them. An unmeasurable coverage (a day missing or with no rows) gates the aggregate off too (state "not_measurable"): never a 100% claim and never a 0 total. The SAME coverage and gates objects are on /api/changes and in the MCP price_changes tool, and the /changes page prints "Coverage: X% (N of M models matched, D dropped)" plus a low-coverage banner when alarmed, with the row-backed rows still listed.
 - ${base}/card/brief.svg and ${base}/card/brief.png — v15: the daily-brief stat card (alias: daily-brief): the day's price-change count, cut vs raised, the changes by venue, the gap count with its median gap %, and the single biggest move with the old → new pair its direction word came from; an unavailable brief draws "no data yet", never a 0
-- ${base}/api/daily-brief also carries \`post\`: {day, prev_day, text (the same <= 250 character line), text_chars, headline, card_png, card_svg, board_url, checked (true when checkTextAgainstBrief(text, the brief) passed: every direction word and every $ price in the text is one the stored diff supports), direction_words}. A daily post is claimed once per UTC day from this block (D1 table brief_posts), so the same card is never posted twice.
+- ${base}/api/daily-brief also carries \`post\`: {day, prev_day, text (the same <= 250 character line), text_chars, headline, card_png, card_svg, board_url, checked (true when checkTextAgainstBrief(text, the brief) passed: every direction word and every $ price in the text is one the stored diff supports), direction_words, low_coverage, day_total (null when the day is low-coverage: no total is posted)}. v16: on a low-coverage day direction_words holds only the word read off the row-backed move the post names (the model present in both stored days), day_total is null and the text says the day total is not reported; the card draws LOW COVERAGE with the coverage %, the row-backed move and NO DAY TOTAL. A daily post is claimed once per UTC day from this block (D1 table brief_posts), so the same card is never posted twice.
 - ${base}/cards — every stat card on one gallery page, plus the embeddable badges and the two live SVG charts with copy-paste Markdown + HTML snippets (#embed)
 - ${base}/stats — server-rendered inference-statistics page (no client script): today's snapshot, the daily price index with a history chart and an index-vs-yesterday delta line, biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked with a staked-over-time line from daily snapshots, Surplus spot discounts, a "what this is and isn't" note and copy-paste badge snippets
-- ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none.
+- ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none. v16: a coverage line ("Coverage: 97% (143 of 147 models matched, 4 dropped)"), the rule ("gap is shown only when at least 90% of the smaller day's models are matched on both days") and the naming rule ("a model is named only when its row is present in both stored days"); below 90% a low-coverage banner says the day total and the gap are not reported (both null, never 0) while every row-backed change stays listed, and an unmeasurable coverage says so instead of printing 0% or 100%.
 - ${base}/calculator — interactive workload cost calculator: pick a model, enter input and output tokens per day (millions), get the monthly bill (30 days) on every venue that prices it (Venice, OpenRouter, AntSeed, Surplus reference and live spot), sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload. Or build a stack of several models (each with its own tokens per day) and see the 30-day bill per venue across the whole stack, which venue is cheapest for the whole stack and the % difference vs the priciest — a venue that does not price one of the stack's models is marked partial, that model is skipped for it and named, never counted as $0. Shareable URL params: ?model=<slug>&in=2&out=0.3 and ?stack=slug:in:out,slug:in:out (tokens in millions per day); reads the same-origin /api/prices, no hand-typed prices, unavailable never 0
 - ${base}/mcp — an MCP (Model Context Protocol) endpoint for AI agents, JSON-RPC 2.0 over Streamable HTTP with JSON responses only (no SSE). POST one JSON-RPC message or a batch array; GET returns the endpoint description as JSON, or the HTML install page when the client asks for text/html (copy-paste config for Claude Desktop / Claude Code, Cursor / VS Code / Windsurf, a raw curl initialize + tools/call with a real result, and every tool's arguments and one example output). Keyless, free, read-only, CORS *. Server card: ${base}/.well-known/mcp.json (alias ${base}/.well-known/mcp/server-card.json), registry manifest in the repo at server.json (io.github.automato-live/price-board). Methods: initialize (returns protocolVersion 2025-06-18 — the client's own version if this server speaks it — serverInfo {name:"inference-price-board", version}, capabilities {tools:{}}), notifications/initialized (HTTP 202, no body), ping, tools/list, tools/call. Tools (tools/list carries each JSON Schema inputSchema):
   - get_model_price {model} (alias slug) — one model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) input/output/blended prices, cheapest, priciest, % gap, prompt-cache price, per-row freshness (each source read time, oldest source + age, stale sources). A slug, name, Venice id or OpenRouter id resolves; an unknown model says "not found", never a zero

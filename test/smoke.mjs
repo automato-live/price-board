@@ -1136,6 +1136,114 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   console.log(`v15 daily brief: ${b.day} vs ${b.prev_day}, ${b.counts.changes} changes / ${b.counts.models} models (cut ${b.counts.cut}, raised ${b.counts.raised}, halved ${b.counts.halved}, doubled ${b.counts.doubled}); biggest ${b.biggest.slug} ${b.biggest.source} ${b.biggest.from} -> ${b.biggest.to} = ${b.biggest.word}; text ${b.text.length} chars: "${b.text}"; /card/brief.svg ${briefSvg.text.length}b, /card/brief.png ${briefPng.length}b, empty brief card -> no data yet, empty DB -> 503 unavailable`);
 }
 
+// ── v16: the coverage alarm on the daily diff (overlap < 90% of the smaller day: no gap) ──
+{
+  // the brief and /api/changes expose the SAME coverage object for the same two stored days
+  const briefCov = await call('/api/daily-brief?fresh=1');
+  const changesCov = await call('/api/changes');
+  assert.equal(briefCov.res.status, 200);
+  assert.equal(changesCov.res.status, 200);
+  assert.ok(briefCov.body.coverage, 'the brief carries a coverage object');
+  assert.deepEqual(briefCov.body.coverage, changesCov.body.coverage, 'the same coverage object on both routes');
+  const cov = briefCov.body.coverage;
+  for (const k of ['coverage', 'overlap', 'smaller_day', 'threshold', 'alarm', 'dropped', 'added', 'naming_rule']) {
+    assert.ok(k in cov, `the coverage object carries ${k}`);
+  }
+  assert.equal(cov.threshold, 0.9, 'the threshold is 90%');
+  assert.ok(cov.rule.includes('at least 90%'), 'the rule is stated in text');
+  assert.ok(cov.naming_rule.includes('present in both stored days'), 'the naming rule is stated in text');
+  assert.ok(Number.isFinite(cov.coverage) && cov.coverage >= 0.9, `the stored pair is a normal day: ${cov.coverage}`);
+  assert.equal(cov.alarm, false, 'a normal pair is not alarmed');
+  assert.ok(Number.isInteger(cov.dropped) && Number.isInteger(cov.added));
+  // v16 (gohort's rule): both routes carry the gates, and a normal day has the aggregate shown
+  for (const body of [briefCov.body, changesCov.body]) {
+    assert.equal(body.gates.per_row, 'always', 'per-row naming is always on');
+    assert.equal(body.gates.aggregate, true, 'the aggregate is shown at or above 90%');
+    assert.equal(body.gates.state, 'shown');
+    assert.equal(body.gates.naming_rule, cov.naming_rule, 'the gates carry the naming rule');
+  }
+  // the per-row gate: the headline names only a model present in both stored days
+  const nameable = briefCov.body.nameable_models;
+  assert.ok(Number.isInteger(nameable) && nameable >= 1, `nameable models counted: ${nameable}`);
+  for (const slug of briefCov.body.named_models ?? []) {
+    assert.ok((briefCov.body.directions_from ?? []).some((d) => d.slug === slug), `a named model ${slug} is a row-backed change`);
+  }
+  // the /changes page prints the coverage line and states the rule
+  const chp16 = await call('/changes');
+  assert.ok(chp16.text.includes('id="coverage"'), '/changes has the coverage line');
+  assert.ok(chp16.text.includes(`Coverage: ${Math.round(cov.coverage * 100)}% (${cov.overlap} of ${cov.smaller_day} models matched, ${cov.dropped} dropped)`), '/changes prints the coverage numbers');
+  assert.ok(chp16.text.includes('Gap is shown only when at least 90% of the smaller day'), '/changes states the rule');
+  assert.ok(!chp16.text.includes('id="low-coverage"'), 'no alarm banner on a normal day');
+  // a low-coverage pair (85% of the smaller day): alarm true, gap null on both routes and the page
+  const lowDb = fakeD1();
+  const lowEnv = { DB: lowDb };
+  const lowToday = today;
+  const lowYday = yday;
+  const mkRows = (n, extra = 0, fresh = 0, price = 1) => [
+    ...Array.from({ length: n }, (_, i) => ({ k: `m${i}`, s: `m-${i}`, v: [price, price * 2], o: [4, 8], a: null, x: null, f: 0 })),
+    ...Array.from({ length: extra }, (_, i) => ({ k: `old${i}`, s: `old-${i}`, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
+    ...Array.from({ length: fresh }, (_, i) => ({ k: `new${i}`, s: `new-${i}`, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
+  ];
+  lowDb.rows.set(lowYday, { day: lowYday, json: JSON.stringify({ day: lowYday, fetched_at: `${lowYday}T05:00:00.000Z`, rows: mkRows(85, 15, 0), diem: null, antseed: null, surplus: null }), created_at: `${lowYday}T05:00:00.000Z` });
+  lowDb.rows.set(lowToday, { day: lowToday, json: JSON.stringify({ day: lowToday, fetched_at: `${lowToday}T05:00:00.000Z`, rows: mkRows(85, 0, 15, 0.5), diem: null, antseed: null, surplus: null }), created_at: `${lowToday}T05:00:00.000Z` });
+  const w16 = (await import(`../worker/index.js?smoke=v16`)).default;
+  const lowBrief = await (await w16.fetch(new Request('https://app-price-board.example/api/daily-brief?fresh=1'), lowEnv, {})).json();
+  const lowChanges = await (await w16.fetch(new Request('https://app-price-board.example/api/changes'), lowEnv, {})).json();
+  assert.deepEqual(lowBrief.coverage, lowChanges.coverage, 'the same coverage object on both routes (low)');
+  assert.equal(lowBrief.coverage.coverage, 0.85);
+  assert.equal(lowBrief.coverage.alarm, true);
+  assert.equal(lowBrief.coverage.overlap, 85);
+  assert.equal(lowBrief.coverage.smaller_day, 100);
+  assert.equal(lowBrief.coverage.dropped, 15);
+  assert.equal(lowBrief.coverage.added, 15);
+  assert.equal(lowBrief.gaps.models_with_gap, null, 'the gap is suppressed on a low-coverage day: null, never 0');
+  assert.equal(lowBrief.gaps.suppressed, true);
+  assert.equal(lowBrief.gaps.reason, 'no gap: coverage 85% is below the 90% threshold');
+  assert.equal(lowChanges.gap.models_with_gap, null);
+  assert.equal(lowChanges.gap.suppressed, true);
+  assert.equal(lowBrief.low_coverage, true);
+  // v16 (gohort's rule): two gates in series — per-row presence always decides naming, the overlap
+  // share gates only the aggregate (the day total, the by-venue split, the gap)
+  for (const body of [lowBrief, lowChanges]) {
+    assert.equal(body.gates.per_row, 'always', 'per-row naming is always on');
+    assert.equal(body.gates.aggregate, false, 'the aggregate is gated off below 90%');
+    assert.equal(body.gates.state, 'low_coverage');
+    assert.ok(body.gates.naming_rule.includes('present in both stored days'), 'the naming rule rides on the payload');
+  }
+  assert.equal(lowBrief.counts.changes, null, 'the day total is null, never 0');
+  assert.equal(lowBrief.counts.suppressed, true);
+  assert.equal(lowChanges.counts.changes, null, 'the day total is null on /api/changes too');
+  assert.equal(lowBrief.by_venue, null, 'no by-venue split on a low-coverage day');
+  assert.deepEqual(lowBrief.named_models, ['m-0'], 'the one row-backed model is named, and only it');
+  assert.ok(lowBrief.text.includes('85%'), lowBrief.text);
+  assert.ok(lowBrief.text.includes('m-0'), `the row-backed move is named: ${lowBrief.text}`);
+  assert.ok(lowBrief.headline.includes('m-0'), lowBrief.headline);
+  assert.equal(/\b\d+ price changes?\b/i.test(`${lowBrief.text} ${lowBrief.headline}`), false, 'no day total claimed');
+  assert.equal(/\bgaps?\b/i.test(`${lowBrief.text} ${lowBrief.headline}`), false, 'no gap claimed');
+  assert.ok(/not reported/i.test(lowBrief.text), 'and says the day total is not reported');
+  assert.deepEqual(lowBrief.post.direction_words, ['halved'], 'only the row-backed word may be posted');
+  assert.equal(lowBrief.post.day_total, null, 'no day total is posted');
+  const lowPage = await (await w16.fetch(new Request('https://app-price-board.example/changes'), lowEnv, {})).text();
+  assert.ok(lowPage.includes('id="low-coverage"'), 'the /changes page shows the low-coverage banner');
+  assert.ok(lowPage.includes('Coverage: 85% (85 of 100 models matched, 15 dropped)'), 'and the coverage line');
+  assert.ok(lowPage.includes('no gap: coverage 85% is below the 90% threshold'), 'and names the suppressed gap');
+  assert.ok(lowPage.includes('day total not reported'), 'and that the day total is not reported');
+  assert.ok(lowPage.includes('id="changes-table"'), 'the row-backed moves stay listed');
+  assert.ok(lowPage.includes('not reported'), 'the per-source counts say not reported, never 0');
+  assert.ok(!/Gap: \d/.test(lowPage), 'no gap count printed on a low-coverage day');
+  // an empty DB: the coverage is null (never 0%, never 100%) and there is no alarm claim
+  const w16b = (await import(`../worker/index.js?smoke=v16b`)).default;
+  const emptyPage = await (await w16b.fetch(new Request('https://app-price-board.example/changes'), { DB: fakeD1() }, {})).text();
+  assert.ok(emptyPage.includes('Coverage: not measurable'), 'an unmeasurable coverage says so');
+  assert.ok(!/Coverage: 100%/.test(emptyPage), 'never a 100% claim it cannot back');
+  // the coverage rule and the naming rule are in llms.txt
+  const ll16 = await call('/llms.txt');
+  assert.ok(ll16.text.includes('coverage'), 'llms.txt documents the coverage alarm');
+  assert.ok(ll16.text.includes('90%'), 'and the threshold');
+  assert.ok(ll16.text.includes('present in both stored days'), 'and the per-row naming rule');
+  console.log(`v16 coverage: ${cov.overlap} of ${cov.smaller_day} matched (${Math.round(cov.coverage * 100)}%, alarm ${cov.alarm}, dropped ${cov.dropped}, added ${cov.added}), same object on /api/daily-brief and /api/changes; gates per_row always / aggregate ${lowBrief.gates.aggregate}; a low-coverage pair (85%) suppresses the day total and the gap (null, never 0) and names only the row-backed move m-0; empty DB -> coverage null, never 0% or 100%`);
+}
+
 const page = await call('/');
 console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);
 console.log(fails ? `\n${fails} route(s) failed` : '\nall routes answered');

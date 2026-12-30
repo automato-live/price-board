@@ -55,7 +55,7 @@ export const MCP_TOOLS = [
   {
     name: 'price_changes',
     description:
-      "One UTC day's price changes across every stored day snapshot: each changed price with slug, model name, source, field (input/output), the old and new USD per 1M, the % change and the direction (up/down), plus models added or removed, DIEM counts and the per-source compared/unavailable status. Optional date (YYYY-MM-DD) picks a stored day; default is today against the previous stored day. A day with nothing changed says \"no changes\"; a day with no stored snapshot says unavailable, with the days that are stored — never a fake zero.",
+      "One UTC day's price changes across every stored day snapshot: each changed price with slug, model name, source, field (input/output), the old and new USD per 1M, the % change and the direction (up/down), plus models added or removed, DIEM counts and the per-source compared/unavailable status. Every listed change is a row present in BOTH stored days (per-row presence), so its old and new price sit on the same row. Optional date (YYYY-MM-DD) picks a stored day; default is today against the previous stored day. Coverage alarm (two gates in series): `coverage` {coverage, overlap, smaller_day, threshold 0.9, alarm, dropped, added, rule, naming_rule, label} and `gates` {per_row: always, aggregate, state} — below 90% of the smaller day matched on both days the day total (`counts`, `changes_count`) and the gap are null, never 0, and gaps.suppressed is true, while the row-backed changes stay listed. A day with nothing changed says \"no changes\"; a day with no stored snapshot says unavailable, with the days that are stored — never a fake zero.",
     inputSchema: {
       type: 'object',
       properties: {

@@ -43,6 +43,7 @@ import {
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId, compactKey,
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
   annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
+  diffCoverage, suppressGaps, coverageLabel, coverageGapReason, COVERAGE_RULE, COVERAGE_THRESHOLD,
 } from './lib.js';
 import {
   MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
@@ -66,7 +67,7 @@ import {
   USAGE_WINDOW_DAYS, USAGE_CACHE_SECONDS,
   usageDayWindow, normalizePath, refererHost, uaClass, summarizeUsage,
 } from './usage.js';
-import { dailyBrief, checkTextAgainstBrief, BRIEF_CACHE_SECONDS, BRIEF_TEXT_MAX, BRIEF_BOARD_URL } from './brief.js';
+import { dailyBrief, checkTextAgainstBrief, moveDirection as moveDirectionOf, BRIEF_CACHE_SECONDS, BRIEF_TEXT_MAX, BRIEF_BOARD_URL } from './brief.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -878,13 +879,14 @@ async function loadDailyChanges(env, limit = 90) {
 
 /** The exact change count of one UTC day: that day's snapshot diffed against the last earlier stored
  *  snapshot (the same dayChanges() /changes, /api/changes and /feed.xml use). null when the day has
- *  no earlier day to compare against or no source was read on both days — unavailable, never 0. */
+ *  no earlier day to compare against, no source was read on both days, or the day is low-coverage
+ *  (v16: the day total is an aggregate gated by the 90% overlap share) — unavailable, never 0. */
 function dailyChangesRowFor(day, snaps, curSnap, rows = []) {
   const earlier = (snaps ?? []).filter((s) => s && s.day && s.day < day);
   const prev = earlier.length ? earlier[earlier.length - 1] : null;
   const view = dayChanges({ day, prev, cur: curSnap, rows });
   const anyCompared = Object.values(view.by_source ?? {}).some((s) => s.compared === true);
-  if (!prev || !anyCompared) return { day, changes: null, models: null, rose: null, cut: null, against_day: null };
+  if (!prev || !anyCompared || view.gates?.aggregate === false) return { day, changes: null, models: null, rose: null, cut: null, against_day: null };
   return {
     day,
     changes: view.counts.changes,
@@ -1439,7 +1441,13 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
       card_svg: `${base}/card/brief.svg`,
       board_url: base,
       checked: checkTextAgainstBrief(computed, computed.text).ok === true,
-      direction_words: [...new Set((computed.directions_from ?? []).map((d) => d.direction))],
+      // v16 (gohort's rule): on a low-coverage day the one direction word a post may carry is the
+      // one read off the row-backed move it names; the day total and the gap are never posted
+      direction_words: computed.low_coverage === true
+        ? [...new Set([computed.biggest ? (moveDirectionOf(computed.biggest.from, computed.biggest.to)?.direction ?? computed.biggest.direction ?? null) : null].filter(Boolean))]
+        : [...new Set((computed.directions_from ?? []).map((d) => d.direction))],
+      day_total: computed.low_coverage === true ? null : (computed.counts?.changes ?? null),
+      low_coverage: computed.low_coverage === true,
     },
     snapshot_days: pair.days,
   };
@@ -1613,7 +1621,15 @@ async function mcpToolPriceChanges(args, env, board) {
       day: view.day,
       against_day: view.against_day,
       compared: view.compared === true,
-      changes_count: changes.length,
+      // v16: the same coverage object /api/changes and /api/daily-brief carry (diffCoverage on the
+      // same two snapshot days), and the gap it gates: below 90% matched, gap is suppressed (null)
+      coverage: view.coverage ?? null,
+      gates: view.gates ?? null,
+      low_coverage: view.low_coverage === true,
+      gap: view.gap ?? null,
+      // v16: the day total is an aggregate — null (never 0) on a low-coverage day; each row in
+      // `changes` is a model present in both stored days, so the rows stay listed
+      changes_count: view.counts?.changes ?? (view.gates?.aggregate === false ? null : changes.length),
       changes,
       counts: view.counts,
       by_source: view.by_source,
@@ -1859,6 +1875,11 @@ async function handleApi(req, env, url, boardIn) {
   }
   if (p === '/api/changes') {
     const { day, snaps, today, prev, diff } = await dayDiff(env, board);
+    // v16: the coverage alarm — the same object /api/daily-brief carries (diffCoverage on the same
+    // two snapshot days). Below 90% of the smaller day matched on both days: alarm true, the gap is
+    // suppressed (null, never 0), and no gap is reported.
+    const coverage = diff.coverage ?? null;
+    const view = dayChanges({ day, prev, cur: today ?? makeSnapshot(board, day), rows: board.rows });
     return json({
       fetched_at,
       source: { now: SOURCES, snapshots: 'D1 table snapshots' },
@@ -1866,6 +1887,11 @@ async function handleApi(req, env, url, boardIn) {
       against_day: prev?.day ?? null,
       snapshot_days: snaps.map((s) => s.day),
       today_stored: Boolean(today),
+      coverage,
+      gates: view.gates,
+      low_coverage: coverage?.alarm === true,
+      counts: view.counts,
+      gap: view.gap,
       changes: diff,
     });
   }

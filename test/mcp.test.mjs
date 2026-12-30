@@ -444,11 +444,15 @@ await test('v11: price_changes returns today vs the previous stored day, with di
     assert.ok(c.dir === 'up' || c.dir === 'down');
     assert.equal(typeof c.pct, 'number');
   }
-  // a stored day with no changes says "no changes"
+  // the first stored day has no earlier day to compare against: v16 gates the aggregate off, so
+  // the day total is null (never 0) and the gates say the coverage could not be measured
   const same = await callTool(worker, env, 'price_changes', { date: yday });
   assert.equal(same.result.isError, undefined);
   assert.equal(same.payload.day, yday);
-  assert.equal(same.payload.changes_count, 0);
+  assert.equal(same.payload.changes_count, null, 'no earlier day: the day total is null, never 0');
+  assert.equal(same.payload.gates.aggregate, false);
+  assert.equal(same.payload.gates.state, 'not_measurable');
+  assert.equal(same.payload.counts.changes, null);
   assert.ok(/no earlier stored day/i.test(same.payload.note ?? ''), 'first stored day has nothing to compare against');
   // an un-stored day is unavailable with the stored days, never a fake zero
   const none = await callTool(worker, env, 'price_changes', { date: '2020-01-01' });

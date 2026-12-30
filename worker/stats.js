@@ -4,9 +4,10 @@
 // served at /api/stats and the page. Pure functions, no network, no env.
 // Missing or failed reads are null (rendered as "—" or "unavailable"), never 0.
 
-import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots, ageSeconds, formatAge, staleAgeLabel } from './lib.js';
+import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots, ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE } from './lib.js';
+import { snapshotGaps } from './brief.js';
 
-export { ageSeconds, formatAge, staleAgeLabel };
+export { ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE };
 
 /** The headline matched count, split three ways (v9): matched_total (every matched priced row),
  *  matched_all_fresh (no source read used in the match is stale-flagged) and matched_with_stale_flagged
@@ -932,40 +933,84 @@ export function dayChanges({ day = null, prev = null, cur = null, rows = [] } = 
   const changes = priceChanges(diff, rows);
   const curPres = sourcePresence(cur);
   const prevPres = sourcePresence(prev);
+  // v16: the coverage alarm — the same object /api/daily-brief carries (both read diffCoverage on
+  // the same two snapshot days). Two gates in series: every entry in `changes` is row-backed (its
+  // model is present in both stored days), while the per-source counts, the day total and the gap
+  // are aggregates, gated by the 90% overlap share (null, never 0, below it).
+  const coverage = diff?.coverage ?? diffCoverage(prev, cur);
+  const gates = coverageGates(coverage);
+  const lowCoverage = coverage?.alarm === true;
   const bySource = {};
   for (const src of CHANGE_SOURCES) {
     const list = changes.filter((c) => c.source === src);
     // both days must hold the source for a count to mean anything
     const compared = Boolean(prevPres && curPres && prevPres[src] === true && curPres[src] === true);
+    const counted = compared && gates.aggregate;
     bySource[src] = {
-      changes: compared ? list.length : null,
+      changes: counted ? list.length : null,
       compared,
-      unavailable: compared ? null : 'not compared: the source had no prices on both days',
+      unavailable: !compared ? 'not compared: the source had no prices on both days'
+        : (!gates.aggregate ? 'not reported: low coverage for this day pair' : null),
     };
   }
   const changedModels = new Set(changes.map((c) => c.slug));
   const rose = changes.filter((c) => c.move === 'rose').length;
   const cut = changes.filter((c) => c.move === 'cut').length;
   const anyCompared = Object.values(bySource).some((s) => s.compared);
+  const rawGaps = cur && prev ? snapshotGaps(cur) : { unavailable: true, reason: !cur ? 'no snapshot is stored for this day' : 'no earlier stored day to compare against' };
+  const gapMeasured = !rawGaps.unavailable && rawGaps.models_with_gap !== null && rawGaps.models_with_gap !== undefined;
+  const gapSuppressed = !(coverage && coverage.alarm === false && gapMeasured);
+  const gap = gapSuppressed
+    ? {
+      models_with_gap: null,
+      median_gap_pct: null,
+      widest: null,
+      suppressed: true,
+      alarm: lowCoverage,
+      reason: lowCoverage
+        ? coverageGapReason(coverage)
+        : (coverage && coverage.coverage === null ? 'no gap: coverage could not be measured for this day pair' : (rawGaps.reason ?? 'no gap could be measured for this day')),
+      note: `${COVERAGE_RULE}; below that the gap is not reported, never 0`,
+    }
+    : {
+      models_with_gap: rawGaps.models_with_gap,
+      median_gap_pct: rawGaps.median_gap_pct,
+      widest: rawGaps.widest,
+      suppressed: false,
+      alarm: false,
+      reason: null,
+      note: 'a gap = blended USD per 1M (0.75 x input + 0.25 x output) between the cheapest and the priciest source stored for one model, as a % of the priciest',
+    };
   const note = !cur
     ? 'no snapshot is stored for this day'
     : (!prev
       ? 'no earlier stored day to compare against: this is the first day'
       : (!anyCompared
         ? 'no source had prices on both days: nothing can be compared'
-        : (changes.length === 0 ? 'no changes' : null)));
+        : (lowCoverage
+          ? `low coverage: ${Math.round((coverage.coverage ?? 0) * 100)}% of the smaller day's models matched on both days (below the 90% threshold), so the day total and the gap are not reported; each row listed is a model present in both stored days`
+          : (changes.length === 0 ? 'no changes' : null))));
+  // v16 (gohort's rule): the two gates in series. The `changes` list below is row-backed — every
+  // entry was compared on a row present in both stored days — so each row may be named whatever
+  // the day's overlap. The day's TOTAL is an aggregate: below the 90% threshold (or with coverage
+  // unmeasurable) the count tiles are null, never 0, and the gates say so.
+  const counts = gateAggregate({
+    changes: changes.length,
+    models: changedModels.size,
+    rose,
+    cut,
+    added: (diff.added ?? []).length,
+    removed: (diff.removed ?? []).length,
+  }, coverage);
   return {
     day,
     against_day: prev?.day ?? null,
+    coverage,
+    gates,
+    low_coverage: lowCoverage,
+    gap,
     changes,
-    counts: {
-      changes: changes.length,
-      models: changedModels.size,
-      rose,
-      cut,
-      added: (diff.added ?? []).length,
-      removed: (diff.removed ?? []).length,
-    },
+    counts,
     by_source: bySource,
     added: diff.added ?? [],
     removed: diff.removed ?? [],

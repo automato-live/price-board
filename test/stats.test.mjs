@@ -964,16 +964,88 @@ test('dayChanges: the day diff with per-source counts; a source not read on both
   const noAnt = dayChanges({ day: '2026-12-29', prev: prevNoAnt, cur, rows });
   assert.equal(noAnt.by_source.antseed.compared, false);
   assert.equal(noAnt.by_source.antseed.changes, null, 'AntSeed was not read on the earlier day: unavailable, not 0');
-  // a day with no earlier day has nothing to compare: no changes and the note says why
+  // a day with no earlier day has nothing to compare: no day total at all (null, never 0) and the
+  // note says why — v16: an unmeasurable coverage gates the aggregate off
   const first = dayChanges({ day: '2026-12-28', prev: null, cur: prev, rows });
-  assert.equal(first.counts.changes, 0);
+  assert.equal(first.counts.changes, null, 'no earlier day: the day total is null, never 0');
+  assert.equal(first.counts.suppressed, true);
+  assert.equal(first.gates.aggregate, false);
+  assert.equal(first.gates.state, 'not_measurable');
+  assert.equal(first.gates.per_row, 'always', 'the per-row gate is always on');
   assert.equal(first.compared, false);
   assert.ok(first.note.includes('no earlier stored day'));
   for (const src of CHANGE_SOURCES) assert.equal(first.by_source[src].compared, false);
   // no snapshot at all
   const none = dayChanges({ day: '2026-12-29', prev: null, cur: null, rows });
-  assert.equal(none.counts.changes, 0);
+  assert.equal(none.counts.changes, null, 'no snapshot: null, never 0');
   assert.equal(none.note, 'no snapshot is stored for this day');
+  // v16: a low-coverage pair (85% of the smaller day) gates the aggregate off but keeps every
+  // row-backed change listed, and the gap is suppressed (null, never 0)
+  const thinPrev = snap('2026-12-28', [
+    ...Array.from({ length: 85 }, (_, i) => r(`m${i}`, `m-${i}`, [1, 2], null, null, null)),
+    ...Array.from({ length: 15 }, (_, i) => r(`old${i}`, `old-${i}`, [1, 2], null, null, null)),
+  ]);
+  const thinCur = snap('2026-12-29', [
+    ...Array.from({ length: 85 }, (_, i) => r(`m${i}`, `m-${i}`, [0.5, 2], null, null, null)),
+    ...Array.from({ length: 15 }, (_, i) => r(`new${i}`, `new-${i}`, [1, 2], null, null, null)),
+  ]);
+  const thin = dayChanges({ day: '2026-12-29', prev: thinPrev, cur: thinCur, rows: [] });
+  assert.equal(thin.coverage.coverage, 0.85);
+  assert.equal(thin.low_coverage, true);
+  assert.equal(thin.gates.aggregate, false);
+  assert.equal(thin.gates.state, 'low_coverage');
+  assert.equal(thin.counts.changes, null, 'the day total is null on a low-coverage day, never 0');
+  assert.equal(thin.counts.models, null);
+  assert.equal(thin.counts.rose, null);
+  assert.equal(thin.counts.cut, null);
+  assert.ok(thin.counts.reason.includes('coverage 85% is below the 90% threshold'), thin.counts.reason);
+  assert.equal(thin.gap.models_with_gap, null, 'the gap is null on a low-coverage day, never 0');
+  assert.equal(thin.gap.suppressed, true);
+  assert.equal(thin.gap.reason, 'no gap: coverage 85% is below the 90% threshold');
+  assert.equal(thin.changes.length, 85, 'every row-backed change (a model in both stored days) stays listed');
+  assert.equal(thin.changes.every((c) => /^m-\d+$/.test(c.slug)), true, 'and only a row present in both days is listed');
+  assert.ok(thin.note.includes('the day total and the gap are not reported'), thin.note);
+  // the per-source counts are aggregates too: null (never 0) on a low-coverage day, and the page
+  // says "not reported" rather than printing a 0
+  for (const src of CHANGE_SOURCES) {
+    assert.equal(thin.by_source[src].changes, null, `${src} count is null on a low-coverage day`);
+    if (src === 'venice') {
+      assert.equal(thin.by_source[src].compared, true, 'venice was compared (its rows are listed)');
+      assert.ok(/not reported/.test(thin.by_source[src].unavailable ?? ''), thin.by_source[src].unavailable);
+    } else {
+      assert.equal(thin.by_source[src].compared, false, `${src} held no price on both days in this fixture`);
+    }
+  }
+  const thinHtml = changesPageHtml({ origin: 'https://board.example', fetchedAt: thinCur.fetched_at, day: '2026-12-29', days: ['2026-12-29', '2026-12-28'], view: thin });
+  assert.ok(thinHtml.includes('id="low-coverage"'), 'the low-coverage banner is on the page');
+  assert.ok(thinHtml.includes('day total not reported'), 'the tiles say the day total is not reported');
+  assert.ok(thinHtml.includes('not reported'), 'and the per-source counts say so too');
+  assert.ok(!/NaN|undefined/.test(thinHtml));
+  assert.ok(thinHtml.includes('id="changes-table"'), 'the row-backed changes are listed');
+  // tags balance on the low-coverage page too
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'span', 'header', 'footer']) {
+    const open = (thinHtml.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (thinHtml.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `low-coverage /changes ${t} tags balance`);
+  }
+  // at 92% (above the threshold) the aggregate is shown with the dropped-row count beside it
+  const okPrev = snap('2026-12-28', [
+    ...Array.from({ length: 92 }, (_, i) => r(`m${i}`, `m-${i}`, [1, 2], null, null, null)),
+    ...Array.from({ length: 8 }, (_, i) => r(`old${i}`, `old-${i}`, [1, 2], null, null, null)),
+  ]);
+  const okCur = snap('2026-12-29', [
+    ...Array.from({ length: 92 }, (_, i) => r(`m${i}`, `m-${i}`, [0.5, 2], null, null, null)),
+    ...Array.from({ length: 8 }, (_, i) => r(`new${i}`, `new-${i}`, [1, 2], null, null, null)),
+  ]);
+  const okDay = dayChanges({ day: '2026-12-29', prev: okPrev, cur: okCur, rows: [] });
+  assert.equal(okDay.coverage.coverage, 0.92);
+  assert.equal(okDay.low_coverage, false);
+  assert.equal(okDay.gates.aggregate, true);
+  assert.equal(okDay.gates.state, 'shown');
+  assert.equal(okDay.counts.changes, 92, 'the day total is shown at 92%');
+  assert.equal(okDay.counts.suppressed, undefined);
+  assert.equal(okDay.coverage.dropped, 8, 'the dropped-row count rides beside the total');
+  assert.equal(okDay.gap.suppressed, false, 'the gap is shown at 92%');
   assert.ok(!/NaN|undefined/.test(JSON.stringify(v)));
 });
 

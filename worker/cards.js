@@ -398,6 +398,60 @@ function cardBrief(s, at, over = null) {
   const day = String(b.day ?? '');
   const prevDay = String(b.prev_day ?? '');
   const subtitle = `${day} vs ${prevDay} - USD per 1M tokens, Venice / OpenRouter / AntSeed / Surplus`;
+  // v16: the coverage alarm. A low-coverage day draws the coverage itself, never a change count,
+  // a direction word or a gap: the two days were not compared on enough models to say any of them.
+  const cov = b.coverage ?? null;
+  const covPct = cov && isN(cov.coverage) ? Math.round(Number(cov.coverage) * 100) : null;
+  const lowCov = cov && cov.alarm === true;
+  if (lowCov) {
+    // v16 (gohort's rule): on a low-coverage day the card states the coverage and the one
+    // row-backed move it may name (its row is present in both stored days, so the old and new
+    // price sit on the same row), and reports no day total and no gap.
+    const th = isN(cov.threshold) ? Math.round(Number(cov.threshold) * 100) : 90;
+    const bigLow = b.biggest ?? null;
+    body.push(
+      T(56, 286, `${covPct}%`, 78, { weight: 700, color: C.amber, maxW: 520 }),
+      T(56, 328, `coverage: ${fmtNum(cov.overlap, 0)} of ${fmtNum(cov.smaller_day, 0)} models matched on both days, ${fmtNum(cov.dropped, 0)} dropped`, 21, { color: C.dim, maxW: 520 }),
+      T(56, 384, `below the ${th}% threshold`, 22, { weight: 600, color: C.amber, maxW: 540 }),
+      T(56, 414, `${day.slice(5)} vs ${prevDay.slice(5)} - day total and gap not reported`, 19, { color: C.dim, maxW: 540 }),
+      T(56, 456, 'LOW COVERAGE', 16, { color: C.dim, spacing: 1.2, maxW: 540 }),
+      T(56, 490, 'rows named are on models in both days', 19, { color: C.dim, maxW: 540 }),
+    );
+    body.push(PANEL(612, 196, 532, 300));
+    if (bigLow) {
+      const word = bigLow.word === 'cut' ? (bigLow.halved ? 'halved' : 'cut') : (bigLow.doubled ? 'doubled' : 'raised');
+      const col = bigLow.word === 'cut' ? C.accent : C.amber;
+      const from = price(bigLow.from);
+      const to = price(bigLow.to);
+      const pctTxt = isN(bigLow.pct) ? ` (${Number(bigLow.pct) > 0 ? '+' : ''}${pct1(bigLow.pct)})` : '';
+      body.push(
+        T(640, 234, 'ONE ROW, BOTH DAYS', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+        T(640, 276, String(bigLow.slug ?? '—'), 26, { weight: 600, color: C.txt, maxW: 476 }),
+        T(640, 310, `${sideLabel({ source: bigLow.source, spot: bigLow.spot === true })} ${String(bigLow.field ?? '')} ${from} -> ${to}${pctTxt}`, 21, { weight: 600, color: col, maxW: 476 }),
+        T(640, 346, `${bigLow.field === 'output' ? 'output' : 'input'} ${word}: ${from} -> ${to}`, 19, { color: C.dim, maxW: 476 }),
+        T(640, 420, 'NO DAY TOTAL  ·  NO GAP', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+        T(640, 456, 'coverage below the threshold', 19, { color: C.amber, maxW: 476 }),
+      );
+    } else {
+      body.push(
+        T(640, 234, 'NO GAP REPORTED', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+        T(640, 280, 'no row-backed move', 28, { weight: 600, color: C.amber, maxW: 476 }),
+        T(640, 320, `coverage ${covPct}% is below ${th}%`, 20, { color: C.dim, maxW: 476 }),
+        T(640, 352, 'no model is on both days with a move,', 19, { color: C.dim, maxW: 476 }),
+        T(640, 378, 'so no total and no gap is stated', 19, { color: C.dim, maxW: 476 }),
+      );
+    }
+    return frame({
+      title,
+      subtitle,
+      accent: C.amber,
+      body,
+      at,
+      foot: `coverage ${covPct}% (${fmtNum(cov.overlap, 0)} of ${fmtNum(cov.smaller_day, 0)} models matched, ${fmtNum(cov.dropped, 0)} dropped) - a model is named only when its row is in both days - the day total and the gap are shown only at ${th}% or more`,
+      split: matchedSplit(s),
+      over,
+    });
+  }
   body.push(
     T(56, 286, ch === null ? '—' : fmtNum(ch, 0), 78, { weight: 700, color: ch ? C.blue : C.dim, maxW: 520 }),
     T(56, 328, ch === null ? 'price changes' : `price change${ch === 1 ? '' : 's'} across ${models === null ? '—' : fmtNum(models, 0)} model${models === 1 ? '' : 's'}`, 21, { color: C.dim, maxW: 520 }),
@@ -444,14 +498,18 @@ function cardBrief(s, at, over = null) {
   // v15: the gap count on the same two stored snapshots (models with at least two priced sources
   // stored, and the median gap between the cheapest and the priciest of them). A gap the snapshot
   // could not measure is "not measured", never 0.
+  // v15/v16: the gap count on the same two stored snapshots. A gap the snapshot could not measure
+  // is "not measured", never 0; a low-coverage day already returned above and states no gap.
   const gp = b.gaps ?? null;
-  if (gp && !gp.unavailable && isN(gp.models_with_gap)) {
+  if (gp && !gp.unavailable && isN(gp.models_with_gap) && !(gp.suppressed === true)) {
     const n = Number(gp.models_with_gap);
     const med = isN(gp.median_gap_pct) ? `${pct1(gp.median_gap_pct)}` : '—';
     const dlt = isN(gp.median_delta_pts) ? ` (${Number(gp.median_delta_pts) > 0 ? '+' : ''}${Number(gp.median_delta_pts).toFixed(1)} pts)` : '';
     // kept short so it always fits the left column: the count of models with a gap, and the median
     const line = `gaps on ${fmtNum(n, 0)} model${n === 1 ? '' : 's'}  ·  median ${med}${dlt}`;
-    body.push(T(56, 560, line, 18, { color: C.dim, maxW: 540 }));
+    body.push(T(56, 556, line, 18, { color: C.dim, maxW: 540 }));
+  } else if (gp && gp.suppressed === true) {
+    body.push(T(56, 556, String(gp.reason ?? 'no gap reported for this day'), 17, { color: C.amber, maxW: 540 }));
   }
   // right panel: the single biggest move, with the old -> new pair its word came from
   body.push(PANEL(612, 196, 532, 300));
@@ -478,13 +536,19 @@ function cardBrief(s, at, over = null) {
       T(640, 316, 'to report for this day', 21, { color: C.dim, maxW: 476 }),
     );
   }
+  // v16: the coverage of the two stored days is in the footer beside the rule, so the card says
+  // how much of the two days was actually compared (and when it was too little for a gap)
+  const th = cov && isN(cov.threshold) ? Math.round(Number(cov.threshold) * 100) : 90;
+  const foot = covPct === null
+    ? 'computed only from the two stored snapshots - every direction word comes from the old -> new pair beside it - coverage not measurable for this day pair'
+    : `coverage ${covPct}% (${fmtNum(cov.overlap, 0)} of ${fmtNum(cov.smaller_day, 0)} models matched, ${fmtNum(cov.dropped, 0)} dropped) - gap is shown only at ${th}% or more - direction words come from the old -> new pair beside them`;
   return frame({
     title,
     subtitle,
     accent: C.blue,
     body,
     at,
-    foot: 'computed only from the two stored snapshots - every direction word comes from the old -> new pair beside it',
+    foot,
     split: matchedSplit(s),
     over,
   });

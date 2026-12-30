@@ -1,4 +1,34 @@
-# price-board v15 — live inference prices, a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v16 — live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v16 — the coverage alarm on the daily diff, as two gates in series
+
+The daily diff compares only models matched on both stored days, so a partial fetch (a source that
+failed, a truncated list) can silently shrink it and make a day look quiet. `diffCoverage(prev, cur)`
+measures how much of the two days was actually compared, and the alarm is **two gates, not one**:
+
+- **Gate 1 — per-row presence (always on).** A model may be *named* only when its row is present in
+  both stored days. `briefChanges` compares only those rows, so a move the brief reports is two
+  stored values on the same row, and its direction word stays true whatever the day's overlap. A
+  row present on one day only (a model dropped or added that day) is never a price change and is
+  never named. `named_models` on the brief lists the models the headline and text name;
+  `nameable_models` is how many rows were in both days.
+- **Gate 2 — overlap share (90% of the smaller day).** `coverage = overlap / smaller_day`, where
+  `overlap` is models matched on both days and `smaller_day = min(rows on the previous day, rows on
+  today)`. It gates only the **aggregate**: the day's total change count, the by-venue split, the
+  dominant-venue claim and the gap — numbers summed over a partial comparison. Below 0.90 the day is
+  low-coverage: `alarm: true`, `gates.aggregate: false`, every count in `counts` is `null` (never
+  0) with `counts.suppressed: true` and a `reason`, `by_venue` and `dominant` are `null`, and the
+  gap is suppressed (`gaps.models_with_gap` / `median_gap_pct` / `widest` null, `gaps.suppressed`
+  true). At 0.90 or above the total and the gap are shown with the dropped-row count beside them.
+  A coverage that cannot be measured (a day missing or with no rows) is `null` — never 0%, never a
+  100% claim — and gates the aggregate off too (`state: 'not_measurable'`).
+
+`gates` rides on `/api/daily-brief`, `/api/changes`, the MCP `price_changes` tool and the `/changes`
+page: `{per_row: 'always', aggregate, state, threshold, rule, naming_rule}`. On a low-coverage day
+the brief's headline and text carry the coverage line plus the one row-backed move they may name,
+and say the day total is not reported; `checkTextAgainstBrief` refuses a day total, a gap claim or
+a second model on such a day. The `/changes` page prints "Coverage: X% (N of M models matched, D
+dropped)", a low-coverage banner, and keeps every row-backed change listed.
 
 ## What's new in v15 — a self-writing daily brief that cannot get the direction wrong
 
