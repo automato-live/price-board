@@ -629,11 +629,11 @@ test('priceIndex: one row per UTC day from a board read (gap, matched, free, win
   assert.equal(idx.avg_gap_pct, 70);
   assert.equal(idx.matched, 2);
   assert.equal(idx.free_rows, 1);
-  assert.deepEqual(idx.source_wins, { venice: 0, openrouter: 0, antseed: 1, surplus: 1, total: 2 });
+  assert.deepEqual(idx.source_wins, { venice: 0, openrouter: 0, antseed: 1, deepinfra: 0, surplus: 1, total: 2 });
   assert.equal(idx.cheapest_blend_usd, 0.25);
   assert.equal(idx.median_cheapest_usd, 0.375);
   assert.equal(idx.diem_staked, 29594.09);
-  assert.deepEqual(idx.total_models, { venice: 3, openrouter: 3, antseed: 2, surplus: 2, surplus_markets: 2, free_rows: 1 });
+  assert.deepEqual(idx.total_models, { venice: 3, openrouter: 3, antseed: 2, deepinfra: 0, surplus: 2, surplus_markets: 2, free_rows: 1 });
   // a failed DIEM read is null, never 0; no matched model leaves gaps null, never 0
   const noDiem = priceIndex({ ...IDX_BOARD, diem: { unavailable: true, reason: 'rpc down' } }, '2026-12-28');
   assert.equal(noDiem.diem_staked, null);
@@ -663,8 +663,8 @@ test('mergePriceIndex: a stored day is never rewritten; a missing part is filled
     ...fresh, spot_ok: null, surplus_markets: null, surplus_spot_matched: null,
     median_gap_pct: null, avg_gap_pct: null, matched: 0, cheapest_blend_usd: null,
     median_cheapest_usd: null, diem_staked: null,
-    source_wins: { venice: 0, openrouter: 0, antseed: 0, surplus: 0, total: 0 },
-    total_models: { venice: 3, openrouter: 0, antseed: 0, surplus: 0, surplus_markets: null, free_rows: 1 },
+    source_wins: { venice: 0, openrouter: 0, antseed: 0, deepinfra: 0, surplus: 0, total: 0 },
+    total_models: { venice: 3, openrouter: 0, antseed: 0, deepinfra: 0, surplus: 0, surplus_markets: null, free_rows: 1 },
   };
   const filled = mergePriceIndex(partial, fresh);
   assert.equal(filled.changed, true);
@@ -685,7 +685,7 @@ test('mergePriceIndex: a stored day is never rewritten; a missing part is filled
 
 test('indexDelta: signed day-over-day differences, null when either side is missing', () => {
   const today = priceIndex(IDX_BOARD, '2026-12-28');
-  const yesterday = { ...today, day: '2026-12-27', median_gap_pct: 75.1, avg_gap_pct: 69, matched: 5, diem_staked: 29500.06, median_cheapest_usd: 0.5, cheapest_blend_usd: 0.5, source_wins: { venice: 1, openrouter: 0, antseed: 3, surplus: 1, total: 5 } };
+  const yesterday = { ...today, day: '2026-12-27', median_gap_pct: 75.1, avg_gap_pct: 69, matched: 5, diem_staked: 29500.06, median_cheapest_usd: 0.5, cheapest_blend_usd: 0.5, source_wins: { venice: 1, openrouter: 0, antseed: 3, deepinfra: 0, surplus: 1, total: 5 } };
   const d = indexDelta(today, yesterday);
   assert.equal(d.against_day, '2026-12-27');
   assert.equal(d.median_gap_pct, -5.1);
@@ -694,7 +694,7 @@ test('indexDelta: signed day-over-day differences, null when either side is miss
   assert.equal(d.diem_staked, 94.03);
   assert.equal(d.median_cheapest_usd, -0.125);
   assert.equal(d.cheapest_blend_usd, -0.25);
-  assert.deepEqual(d.source_wins, { venice: -1, openrouter: 0, antseed: -2, surplus: 0, total: -3 });
+  assert.deepEqual(d.source_wins, { venice: -1, openrouter: 0, antseed: -2, deepinfra: 0, surplus: 0, total: -3 });
   assert.equal(indexDelta(today, null), null);
   const gapNull = indexDelta({ ...today, median_gap_pct: null }, yesterday);
   assert.equal(gapNull.median_gap_pct, null);
@@ -889,7 +889,7 @@ const snap = (day, rows, extra = {}) => ({
   surplus: { markets: 549, reference_models: 277, spot_ok: true, spot_matched: 20 },
   ...extra,
 });
-const r = (k, s, v, o, a, x, f = 0) => ({ k, s, v, o, a, x, f });
+const r = (k, s, v, o, a, x, f = 0, d = null) => ({ k, s, v, o, a, x, f, d });
 
 test('priceChanges: every change, both fields, direction as up/down and rose/cut, sorted by USD move', () => {
   const diff = {
@@ -924,9 +924,9 @@ test('priceChanges: every change, both fields, direction as up/down and rose/cut
 
 test('sourcePresence: which sources a snapshot actually holds prices for', () => {
   const full = snap('2026-12-29', [r('a', 'a', [1, 2], [1, 2], [1, 2], [1, 2])]);
-  assert.deepEqual(sourcePresence(full), { venice: true, openrouter: true, antseed: true, surplus: true });
+  assert.deepEqual(sourcePresence(full), { venice: true, openrouter: true, antseed: true, deepinfra: false, surplus: true });
   const noAnt = snap('2026-12-29', [r('a', 'a', [1, 2], [1, 2], null, null)]);
-  assert.deepEqual(sourcePresence(noAnt), { venice: true, openrouter: true, antseed: false, surplus: false });
+  assert.deepEqual(sourcePresence(noAnt), { venice: true, openrouter: true, antseed: false, deepinfra: false, surplus: false });
   // a day whose Surplus live spot read failed holds no spot asks, so the spot column is not compared
   const noSpot = snap('2026-12-29', [r('a', 'a', [1, 2], [1, 2], [1, 2], [1, 2])], { surplus: { markets: null, spot_ok: false } });
   assert.equal(sourcePresence(noSpot).surplus, false, 'spot_ok:false means the spot column is absent');
@@ -1061,13 +1061,14 @@ test('dayChanges: the day diff with per-source counts; a source not read on both
 });
 
 test('v8 changesPageHtml: date header, counts, rows with old -> new and direction, links, Atom, day selector', () => {
+  // v23: DeepInfra is the fifth source, so both days carry a `d` price too: five sources compared
   const prev = snap('2026-12-28', [
-    r('carbon', 'gemini-4-carbon', [5, 25], [4, 20], [0.8, 2], [4, 20]),
-    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [1.75, 5.5], [0.2, 0.6], null),
+    r('carbon', 'gemini-4-carbon', [5, 25], [4, 20], [0.8, 2], [4, 20], 0, [4, 20]),
+    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [1.75, 5.5], [0.2, 0.6], null, 0, [1, 3]),
   ]);
   const cur = snap('2026-12-29', [
-    r('carbon', 'gemini-4-carbon', [2.5, 12.5], [4, 20], [0.8, 2], [4, 20]),
-    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [0.875, 2.75], [0.2, 0.6], null),
+    r('carbon', 'gemini-4-carbon', [2.5, 12.5], [4, 20], [0.8, 2], [4, 20], 0, [4, 20]),
+    r('glm', 'z-ai-glm-5-3', [1.75, 5.5], [0.875, 2.75], [0.2, 0.6], null, 0, [1, 3]),
   ]);
   const rows = [{ slug: 'gemini-4-carbon', name: 'Gemini 4 Carbon' }, { slug: 'z-ai-glm-5-3', name: 'GLM 5.3' }];
   const view = dayChanges({ day: '2026-12-29', prev, cur, rows });

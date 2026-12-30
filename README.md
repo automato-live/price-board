@@ -1,4 +1,52 @@
-# price-board v21 — `spot_note`: the plain-words definition of a `spot: true` flag, carried on every JSON payload that can show one (the brief, `/api/changes`, `/api/movers`, `/api/prices`, `/api/model`, `/api/cheapest`, `/api/gaps`, `/api/alerts`, `/api/stats`, `/api/board`, `/api/watchlist`, the MCP `price_changes` / `get_model_price` / `cheapest_models` results, the brief card, the `/changes` page and the landing brief panel), plus the brief's `definitions` block; v20's last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v23 — DeepInfra is a fifth venue (its public list price per model: board rows, the daily snapshot as `d`, the day diff, /venues, /prices, /api/prices.csv, /api/stats, the MCP tools and the daily brief; a failed or empty read is unavailable — every count null, never 0), plus `spot_note`: the plain-words definition of a `spot: true` flag, carried on every JSON payload that can show one (the brief, `/api/changes`, `/api/movers`, `/api/prices`, `/api/model`, `/api/cheapest`, `/api/gaps`, `/api/alerts`, `/api/stats`, `/api/board`, `/api/watchlist`, the MCP `price_changes` / `get_model_price` / `cheapest_models` results, the brief card, the `/changes` page and the landing brief panel), plus the brief's `definitions` block; v20's last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v23 — DeepInfra as a fifth venue (public list price per model)
+
+DeepInfra's public model list (`https://api.deepinfra.com/models/list`, a keyless JSON array) is now
+read with the other sources and joined to the board on the same normalized model key.
+
+- **Units**: `pricing.cents_per_input_token` and `cents_per_output_token` are CENTS per token, so
+  USD per 1M tokens = cents × 10000 (7e-6 → $0.07/M in). `rate_per_input_token_cached` (when above
+  0) is the cached input price.
+- **Kept only**: `type: "text-generation"`, `pricing.type: "tokens"`, `private: 0`, a finite input
+  price and an output price above 0. Private models, embeddings, image models and non-token prices
+  are skipped — never priced as 0. A model DeepInfra lists that no other venue lists is not a board
+  row (the board's rows stay Venice-anchored).
+- **Board payload** (`/api/prices`, `/api/board`, `/api/model`): a `deepinfra` block per row
+  `{input, output, cache, blend}`, `counts.deepinfra_priced`, `counts.matched_deepinfra`,
+  `source.deepinfra` (url + units note), `errors.deepinfra` on a failure and a `deepinfra` status
+  block `{ok, source, read_at, error, raw_rows, models_priced, models_matched, note}`.
+- **`/api/health`**: `deepinfra: "ok" | "unavailable"`, `deepinfra_models_priced` (null when
+  unavailable, never 0), `read_at_by_source.deepinfra`.
+- **`/api/deepinfra`**: the read status on its own (models priced, matched rows, error).
+- **A failed or empty read is unavailable, never 0**: `counts.deepinfra_priced`,
+  `counts.matched_deepinfra`, `deepinfra.models_priced`, `deepinfra.models_matched`,
+  `deepinfra.raw_rows` and a row's `deepinfra` block are all **null** (never 0);
+  `/api/stats` reports `counts.deepinfra_priced: null`, `pricing.source_wins.deepinfra: null` (the
+  source took part in no comparison) and `index.today.total_models.deepinfra: null`; the pages say
+  "unavailable" and the other four sources still serve.
+- **Pages**: `/venues` has a DeepInfra section (units note, tiles, "Cheapest on DeepInfra"); `/prices`
+  has separate DeepInfra in/out columns, a `cheaper-deepinfra` filter option and a per-row `data-src`
+  that names `deepinfra`; the landing stamp, `/api-docs` (`GET /api/deepinfra`), `/about`, `llms.txt`
+  and `/api/prices.csv` (`deepinfra_in/out/cache`) all name the venue.
+- **Daily snapshot, diff and brief**: the stored snapshot keeps the DeepInfra price as `d`
+  ([input, output], null when DeepInfra does not price that model — never 0); `diffSnapshots` emits
+  `source: "deepinfra"` rows; `/api/changes`, the `/changes` page (DeepInfra listed as a compared
+  source), MCP `price_changes` (`by_source.deepinfra`) and `/api/daily-brief`
+  (`by_venue.deepinfra`, `compared_sources`, `top_movers`, `definitions.source`) all carry it.
+- **MCP**: `get_model_price` (deepinfra block, sources map, `answer`), `cheapest_models` (each ranked
+  model's venue prices, deepinfra included) and the tool descriptions name DeepInfra.
+- **Stats and cards**: `source_wins.deepinfra` and `total_models.deepinfra` in the daily index row,
+  the stats page tiles, the source-wins chart and the cards; a null win count (failed read) draws as
+  "unavailable", never 0.
+
+Tests: `test/worker.test.mjs` (2 v23 tests: the venue end to end + a failed read), `test/verify-fixtures.mjs`
+(`DEEPINFRA` fixture: 3 priced of 7 raw), `test/verify-routes.mjs` (23 v23 checks: `/api/prices`,
+`/venues`, `/prices`, `/api/health`, `/api/deepinfra`, MCP `get_model_price` + `cheapest_models` +
+`tools/list`, CSV, llms.txt, `/about`, `/api-docs`, `/api/stats`, snapshot `d`, `/api/changes`,
+`/changes`, the daily brief, and the failed-DeepInfra pass on `/api/prices`, `/api/health`,
+`/api/deepinfra`, `/venues`, `/api/stats`, `/stats`, `/prices`). `npm test` (333 tests),
+`npm run verify` (120 checks), `npm run sim` (35 checks) and `npm run smoke` pass.
 
 ## What's new in v21 — `spot_note`: one sentence that says what a `spot: true` flag means
 

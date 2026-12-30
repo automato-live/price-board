@@ -91,7 +91,7 @@ export function statsPageHtml(stats, { origin = '', fetchedAt = null, index = nu
     : '<p class="muted">No matched priced model in this read, so there is no per-row freshness to show.</p>';
   const freshSection = `<section class="panel" id="freshness">
   <h2>Matched models: how fresh each source read is</h2>
-  <p class="tiny muted">Each matched row uses its own sources' read times (Venice, OpenRouter, AntSeed, Surplus), not one shared date. "Oldest source read" is the oldest read used in that match and its age at match time. A row whose source came from a stale last-good read (a read kept from D1 after a failed fetch) is flagged with its age — it counts in matched_total and in matched_with_stale_flagged, never in matched_all_fresh. A row with no readable timestamp says "—", never 0.</p>
+  <p class="tiny muted">Each matched row uses its own sources' read times (Venice, OpenRouter, AntSeed, DeepInfra, Surplus), not one shared date. "Oldest source read" is the oldest read used in that match and its age at match time. A row whose source came from a stale last-good read (a read kept from D1 after a failed fetch) is flagged with its age — it counts in matched_total and in matched_with_stale_flagged, never in matched_all_fresh. A row with no readable timestamp says "—", never 0.</p>
   ${freshTable}
   <p class="tiny muted">${freshRows.length ? `Showing ${xesc(fmtNum(freshRows.length))} of ${xesc(fmtNum(matchedList.length))} matched priced rows. ` : ''}JSON: <a href="/api/stats" class="mono">/api/stats</a> → <span class="mono">matched_list</span> · <a href="/api/prices" class="mono">/api/prices</a> → <span class="mono">rows[].matched_at_by_source</span>.</p>
 </section>`;
@@ -140,10 +140,10 @@ export function statsPageHtml(stats, { origin = '', fetchedAt = null, index = nu
     ${tile('Index: matched models', fmtNum(idxToday.matched), idxToday.free_rows === null || idxToday.free_rows === undefined ? '' : `${fmtNum(idxToday.free_rows)} free rows kept apart`)}
     ${tile('Median cheapest', p1m(idxToday.median_cheapest_usd), 'blended, USD per 1M tokens')}
     ${tile('Lowest on the board', p1m(idxToday.cheapest_blend_usd), 'one matched model, blended')}
-    ${tile('Source wins', sw ? `${fmtNum(sw.antseed)} AntSeed · ${fmtNum(sw.surplus)} Surplus` : '—', sw ? `Venice ${fmtNum(sw.venice)} · OpenRouter ${fmtNum(sw.openrouter)} of ${fmtNum(sw.total)}` : '')}
+    ${tile('Source wins', sw ? `${fmtNum(sw.antseed)} AntSeed · ${fmtNum(sw.deepinfra)} DeepInfra · ${fmtNum(sw.surplus)} Surplus` : '—', sw ? `Venice ${fmtNum(sw.venice)} · OpenRouter ${fmtNum(sw.openrouter)} of ${fmtNum(sw.total)}` : '')}
     ${tile('DIEM staked', idxToday.diem_staked === null || idxToday.diem_staked === undefined ? '—' : fmtNum(idxToday.diem_staked, 2), 'counts only')}
     ${tile('Index days stored', fmtNum(idx?.days ?? idxHist.length), idx?.from_day ? `${xesc(String(idx.from_day))} to ${xesc(String(idxToday.day ?? ''))}` : '')}
-    ${tile('Models priced per source', tm ? `${fmtNum(tm.venice)} Venice` : '—', tm ? `OpenRouter ${fmtNum(tm.openrouter)} · AntSeed ${fmtNum(tm.antseed)} · Surplus ${fmtNum(tm.surplus)}` : '')}
+    ${tile('Models priced per source', tm ? `${fmtNum(tm.venice)} Venice` : '—', tm ? `OpenRouter ${fmtNum(tm.openrouter)} · AntSeed ${fmtNum(tm.antseed)} · DeepInfra ${fmtNum(tm.deepinfra)} · Surplus ${fmtNum(tm.surplus)}` : '')}
   </div>
   ${idxToday.spot_ok === false ? `<p class="delta"><span class="pill warn">partial</span> <span class="tiny muted">today's read did not have the Surplus live spot market: this row is the spot-less read (spot asks left out of gap and cheapest) and writes nothing; the first read today that has the spot market stores the day's row.${idxToday.gap_source === 'stored' ? ' The numbers above are the stored row.' : ''}</span></p>` : ''}
   ${idxDeltaLine}
@@ -178,7 +178,7 @@ export function statsPageHtml(stats, { origin = '', fetchedAt = null, index = nu
 
   const winsTable = wins && wins.total > 0
     ? `<table><thead><tr><th class="left">Source</th><th>Cheapest on</th><th>Share</th></tr></thead><tbody>${[
-      ['venice', 'Venice'], ['openrouter', 'OpenRouter'], ['antseed', 'AntSeed'], ['surplus', 'Surplus'],
+      ['venice', 'Venice'], ['openrouter', 'OpenRouter'], ['antseed', 'AntSeed'], ['deepinfra', 'DeepInfra'], ['surplus', 'Surplus'],
     ].map(([k, label]) => `<tr><td class="left">${xesc(label)}</td><td>${xesc(fmtNum(wins[k] ?? 0))}</td><td>${xesc(pct(wins.share_pct?.[k]))}</td></tr>`).join('')}</tbody></table>`
     : '<p class="muted">No matched model has a priced source yet.</p>';
 

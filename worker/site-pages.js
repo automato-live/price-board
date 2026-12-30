@@ -13,7 +13,7 @@ import { CARD_NAMES, CARD_TITLES } from './cards.js';
 import { SPOT_NOTE } from './lib.js';
 
 const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
-const srcCls = (s) => (s === 'venice' ? 'v' : s === 'openrouter' ? 'o' : s === 'antseed' ? 'a' : 's');
+const srcCls = (s) => (s === 'venice' ? 'v' : s === 'openrouter' ? 'o' : s === 'antseed' ? 'a' : s === 'deepinfra' ? 'd' : 's');
 const pill = (s, spot = false) => `<span class="pill ${srcCls(s)}">${esc(s)}${spot ? ' spot' : ''}</span>`;
 const tile = (k, v, n = '') => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>${n ? `<div class="n">${esc(n)}</div>` : ''}</div>`;
 
@@ -70,7 +70,7 @@ export function landingPageHtml({ board = {}, stats = null, index = null, brief 
     : `<div class="card"><div class="k">AntSeed settled · 24h</div><div class="v small">${esc(fmtUsd(asSum?.settled_24h_usd ?? a.settled_24h_usd))}</div><div class="n">${esc(fmtNum(asSum?.sellers ?? a.sellers))} sellers · ${esc(fmtNum(asSum?.buyers_24h ?? a.buyers_24h))} buyers in 24h · <a href="/venues#antseed">venues →</a></div></div>`;
   const cards = `<section class="cards tiles-4" aria-label="key numbers">
   ${indexCard}
-  <div class="card"><div class="k">Matched models</div><div class="v">${matched === null ? 'unavailable' : esc(fmtNum(matched))}</div><div class="n">${counts.matched_openrouter !== null && counts.matched_openrouter !== undefined ? `${esc(fmtNum(counts.matched_openrouter))} on OpenRouter, ${esc(fmtNum(counts.matched_antseed))} on AntSeed, ${esc(fmtNum(counts.matched_surplus))} on Surplus` : 'same model on 2+ venues'} · ${esc(fmtNum(counts.free_rows ?? 0))} free rows kept apart</div></div>
+  <div class="card"><div class="k">Matched models</div><div class="v">${matched === null ? 'unavailable' : esc(fmtNum(matched))}</div><div class="n">${counts.matched_openrouter !== null && counts.matched_openrouter !== undefined ? `${esc(fmtNum(counts.matched_openrouter))} on OpenRouter, ${esc(fmtNum(counts.matched_antseed))} on AntSeed, ${esc(fmtNum(counts.matched_deepinfra))} on DeepInfra, ${esc(fmtNum(counts.matched_surplus))} on Surplus` : 'same model on 2+ venues'} · ${esc(fmtNum(counts.free_rows ?? 0))} free rows kept apart</div></div>
   ${cheapestCard}
   ${diemCard}
 </section>`;
@@ -93,6 +93,7 @@ ${tile('Price changes', fmtNum(br.counts?.changes ?? 0), br.counts?.models !== u
 ${tile('Venice', fmtNum(byV.venice ?? 0), 'changes')}
 ${tile('OpenRouter', fmtNum(byV.openrouter ?? 0), 'changes')}
 ${tile('AntSeed', fmtNum(byV.antseed ?? 0), 'changes')}
+${tile('DeepInfra', fmtNum(byV.deepinfra ?? 0), 'changes')}
 ${tile('Surplus', fmtNum(byV.surplus ?? 0), 'changes')}
 ${tile('Gaps', br.gaps && br.gaps.models_with_gap !== null && br.gaps.models_with_gap !== undefined ? fmtNum(br.gaps.models_with_gap) : '—', br.gaps && br.gaps.median_gap_pct !== null && br.gaps.median_gap_pct !== undefined ? `median ${pct1(br.gaps.median_gap_pct)}` : 'not measured')}
 </div>` : ''}
@@ -110,8 +111,8 @@ ${tile('Gaps', br.gaps && br.gaps.models_with_gap !== null && br.gaps.models_wit
 
   // ── the links ──
   const links = [
-    { href: '/prices', title: 'Prices', text: 'Searchable, sortable table: every matched model across Venice, OpenRouter, AntSeed and Surplus — cheapest place, blend and gap.' },
-    { href: '/venues', title: 'Venues', text: 'One section each: what Venice, OpenRouter, AntSeed and Surplus list, what each is cheapest on, how fresh the read is.' },
+    { href: '/prices', title: 'Prices', text: 'Searchable, sortable table: every matched model across Venice, OpenRouter, AntSeed, DeepInfra and Surplus — cheapest place, blend and gap.' },
+    { href: '/venues', title: 'Venues', text: 'One section each: what Venice, OpenRouter, AntSeed, DeepInfra and Surplus list, what each is cheapest on, how fresh the read is.' },
     { href: '/diem', title: 'DIEM', text: 'Supply, staked and share staked from Base — counts only, never a price — with the daily history.' },
     { href: '/changes', title: 'Changes', text: 'Every price change per UTC day across the stored snapshots: old → new, % and direction, with the coverage alarm.' },
     { href: '/stats', title: 'Statistics', text: 'The daily index, biggest movers, gap histogram, which venue is cheapest, AntSeed concentration, Surplus spot discounts.' },
@@ -130,8 +131,8 @@ ${tile('Gaps', br.gaps && br.gaps.models_with_gap !== null && br.gaps.models_wit
   const body = `<main class="wrap">
 <header class="pagehead">
   <h1>What AI inference costs, <em>on every venue.</em></h1>
-  <p class="sub">The same model priced on Venice, OpenRouter, AntSeed and Surplus Intelligence — USD per 1M tokens, read live from each public list, with the daily index, the day's changes and on-chain settlement counts. No key.</p>
-  <div class="stamp" id="stamp">Data as of <b>${esc(when(readAt))} UTC</b>. Venice: ${errs.venice ? 'unavailable' : `${esc(fmtNum(counts.venice_text_priced))} priced rows`} · OpenRouter: ${errs.openrouter ? 'unavailable' : `${esc(fmtNum(counts.openrouter_priced))} priced models`} · AntSeed: ${a.ok === false ? 'unavailable' : `${esc(fmtNum(a.listings_read))} trusted listings`} · Surplus: ${b.surplus && b.surplus.ok === false ? 'unavailable' : `${esc(fmtNum(b.surplus?.reference_models))} reference models, ${b.surplus && b.surplus.markets_ok ? `${esc(fmtNum(b.surplus.markets))} live markets` : 'live spot market unavailable'}`} · DIEM: ${d.unavailable ? 'unavailable' : d.stale ? 'stale, last good read' : 'Base eth_call'}.</div>
+  <p class="sub">The same model priced on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence — USD per 1M tokens, read live from each public list, with the daily index, the day's changes and on-chain settlement counts. No key.</p>
+  <div class="stamp" id="stamp">Data as of <b>${esc(when(readAt))} UTC</b>. Venice: ${errs.venice ? 'unavailable' : `${esc(fmtNum(counts.venice_text_priced))} priced rows`} · OpenRouter: ${errs.openrouter ? 'unavailable' : `${esc(fmtNum(counts.openrouter_priced))} priced models`} · AntSeed: ${a.ok === false ? 'unavailable' : `${esc(fmtNum(a.listings_read))} trusted listings`} · DeepInfra: ${errs.deepinfra || (b.deepinfra && b.deepinfra.ok === false) ? 'unavailable' : `${esc(fmtNum(counts.deepinfra_priced))} priced models`} · Surplus: ${b.surplus && b.surplus.ok === false ? 'unavailable' : `${esc(fmtNum(b.surplus?.reference_models))} reference models, ${b.surplus && b.surplus.markets_ok ? `${esc(fmtNum(b.surplus.markets))} live markets` : 'live spot market unavailable'}`} · DIEM: ${d.unavailable ? 'unavailable' : d.stale ? 'stale, last good read' : 'Base eth_call'}.</div>
 </header>
 ${errBanner}
 ${cards}
@@ -148,7 +149,7 @@ ${linkGrid}
 
   return pageShell({
     title: 'Inference price board — Venice vs OpenRouter vs AntSeed vs Surplus',
-    description: 'What the same AI model costs on Venice, OpenRouter, AntSeed and Surplus Intelligence (USD per 1M tokens), with the daily price index, the day\'s changes, DIEM staked counts and a keyless MCP server for agents.',
+    description: 'What the same AI model costs on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence (USD per 1M tokens), with the daily price index, the day\'s changes, DIEM staked counts and a keyless MCP server for agents.',
     active: 'home',
     trail: [],
     fetchedAt: readAt,
@@ -197,7 +198,7 @@ ${embeds}
 export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
   const base = String(origin ?? '').replace(/\/+$/, '');
   const endpoints = [
-    ['GET /api/prices', 'Every priced row: Venice, OpenRouter, AntSeed, Surplus (reference + spot), cheapest, priciest, % gap, vs_openrouter; <span class="mono">free_rows</span> kept apart.'],
+    ['GET /api/prices', 'Every priced row: Venice, OpenRouter, AntSeed, DeepInfra, Surplus (reference + spot), cheapest, priciest, % gap, vs_openrouter; <span class="mono">free_rows</span> kept apart.'],
     ['GET /api/board', 'Everything the landing page shows in one call: counts, rows, free rows, cheapest, changes, stats, index, trends and sparks.'],
     ['GET /api/model?slug=&lt;slug&gt;', 'One model with its per-venue prices and its history by stored day.'],
     ['GET /api/history?slug=&lt;slug&gt;', 'Price per venue by UTC day, from the stored snapshots.'],
@@ -213,6 +214,7 @@ export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
     ['GET /api/diem', 'DIEM supply and staked (counts only), from Base; the last good read if stale.'],
     ['GET /api/antseed', 'AntSeed network summary.'],
     ['GET /api/surplus', 'Surplus Intelligence reference matrix and live spot stats.'],
+    ['GET /api/deepinfra', 'DeepInfra read status: models priced from its public list (cents per token × 10000 = USD per 1M), matched rows, error when the read failed.'],
     ['GET /api/health', 'What is fresh and what failed, plus <span class="mono">cron</span>: the daily job\'s last run.'],
     ['GET /api/usage', 'The board\'s own traffic from its request log: per day for 14 days, today\'s top paths and referer hosts, MCP tool calls by name and <span class="mono">by_client</span> (client -> tool -> calls, from the request\'s Mcp-Session-Id; a call with no known session is <span class="mono">unattributed</span>), MCP methods and client names. v22: <span class="mono">mcp_tool_calls.sessions</span> {total, dependent, independent, unknown, unknown_pre_v22, unknown_no_data, unattributed_calls} and <span class="mono">.calls</span> {total, dependent, independent, unknown, unattributed} — a session is <span class="mono">dependent</span> (a conversation) when one of its tools/call messages passed an argument (a model slug, source name, venue or model id) that had appeared in the result of an EARLIER tools/call in the same session, otherwise <span class="mono">independent</span> (a list or a probe); a session with no post-v22 entity data is <span class="mono">unknown</span>, never independent, and a call with no session id or a session id the server never issued is <span class="mono">unattributed</span>, never classified. <span class="mono">sessions_line</span> is the same counts in one sentence and <span class="mono">definitions</span> defines every term.'],
     ['GET /api/prices.csv', 'The table as CSV.'],
@@ -231,7 +233,7 @@ export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
 </section>
 <section class="panel" id="mcp">
 <h2 style="margin-top:0">MCP server for AI agents</h2>
-<p class="sub"><span class="mono">POST /mcp</span> speaks JSON-RPC 2.0 (streamable HTTP): <span class="mono">initialize</span>, <span class="mono">tools/list</span>, <span class="mono">tools/call</span>. No key, no account. Five tools: <span class="mono">get_model_price</span>, <span class="mono">cheapest_models</span>, <span class="mono">price_changes</span>, <span class="mono">price_index</span>, <span class="mono">diem</span>.</p>
+<p class="sub"><span class="mono">POST /mcp</span> speaks JSON-RPC 2.0 (streamable HTTP): <span class="mono">initialize</span>, <span class="mono">tools/list</span>, <span class="mono">tools/call</span>. No key, no account. Five tools: <span class="mono">get_model_price</span> (Venice, OpenRouter, AntSeed, DeepInfra, Surplus), <span class="mono">cheapest_models</span>, <span class="mono">price_changes</span>, <span class="mono">price_index</span>, <span class="mono">diem</span>.</p>
 <p class="tiny muted">The install page with copy-paste config for Claude, Claude Code, Cursor, VS Code and Windsurf is at <a href="/mcp">/mcp</a> (send <span class="mono">Accept: text/html</span>); <span class="mono">GET /mcp</span> with <span class="mono">Accept: application/json</span> returns the machine-readable description. The server card is <a href="/.well-known/mcp.json" class="mono">/.well-known/mcp.json</a> (alias <a href="/.well-known/mcp/server-card.json" class="mono">/.well-known/mcp/server-card.json</a>).</p>
 <pre>curl -s -X POST "${esc(base)}/mcp" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \\
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diem","arguments":{}}}'</pre>
@@ -281,6 +283,7 @@ export function aboutPageHtml({ fetchedAt = null, origin = '' } = {}) {
 <tr><td class="left">OpenRouter</td><td class="left wrap-ok"><span class="mono">openrouter.ai/api/v1/models</span></td><td class="left wrap-ok"><span class="mono">pricing.{prompt,completion}</span> per token × 1e6; <span class="mono">input_cache_read</span> is the cached-input price. <span class="mono">:free</span> listings are free rows.</td></tr>
 <tr><td class="left">AntSeed</td><td class="left wrap-ok"><span class="mono">antseedstats.com/api/v1/prices?trusted=true</span> (CC BY 4.0, antseedstats.com), <span class="mono">/network/summary</span>, <span class="mono">/sellers</span></td><td class="left wrap-ok">trusted, live listings only; the cheapest paid listing per model. Free ($0) listings are kept apart. Network summary gives sellers, buyers and settled volume; the sellers list gives settled revenue. Counts and volume only, no token price.</td></tr>
 <tr><td class="left">Surplus Intelligence</td><td class="left wrap-ok"><span class="mono">api.surplusintelligence.ai/v1/prices</span> and <span class="mono">/api/markets</span></td><td class="left wrap-ok"><span class="mono">/v1/prices</span> is the reference matrix in USD per 1M (provider <span class="mono">venice</span> is the reference price, <span class="mono">lowest</span> the cheapest provider listed); <span class="mono">/api/markets</span> is a live spot best ask in micro-dollars per 1M, divided by 1e6. The spot ask varies per offer.</td></tr>
+<tr><td class="left">DeepInfra</td><td class="left wrap-ok"><span class="mono">api.deepinfra.com/models/list</span></td><td class="left wrap-ok">JSON array. <span class="mono">pricing.cents_per_input_token</span> and <span class="mono">cents_per_output_token</span> are CENTS per token, so USD per 1M tokens = cents × 10000. Kept only: <span class="mono">type: "text-generation"</span>, <span class="mono">pricing.type: "tokens"</span>, <span class="mono">private: 0</span>, a finite input price and an output price above 0; <span class="mono">rate_per_input_token_cached</span> (when above 0) is the cached-input price. Private models, embeddings and non-token prices are skipped, never 0.</td></tr>
 <tr><td class="left">DIEM</td><td class="left wrap-ok">Base <span class="mono">eth_call</span> on the DIEM contract, over 5 public RPCs</td><td class="left wrap-ok"><span class="mono">totalSupply()</span> and <span class="mono">totalStaked()</span> — counts only, never a price. The last good read is kept in D1 and served marked stale if every RPC fails.</td></tr>
 </tbody></table></div>
 </section>
@@ -289,7 +292,7 @@ export function aboutPageHtml({ fetchedAt = null, origin = '' } = {}) {
 <ul class="tiny">
 <li><b>Same model across venues.</b> Ids are normalized: the vendor prefix (before the last <span class="mono">/</span>) is stripped, a <span class="mono">:variant</span> suffix split off, dots/underscores/spaces turned into dashes, and only letters and digits compared. An exact match wins, then a vendor-prefix match. An <span class="mono">e2ee-</span> model never matches its plain twin.</li>
 <li><b>Blended price.</b> <span class="mono">0.75 × input + 0.25 × output</span>, USD per 1M tokens. Input and output are always shown separately too; the blend is one stated assumption, so a different mix can move the winner.</li>
-<li><b>Cheapest place.</b> The lowest blended price among the venues that price the model on that read; ties keep the earlier listed venue. A Surplus live spot ask counts only when the spot market was read. <span class="mono">cheapest</span> compares posted list prices plus the Surplus <i>trusted</i> spot ask; the lower Surplus live spot <i>best</i> ask (any seller) is in <span class="mono">cheapest_including_spot</span> (source <span class="mono">surplus-spot</span>), which is the field to read when a spot ask could be cheaper. That best ask is live and may not be fillable at the size you want.</li>
+<li><b>Cheapest place.</b> The lowest blended price among the venues that price the model on that read (Venice, OpenRouter, AntSeed, DeepInfra, Surplus); ties keep the earlier listed venue. A Surplus live spot ask counts only when the spot market was read. DeepInfra is a posted list price, like Venice, OpenRouter and AntSeed. <span class="mono">cheapest</span> compares posted list prices plus the Surplus <i>trusted</i> spot ask; the lower Surplus live spot <i>best</i> ask (any seller) is in <span class="mono">cheapest_including_spot</span> (source <span class="mono">surplus-spot</span>), which is the field to read when a spot ask could be cheaper. That best ask is live and may not be fillable at the size you want.</li>
 <li><b>Gap.</b> How far the priciest priced venue sits above the cheapest, as a % of the priciest, on the blend. A model needs at least two priced venues to have a gap. A free ($0) offer is a free offer, never a price to compare.</li>
 <li><b>Free rows.</b> Models whose only offers are $0 are listed apart and kept out of cheapest and gap.</li>
 </ul>
@@ -327,7 +330,7 @@ export function aboutPageHtml({ fetchedAt = null, origin = '' } = {}) {
 </main>`;
   return pageShell({
     title: 'About, methods and sources — inference price board',
-    description: 'How the inference price board reads Venice, OpenRouter, AntSeed and Surplus Intelligence, how it matches models, the blend, the coverage rules and what it will never claim.',
+    description: 'How the inference price board reads Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, how it matches models, the blend, the coverage rules and what it will never claim.',
     active: 'about',
     trail: [{ label: 'About' }],
     fetchedAt,

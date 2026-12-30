@@ -184,8 +184,8 @@ await test('dailyBrief: counts, by_venue, the biggest move with its old/new pair
   assert.equal(b.day, '2026-12-29');
   assert.equal(b.prev_day, '2026-12-28');
   assert.deepEqual(b.counts, { changes: 3, models: 2, cut: 2, raised: 1, halved: 2, doubled: 1 });
-  assert.deepEqual(b.by_venue, { venice: 1, openrouter: 0, antseed: 1, surplus: 1 });
-  assert.deepEqual(b.compared_sources, ['venice', 'openrouter', 'antseed', 'surplus']);
+  assert.deepEqual(b.by_venue, { venice: 1, openrouter: 0, antseed: 1, deepinfra: 0, surplus: 1 });
+  assert.deepEqual(b.compared_sources, ['venice', 'openrouter', 'antseed', 'surplus'], 'only the sources stored on both days (no deepinfra in this fixture)');
   assert.equal(b.diff_checked, true, 'the direction words were derived from the pairs carried here');
   // the biggest move is the largest |USD per 1M| change: antseed glm 0.25 -> 0.50 (+0.25)
   assert.ok(b.biggest, 'a biggest move');

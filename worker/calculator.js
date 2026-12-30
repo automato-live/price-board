@@ -2,8 +2,8 @@
 //
 // The user picks a model (searchable, from the same matched/priced set /api/prices serves),
 // enters input and output tokens per day (millions), or taps a preset, and sees the monthly
-// bill (30 days) on every venue that prices that model: Venice, OpenRouter, AntSeed and
-// Surplus (reference and live spot ask), sorted cheapest first, with the difference vs the
+// bill (30 days) on every venue that prices that model: Venice, OpenRouter, AntSeed, DeepInfra
+// and Surplus (reference and live spot ask), sorted cheapest first, with the difference vs the
 // priciest in percent. It also answers the second question: what this same workload costs on
 // the cheapest model anywhere on the board.
 //
@@ -32,12 +32,13 @@ export const PRESETS = [
 ];
 
 // The venues the calculator prices a model on, in the order the board lists them.
-export const VENUES = ['venice', 'openrouter', 'antseed', 'surplus', 'surplus_spot'];
+export const VENUES = ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus', 'surplus_spot'];
 
 export const VENUE_LABEL = {
   venice: 'Venice',
   openrouter: 'OpenRouter',
   antseed: 'AntSeed',
+  deepinfra: 'DeepInfra',
   surplus: 'Surplus reference',
   surplus_spot: 'Surplus spot ask',
 };
@@ -102,6 +103,7 @@ export function venueOffers(row, inM, outM, days = 30) {
   push('venice', r.venice);
   push('openrouter', r.openrouter);
   push('antseed', r.antseed && r.antseed.paid !== false ? r.antseed : null);
+  push('deepinfra', r.deepinfra);
   if (r.surplus) {
     push('surplus', r.surplus.reference ?? r.surplus.lowest ?? null);
     if (r.surplus.spot) push('surplus_spot', r.surplus.spot);
@@ -786,7 +788,7 @@ ${siteNav({ active: 'calculator', search: false })}
 <noscript><p class="panel">This calculator runs one small script in your browser to read <a href="/api/prices">/api/prices</a>. With scripts off, the JSON is at <a href="/api/prices">/api/prices</a>${modelCount !== null ? ` (${xesc(String(modelCount))} priced models in the last read)` : ''}.</p></noscript>
 
 <footer>
-  <p>Data as of ${xesc(when || 'the latest read')} UTC. Sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0, antseedstats.com), Surplus Intelligence. JSON: <a href="/api/prices" class="mono">/api/prices</a> · stats: <a href="/stats">/stats</a> · changes: <a href="/changes">/changes</a> · <a href="/llms.txt">/llms.txt</a>.</p>
+  <p>Data as of ${xesc(when || 'the latest read')} UTC. Sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0, antseedstats.com), DeepInfra, Surplus Intelligence. JSON: <a href="/api/prices" class="mono">/api/prices</a> · stats: <a href="/stats">/stats</a> · changes: <a href="/changes">/changes</a> · <a href="/llms.txt">/llms.txt</a>.</p>
   <p>Nothing here is investment advice.</p>
 </footer>
 <script>${script}</script>

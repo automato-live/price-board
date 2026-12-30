@@ -25,7 +25,7 @@ export const CARD_TITLES = {
   surplus: 'Surplus Intelligence live market',
   sources: 'Where the same model is cheapest',
   cache: 'Prompt-cache savings',
-  spread: 'One model, four sources',
+  spread: 'One model, five sources',
 };
 const CARD_ALIASES = {
   'summary': 'overview', 'board': 'overview', 'top-gaps': 'gaps', 'price-gaps': 'gaps', 'gaps-spread': 'spread',
@@ -37,10 +37,10 @@ const CARD_ALIASES = {
 
 const W = 1200;
 const H = 630;
-const SOURCES_N = 4;
-const C = { txt: '#e9eff7', dim: '#8b9db3', dim2: '#5b6b80', panel: '#111a27', line: '#1e2c3f', accent: '#7ee787', blue: '#79c0ff', amber: '#f0b86e', purple: '#c9a3ff', red: '#ff7b72' };
+const SOURCES_N = 5;
+const C = { txt: '#e9eff7', dim: '#8b9db3', dim2: '#5b6b80', panel: '#111a27', line: '#1e2c3f', accent: '#7ee787', blue: '#79c0ff', amber: '#f0b86e', purple: '#c9a3ff', pink: '#ff9bcb', red: '#ff7b72' };
 const BG = { id: 'bg', from: '#070b11', to: '#0f1a28', dir: 'diag' };
-const SRC = { venice: C.purple, openrouter: C.blue, antseed: C.accent, surplus: C.amber };
+const SRC = { venice: C.purple, openrouter: C.blue, antseed: C.accent, deepinfra: C.pink, surplus: C.amber };
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 const money = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : `$${fmtNum(n, Math.abs(Number(n)) < 1 ? 4 : 2)}`);
@@ -240,14 +240,28 @@ function cardOverview(s, at, over = null) {
       sub: a.ok ? `${fmtNum(sm?.sellers ?? a.sellers_total, 0)} sellers · ${fmtNum(sm?.buyers_24h, 0)} buyers · ${fmtNum(sm?.settles_24h, 0)} settles` : 'antseedstats did not answer — empty, not zero',
     }),
   ];
-  return frame({ title: 'The board at a glance', subtitle: 'Venice · OpenRouter · AntSeed · Surplus Intelligence — USD per 1M tokens', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer', split: matchedSplit(s), over });
+  return frame({ title: 'The board at a glance', subtitle: 'Venice · OpenRouter · AntSeed · DeepInfra · Surplus Intelligence — USD per 1M tokens', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer', split: matchedSplit(s), over });
+}
+
+/** How many sources this read priced: counted from the board counts when they are present (so a
+ *  read from before DeepInfra was added says 4, a five-venue read says 5), else SOURCES_N. */
+function sourcesInRead(s) {
+  const c = s?.counts;
+  if (!c || typeof c !== 'object') return SOURCES_N;
+  let n = 0;
+  for (const k of ['venice_text_priced', 'openrouter_priced', 'antseed_models', 'deepinfra_priced', 'surplus_reference_models']) {
+    // v23: a null count is a source whose read failed, not one this read priced
+    if (c[k] !== undefined && c[k] !== null) n += 1;
+  }
+  return n || SOURCES_N;
 }
 
 function cardGaps(s, at, over = null) {
   const pr = s.pricing ?? {};
   const gaps = (pr.biggest_gaps ?? []).slice(0, 5);
+  const nSrc = sourcesInRead(s);
   const subtitle = gaps.length
-    ? `median gap ${pct1(pr.median_gap_pct)} across ${fmtNum(pr.gaps_compared, 0)} matched models on ${SOURCES_N} sources - avg ${pct1(pr.avg_gap_pct)}`
+    ? `median gap ${pct1(pr.median_gap_pct)} across ${fmtNum(pr.gaps_compared, 0)} matched models on ${nSrc} sources - avg ${pct1(pr.avg_gap_pct)}`
     : 'same model, cheapest vs priciest source, blended USD per 1M tokens';
   const body = [];
   if (!gaps.length) {
@@ -489,7 +503,7 @@ function cardBrief(s, at, over = null) {
   }
   // counts by venue: one stacked bar plus the counts, for the venues that were compared
   const bv = b.by_venue ?? {};
-  const rowsV = ['venice', 'openrouter', 'antseed', 'surplus'].map((k) => ({ k, label: k, n: isN(bv[k]) ? Number(bv[k]) : null })).filter((r) => r.n !== null);
+  const rowsV = ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus'].map((k) => ({ k, label: k, n: isN(bv[k]) ? Number(bv[k]) : null })).filter((r) => r.n !== null);
   const posV = rowsV.filter((r) => r.n > 0);
   const sumV = posV.reduce((a, r) => a + r.n, 0);
   if (posV.length && sumV > 0) {
@@ -719,8 +733,9 @@ function cardSurplus(s, at, over = null) {
 function cardSources(s, at, over = null) {
   const wins = s.pricing?.source_wins ?? {};
   const total = wins.total ?? 0;
-  const rows = ['venice', 'openrouter', 'antseed', 'surplus'].map((k) => ({ k, n: wins[k] ?? 0, col: SRC[k] }));
-  const max = Math.max(...rows.map((r) => r.n), 1);
+  // v23: a null win count is a source whose read failed (unavailable), never drawn as 0
+  const rows = ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus'].map((k) => ({ k, n: wins[k] === null ? null : (wins[k] ?? 0), col: SRC[k] }));
+  const max = Math.max(...rows.map((r) => r.n ?? 0), 1);
   const body = [];
   if (!total) {
     body.push(T(56, 300, 'No matched model has a priced source yet.', 30, { color: C.dim, maxW: W - 112 }));
@@ -729,14 +744,14 @@ function cardSources(s, at, over = null) {
       const y = 250 + i * 66;
       body.push(
         T(56, y, r.k, 27, { weight: 600, color: r.col, maxW: 190 }),
-        R(260, y - 21, round(Math.max(12, (r.n / max) * 400), 1), 16, r.col, { r: 8, opacity: 0.85 }),
-        T(700, y, fmtNum(r.n, 0), 30, { weight: 700, color: C.txt }),
-        T(748, y, `of ${fmtNum(total, 0)} matched models (${fmtNum(wins.share_pct?.[r.k], 1)}%)`, 20, { color: C.dim, maxW: W - 748 - 48 }),
+        R(260, y - 21, r.n === null ? 12 : round(Math.max(12, (r.n / max) * 400), 1), 16, r.col, { r: 8, opacity: r.n === null ? 0.3 : 0.85 }),
+        T(700, y, r.n === null ? '—' : fmtNum(r.n, 0), 30, { weight: 700, color: C.txt }),
+        T(748, y, r.n === null ? 'read failed — unavailable' : `of ${fmtNum(total, 0)} matched models (${fmtNum(wins.share_pct?.[r.k], 1)}%)`, 20, { color: C.dim, maxW: W - 748 - 48 }),
       );
     });
     body.push(T(56, 540, `median gap, cheapest vs priciest: ${pct1(wins.median_gap_pct)} over ${fmtNum(wins.gap_rows, 0)} models`, 21, { color: C.dim, maxW: W - 112 }));
   }
-  return frame({ title: 'Where the same model is cheapest', subtitle: 'how often each source is the cheapest place, on the blended price', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · Surplus counts its live spot ask only', split: matchedSplit(s), over });
+  return frame({ title: 'Where the same model is cheapest', subtitle: 'how often each source is the cheapest place, on the blended price', accent: C.blue, body, at, foot: 'blended = 0.75 x input + 0.25 x output · DeepInfra posted list prices · Surplus counts its live spot ask only', split: matchedSplit(s), over });
 }
 
 function cardCache(s, at, over = null) {
@@ -786,6 +801,7 @@ export function spreadSources(row) {
   add('venice', row?.venice, 'venice');
   add('openrouter', row?.openrouter, 'openrouter');
   add('antseed', row?.antseed, 'antseed');
+  add('deepinfra', row?.deepinfra, 'deepinfra');
   const su = row?.surplus;
   const spot = su?.spot && su.spot.blend !== null && su.spot.blend !== undefined ? su.spot : null;
   if (spot) add('surplus', spot, 'surplus spot');
@@ -881,7 +897,7 @@ export async function statCardPng(name, stats, opts = {}) {
  *  snippets that link back to the board (absolute URLs from `origin` when given). */
 export function cardsIndexHtml({ fetchedAt = null, origin = '' } = {}) {
   const when = fetchedAt ? `${String(fetchedAt).replace('T', ' ').slice(0, 16)} UTC` : '';
-  const items = CARD_NAMES.map((n) => `<figure class="card"><a href="/card/${n}.svg"><img src="/card/${n}.svg" alt="${esc(CARD_TITLES[n])}" loading="lazy" width="1200" height="630"></a><figcaption><b>${esc(n)}</b> — ${esc(CARD_TITLES[n])}<br><a href="/card/${n}.svg">/card/${n}.svg</a> · <a href="/card/${n}.png">/card/${n}.png</a>${n === 'spread' ? '<br><span class="mono">/card/spread.png?slug=&lt;slug&gt;</span> — one model, bars for venice / openrouter / antseed / surplus' : ''}</figcaption></figure>`).join('\n');
+  const items = CARD_NAMES.map((n) => `<figure class="card"><a href="/card/${n}.svg"><img src="/card/${n}.svg" alt="${esc(CARD_TITLES[n])}" loading="lazy" width="1200" height="630"></a><figcaption><b>${esc(n)}</b> — ${esc(CARD_TITLES[n])}<br><a href="/card/${n}.svg">/card/${n}.svg</a> · <a href="/card/${n}.png">/card/${n}.png</a>${n === 'spread' ? '<br><span class="mono">/card/spread.png?slug=&lt;slug&gt;</span> — one model, bars for venice / openrouter / antseed / deepinfra / surplus' : ''}</figcaption></figure>`).join('\n');
   const embeds = embedGalleryHtml({ origin });
   return `<!doctype html>
 <html lang="en">

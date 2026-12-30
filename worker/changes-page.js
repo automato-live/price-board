@@ -1,5 +1,5 @@
 // worker/changes-page.js — GET /changes: one server-rendered, mobile-first page listing every
-// price change per UTC day across the stored daily snapshots (Venice, OpenRouter, AntSeed, Surplus).
+// price change per UTC day across the stored daily snapshots (Venice, OpenRouter, AntSeed, DeepInfra, Surplus).
 // No client script and no external assets. A day with no price change says "no changes"; a source
 // that was not read on both days says "unavailable", never 0.
 // v17: rendered inside the site's shared shell (sticky nav, breadcrumbs, footer, design tokens).
@@ -25,7 +25,7 @@ const signedP1m = (n) => {
   return `${v > 0 ? '+' : v < 0 ? '-' : ''}${p1m(Math.abs(v))}`;
 };
 
-const SOURCE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', surplus: 'Surplus' };
+const SOURCE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', deepinfra: 'DeepInfra', surplus: 'Surplus' };
 
 
 
@@ -146,7 +146,7 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
 
   return pageShell({
     title: `Price changes${day ? ` — ${day}` : ''} — price board`,
-    description: 'Every inference price change per UTC day across Venice, OpenRouter, AntSeed and Surplus Intelligence: model, source, old and new price per 1M tokens, % change and direction.',
+    description: 'Every inference price change per UTC day across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence: model, source, old and new price per 1M tokens, % change and direction.',
     active: 'changes',
     trail: [{ label: 'Changes' }],
     fetchedAt: readAt,
@@ -154,7 +154,7 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
     body: `<main class="wrap">
 <header class="pagehead">
   <h1>Price changes${day ? ` — ${xesc(day)}` : ''}</h1>
-  <p class="sub">Every price change stored for the day across Venice, OpenRouter, AntSeed and Surplus Intelligence, USD per 1M tokens, input and output listed separately. Read at ${xesc(when(readAt))} UTC${day ? ` · ${head}` : ''}. No key, no client script.</p>
+  <p class="sub">Every price change stored for the day across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, USD per 1M tokens, input and output listed separately. Read at ${xesc(when(readAt))} UTC${day ? ` · ${head}` : ''}. No key, no client script.</p>
 </header>
 
 <section class="panel" id="day">

@@ -309,8 +309,11 @@ await test('stackOffers: an unavailable price is skipped and named, never counte
   assert.equal(by.surplus_spot.complete, false);
   assert.deepEqual(by.surplus_spot.missing_items, ['partial-model']);
   // unavailable venues are last
-  assert.equal(s.venues[s.venues.length - 1].venue, 'antseed');
-  assert.ok(s.unavailable_venues.includes('antseed'));
+  // v23: DeepInfra prices neither model either (no deepinfra block on these rows) -> unavailable too
+  assert.equal(by.deepinfra.available, false);
+  assert.equal(by.deepinfra.bill, null);
+  assert.equal(s.venues[s.venues.length - 1].venue, 'deepinfra', 'unavailable venues are sorted by name: antseed, deepinfra');
+  assert.ok(s.unavailable_venues.includes('antseed') && s.unavailable_venues.includes('deepinfra'));
   // no venue's bill is 0 for a skipped model
   assert.ok(s.venues.every((v) => v.bill === null || v.bill > 0));
 });

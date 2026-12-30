@@ -51,6 +51,21 @@ export const SURPLUS_MARKETS = {
     { model: 'gemini-4-carbon', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, healthy_seller_count: 9 },
   ],
 };
+// DeepInfra public model list (https://api.deepinfra.com/models/list): a JSON array, prices in CENTS
+// per token (USD per 1M = cents x 10000). The real shape: one valid text-generation row, a private:1
+// row (not in the public price list), an embeddings row, a row whose output price is null, and a
+// deprecated/replaced row (still public and priced: it is kept, the replaced_by field is not a reason
+// to drop a listed price).
+export const DEEPINFRA = [
+  { model_name: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 7e-6, cents_per_output_token: 0.000026, rate_per_input_token_cached: null }, max_tokens: 262144, private: 0 },
+  { model_name: 'meta-llama/Llama-4-Secret-Private', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0001, cents_per_output_token: 0.0002, rate_per_input_token_cached: null }, max_tokens: 8192, private: 1 },
+  { model_name: 'BAAI/bge-base-en-v1.5', type: 'embeddings', tags: ['embeddings'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0 }, max_tokens: 512, private: 0 },
+  { model_name: 'Qwen/Qwen3-Null-Out', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0000834, cents_per_output_token: null, rate_per_input_token_cached: null }, max_tokens: 32768, private: 0 },
+  { model_name: 'Qwen/Qwen2.5-7B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0.00001 }, max_tokens: 32768, private: 0, deprecated: 1763168602, replaced_by: 'Qwen/Qwen3-30B-A3B' },
+  { model_name: 'black-forest-labs/FLUX-1-schnell', type: 'image-generation', tags: ['image'], pricing: { type: 'image', cents_per_input_token: 0.01, cents_per_output_token: 0 }, private: 0 },
+  // a model the other venues also list, so the cross-venue match + cheapest can be checked
+  { model_name: 'google/gemini-4-carbon', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: null }, max_tokens: 1000000, private: 0 },
+];
 export const ANTSEED_SUMMARY = {
   data: { active_users: { sellers: 108 }, windows: { '24h': { buyers: 444, settled_usd: '12323.80' }, '7d': { settled_usd: '156701.72' } }, lifetime: { settles: 1327158 } },
   meta: { as_of_ts: 1798435507 },
@@ -343,6 +358,10 @@ export function stubFetch(opts = {}) {
     if (u.startsWith('https://antseedstats.com/api/v1/sellers')) {
       if (opts.antseedFail || opts.sellersFail) return new Response('down', { status: 503 });
       return new Response(JSON.stringify(opts.sellers ?? ANTSEED_SELLERS), { status: 200 });
+    }
+    if (u.startsWith('https://api.deepinfra.com/models/list')) {
+      if (opts.deepinfraFail) return new Response('down', { status: 503 });
+      return new Response(JSON.stringify(opts.deepinfra ?? DEEPINFRA), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (u.startsWith('https://api.surplusintelligence.ai/v1/prices')) {
       if (opts.surplusPricesFail) return new Response('down', { status: 503 });

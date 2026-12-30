@@ -253,10 +253,12 @@ await test('PNG: Node zlib compress override and the stored-block fallback both 
 
 await test('spread card: four bars in source order, callers blended price + in/out, missing sources say not listed', () => {
   const srcs = spreadSources(ROW);
-  assert.deepEqual(srcs.map((s) => s.source), ['venice', 'openrouter', 'antseed', 'surplus']);
-  assert.deepEqual(srcs.map((s) => s.label), ['venice', 'openrouter', 'antseed', 'surplus spot']);
+  assert.deepEqual(srcs.map((s) => s.source), ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus']);
+  assert.deepEqual(srcs.map((s) => s.label), ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus spot']);
   assert.equal(srcs[0].blend, 1.4625);
-  assert.equal(srcs[3].blend, 0.0056);
+  assert.equal(srcs[1].blend, 1.125);
+  assert.equal(srcs[3].empty, true, 'DeepInfra is not listed for this fixture row');
+  assert.equal(srcs[4].blend, 0.0056);
   const list = cardDrawList('spread', STATS, { row: ROW, slug: ROW.slug });
   const text = list.items.filter((i) => i.t === 'text').map((i) => i.text).join(' | ');
   for (const s of ['venice', 'openrouter', 'antseed', 'surplus spot', '$0.70 in / $3.75 out', '$0.0025 in / $0.015 out', 'cheapest', '99.6% gap']) {
@@ -264,7 +266,7 @@ await test('spread card: four bars in source order, callers blended price + in/o
   }
   // bars: the cheapest source gets the shortest bar, the priciest the full 480px
   const bars = list.items.filter((i) => i.t === 'rect' && i.h === 22 && i.x === 280);
-  assert.equal(bars.length, 8, '4 backgrounds + 4 bars');
+  assert.equal(bars.length, 8, '4 backgrounds + 4 bars (DeepInfra is not listed on this fixture row)');
   const filled = bars.filter((b) => typeof b.fill === 'string' && b.fill !== '#111a27');
   assert.equal(filled.length, 4, '4 filled bars');
   assert.equal(Math.max(...filled.map((b) => b.w)), 480, 'the priciest source fills the bar');
@@ -273,7 +275,7 @@ await test('spread card: four bars in source order, callers blended price + in/o
   const pList = cardDrawList('spread', STATS, { row: partial });
   const pText = pList.items.filter((i) => i.t === 'text').map((i) => i.text).join(' | ');
   assert.ok(pText.includes('not listed') && pText.includes('surplus'), 'missing sources say not listed');
-  assert.equal(pList.items.filter((i) => i.t === 'rect' && i.h === 22 && typeof i.fill === 'string' && i.fill !== '#111a27').length, 2, 'only two filled bars');
+  assert.equal(pList.items.filter((i) => i.t === 'rect' && i.h === 22 && typeof i.fill === 'string' && i.fill !== '#111a27').length, 2, 'only two filled bars (venice and antseed)');
   // no row at all: an honest empty card, no crash
   const none = cardDrawList('spread', STATS, { row: null });
   assert.ok(none.items.some((i) => i.t === 'text' && i.text.includes('No matched model has a priced source yet')));

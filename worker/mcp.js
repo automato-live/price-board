@@ -22,14 +22,14 @@ export const RPC_INVALID_PARAMS = -32602;
 export const RPC_INTERNAL_ERROR = -32603;
 
 export const MCP_INSTRUCTIONS =
-  'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
+  'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
 /** The tools an MCP client sees at tools/list. 5 tools, each with a JSON Schema inputSchema. */
 export const MCP_TOOLS = [
   {
     name: 'get_model_price',
     description:
-      'What one AI model costs per 1M tokens on every source: Venice, OpenRouter, AntSeed and Surplus Intelligence (reference price, lowest listed provider, and the live spot best ask), with each source input/output/blended price, the cheapest source, the priciest, the % gap, prompt-cache prices where listed, and per-row freshness (each source read time, oldest source + age, stale sources). cheapest compares posted list prices (plus the Surplus trusted spot ask); cheapest_including_spot is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins — and is what to read when the spot ask could be cheaper. The result also carries `answer`: one plain-text sentence with the posted-price cheapest and, when the live spot best ask is cheaper, the surplus-spot blend (a live per-offer ask that may not be fillable at that size). The Surplus spot block carries sellers_this_model (upstream num_sellers, sellers on this model), seller_count and healthy_seller_count (upstream fields: healthy_seller_count is counted per provider and can exceed sellers_this_model, so it is not a subset), a counts_note, and depth (total_cap, discounted_liquidity_usd, discounted_liquidity_offer_count, uncapped_discounted_offer_count — raw upstream fields, NOT a fillable quote: this endpoint publishes no per-offer remaining size). A free ($0) listing is flagged and kept out of cheapest and gap. v21: the result carries `spot_note`, the definition of a `spot: true` flag — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list. Give a model slug or name, e.g. "gemini-4-carbon" or "Gemini 4 Carbon"; a Venice id or an OpenRouter id (google/gemini-4-carbon) also resolves. An unknown model says "not found" — never a zero.',
+      'What one AI model costs per 1M tokens on every source: Venice, OpenRouter, AntSeed, DeepInfra (its public list, USD per 1M = cents per token x 10000) and Surplus Intelligence (reference price, lowest listed provider, and the live spot best ask), with each source input/output/blended price, the cheapest source, the priciest, the % gap, prompt-cache prices where listed, and per-row freshness (each source read time, oldest source + age, stale sources). cheapest compares posted list prices (plus the Surplus trusted spot ask); cheapest_including_spot is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins — and is what to read when the spot ask could be cheaper. The result also carries `answer`: one plain-text sentence with the posted-price cheapest and, when the live spot best ask is cheaper, the surplus-spot blend (a live per-offer ask that may not be fillable at that size). The Surplus spot block carries sellers_this_model (upstream num_sellers, sellers on this model), seller_count and healthy_seller_count (upstream fields: healthy_seller_count is counted per provider and can exceed sellers_this_model, so it is not a subset), a counts_note, and depth (total_cap, discounted_liquidity_usd, discounted_liquidity_offer_count, uncapped_discounted_offer_count — raw upstream fields, NOT a fillable quote: this endpoint publishes no per-offer remaining size). A free ($0) listing is flagged and kept out of cheapest and gap. v21: the result carries `spot_note`, the definition of a `spot: true` flag — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list. Give a model slug or name, e.g. "gemini-4-carbon" or "Gemini 4 Carbon"; a Venice id or an OpenRouter id (google/gemini-4-carbon) also resolves. An unknown model says "not found" — never a zero.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -42,7 +42,7 @@ export const MCP_TOOLS = [
   {
     name: 'cheapest_models',
     description:
-      'Matched, priced models ranked by the cheapest blended price any source offers (USD per 1M tokens, blended = 0.75 x input + 0.25 x output), with the winning source, each venue price and the per-row freshness. Optional: n (1-50, default 10), max_price (only models whose cheapest blended price is at or below it), modality (the board tracks text models only). Free ($0) listings are never ranked. v21: the result carries `spot_note`, the definition of a `spot: true` flag on a ranked model or its cheapest_including_spot — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list.',
+      'Matched, priced models ranked by the cheapest blended price any source offers (Venice, OpenRouter, AntSeed, DeepInfra, Surplus; USD per 1M tokens, blended = 0.75 x input + 0.25 x output), with the winning source, each venue price and the per-row freshness. Optional: n (1-50, default 10), max_price (only models whose cheapest blended price is at or below it), modality (the board tracks text models only). Free ($0) listings are never ranked. v21: the result carries `spot_note`, the definition of a `spot: true` flag on a ranked model or its cheapest_including_spot — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -55,7 +55,7 @@ export const MCP_TOOLS = [
   {
     name: 'price_changes',
     description:
-      "One UTC day's price changes across every stored day snapshot: each changed price with slug, model name, source, field (input/output), the old and new USD per 1M, the % change and the direction (up/down), plus models added or removed, DIEM counts and the per-source compared/unavailable status. Every listed change is a row present in BOTH stored days (per-row presence), so its old and new price sit on the same row. Optional date (YYYY-MM-DD) picks a stored day; default is today against the previous stored day. Coverage alarm (two gates in series): `coverage` {coverage, overlap, smaller_day, threshold 0.9, alarm, dropped, added, rule, naming_rule, label} and `gates` {per_row: always, aggregate, state} — below 90% of the smaller day matched on both days the day total (`counts`, `changes_count`) and the gap are null, never 0, and gaps.suppressed is true, while the row-backed changes stay listed. A day with nothing changed says \"no changes\"; a day with no stored snapshot says unavailable, with the days that are stored — never a fake zero. Last-changed per (model, source) row: `last_changed` {day, rule, note, stored_days, counts: {rows, changed_today, flat, no_history, oldest_unchanged_since}, rows_total, rows_truncated, rows[]} from every stored snapshot — each row has last_changed (the most recent stored day its price differed from the previous stored day that held it; the first stored day for a row that never moved; null for a row with no earlier stored day), days_flat, unchanged_since (set only on a flat row: the row did NOT change on the day shown), changed_today and history_days. Each row in `changes` moved on the day shown, so its last_changed is that day and unchanged_since is null. v21: every row in `changes` carries `spot: true|false` and the response carries `spot_note`: spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue's public price list.",
+      "One UTC day's price changes across every stored day snapshot (sources: venice, openrouter, antseed, deepinfra, surplus): each changed price with slug, model name, source, field (input/output), the old and new USD per 1M, the % change and the direction (up/down), plus models added or removed, DIEM counts and the per-source compared/unavailable status. Every listed change is a row present in BOTH stored days (per-row presence), so its old and new price sit on the same row. Optional date (YYYY-MM-DD) picks a stored day; default is today against the previous stored day. Coverage alarm (two gates in series): `coverage` {coverage, overlap, smaller_day, threshold 0.9, alarm, dropped, added, rule, naming_rule, label} and `gates` {per_row: always, aggregate, state} — below 90% of the smaller day matched on both days the day total (`counts`, `changes_count`) and the gap are null, never 0, and gaps.suppressed is true, while the row-backed changes stay listed. A day with nothing changed says \"no changes\"; a day with no stored snapshot says unavailable, with the days that are stored — never a fake zero. Last-changed per (model, source) row: `last_changed` {day, rule, note, stored_days, counts: {rows, changed_today, flat, no_history, oldest_unchanged_since}, rows_total, rows_truncated, rows[]} from every stored snapshot — each row has last_changed (the most recent stored day its price differed from the previous stored day that held it; the first stored day for a row that never moved; null for a row with no earlier stored day), days_flat, unchanged_since (set only on a flat row: the row did NOT change on the day shown), changed_today and history_days. Each row in `changes` moved on the day shown, so its last_changed is that day and unchanged_since is null. v21: every row in `changes` carries `spot: true|false` and the response carries `spot_note`: spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue's public price list.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -341,7 +341,7 @@ export function mcpDescription(origin = '') {
   const endpoint = `${base}/mcp`;
   return {
     name: MCP_SERVER_INFO.name,
-    description: 'Inference price board MCP endpoint: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed and Surplus Intelligence, the daily price index, the day\'s price changes, and DIEM supply/staked counts. No key.',
+    description: 'Inference price board MCP endpoint: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, the daily price index, the day\'s price changes, and DIEM supply/staked counts. No key.',
     endpoint,
     transport: 'Streamable HTTP, JSON responses only (no SSE): POST one JSON-RPC 2.0 message or a batch array to this URL; GET returns this description',
     protocolVersion: MCP_PROTOCOL_VERSION,
@@ -397,7 +397,7 @@ export function mcpServerCard(origin = '') {
     name: MCP_SERVER_INFO.name,
     title: 'Inference price board',
     version: MCP_SERVER_INFO.version,
-    description: 'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed and Surplus Intelligence, the daily cross-venue price index and its history, the day\'s price changes, and DIEM supply/staked counts. Read-only, keyless, free.',
+    description: 'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, the daily cross-venue price index and its history, the day\'s price changes, and DIEM supply/staked counts. Read-only, keyless, free.',
     url: endpoint,
     endpoint,
     homepage: `${base}/`,
@@ -431,7 +431,7 @@ export function mcpServerManifest(origin = 'https://app-runway.automato.workers.
   return {
     $schema: 'https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json',
     name: 'io.github.automato-live/price-board',
-    description: 'Live AI inference prices per 1M tokens for the same model on Venice, OpenRouter, AntSeed and Surplus Intelligence, plus the daily price index, the day\'s price changes and DIEM supply/staked counts. Read-only, keyless, free.',
+    description: 'Live AI inference prices per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus the daily price index, the day\'s price changes and DIEM supply/staked counts. Read-only, keyless, free.',
     version: MCP_SERVER_INFO.version,
     websiteUrl: `${base}/`,
     repository: { url: 'https://github.com/automato-live/price-board', source: 'github' },
@@ -461,7 +461,7 @@ export function exampleExcerpt(tool, payload) {
       answer: p.answer ?? null,
       model: {
         slug: m.slug ?? null, name: m.name ?? null, matched: m.matched === true,
-        venice: m.venice ?? null, openrouter: m.openrouter ?? null, antseed: m.antseed ?? null,
+        venice: m.venice ?? null, openrouter: m.openrouter ?? null, antseed: m.antseed ?? null, deepinfra: m.deepinfra ?? null,
         cheapest: m.cheapest ?? null, cheapest_including_spot: m.cheapest_including_spot ?? null,
         priciest: m.priciest ?? null, gap_pct: m.gap_pct ?? null,
       },
@@ -656,7 +656,7 @@ export function mcpDescriptionHtml(origin = '', { examples = null, fetchedAt = n
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Install the inference price board in your agent (MCP)</title>
-<meta name="description" content="Install page for the inference price board's MCP server: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed and Surplus Intelligence. Keyless, free, read-only. Copy-paste config for Claude, Cursor, VS Code and Windsurf.">
+<meta name="description" content="Install page for the inference price board's MCP server: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence. Keyless, free, read-only. Copy-paste config for Claude, Cursor, VS Code and Windsurf.">
 <style>:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2a3340;--txt:#e6edf3;--dim:#93a1b1;--accent2:#79c0ff}
 *{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
 body{padding:14px 12px 40px;max-width:760px;margin:0 auto}

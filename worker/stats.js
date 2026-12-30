@@ -224,9 +224,9 @@ export function biggestGaps(rows, n = 8) {
   return { rows: list, compared: all.length, avg_gap_pct: avg, median_gap_pct: median(all) === null ? null : round(median(all), 1) };
 }
 
-/** How often each of the four sources is the cheapest place for the same matched model. */
+/** How often each of the five sources is the cheapest place for the same matched model. */
 export function sourceWins(rows) {
-  const wins = { venice: 0, openrouter: 0, antseed: 0, surplus: 0 };
+  const wins = { venice: 0, openrouter: 0, antseed: 0, deepinfra: 0, surplus: 0 };
   let total = 0;
   const gaps = [];
   for (const r of paidRows(rows)) {
@@ -389,7 +389,7 @@ const pairOf = (arr) => (Array.isArray(arr) && arr.length === 2 ? { input: arr[0
 function snapRowBlend(row) {
   if (!row || row.f === 1) return null;
   const vals = [];
-  for (const p of [row.v, row.o, row.a, row.x]) {
+  for (const p of [row.v, row.o, row.a, row.d, row.x]) {
     const pair = pairOf(p);
     if (!pair) continue;
     const b = blend(pair.input, pair.output);
@@ -566,6 +566,7 @@ export function inferenceStats(board, { snaps = null } = {}) {
   const diem = board?.diem ?? {};
   const ant = board?.antseed ?? {};
   const sp = board?.surplus ?? {};
+  const diOk = board?.deepinfra ? board.deepinfra.ok !== false : true;
   const paid = paidRows(rows);
   const matched = paid.filter((r) => r && r.matched && r.cheapest && r.cheapest.blend !== null);
   const dTrend = diemTrend(snaps ?? [], diem);
@@ -576,6 +577,8 @@ export function inferenceStats(board, { snaps = null } = {}) {
   const topSellers = antseedTopSellers(ant.top_sellers?.sellers ?? [], summary?.settled_24h_usd ?? num(ant.settled_24h_usd), 10);
   const gaps = biggestGaps(rows, 8);
   const wins = sourceWins(rows);
+  // v23: a failed DeepInfra read was in no comparison, so its win count and share are null, never 0
+  if (!diOk) { wins.deepinfra = null; if (wins.share_pct) wins.share_pct.deepinfra = null; }
   const hist = gapHistogram(rows);
   const concentration = antseedConcentration(
     ant.top_sellers?.sellers ?? [],
@@ -702,6 +705,8 @@ export function priceIndex(board, day = null) {
     return x === null ? fallback : Math.round(x);
   };
   const free = freeRows(rows).length;
+  // v23: the DeepInfra read failed this day (ok:false) — "models priced" is unavailable, not 0
+  const diDown = board?.deepinfra ? board.deepinfra.ok === false : false;
   const diem = board?.diem;
   const diemStaked = diem && diem.unavailable !== true && diem.staked !== null && diem.staked !== undefined ? Number(diem.staked) : null;
   const medGap = median(gaps);
@@ -729,6 +734,8 @@ export function priceIndex(board, day = null) {
       venice: wins.venice ?? 0,
       openrouter: wins.openrouter ?? 0,
       antseed: wins.antseed ?? 0,
+      // v23: a failed DeepInfra read took no part in the comparison: unavailable (null), never 0
+      deepinfra: diDown ? null : (wins.deepinfra ?? 0),
       surplus: wins.surplus ?? 0,
       total: wins.total ?? 0,
     },
@@ -743,6 +750,7 @@ export function priceIndex(board, day = null) {
       venice: n(c.venice_text_priced, rows.length),
       openrouter: n(c.openrouter_priced, countRows('openrouter')),
       antseed: n(c.antseed_models, countRows('antseed')),
+      deepinfra: diDown ? null : n(c.deepinfra_priced, countRows('deepinfra')),
       surplus: n(c.surplus_reference_models, countRows('surplus')),
       surplus_markets: spotOk ? n(c.surplus_markets, null) : null,
       free_rows: free,
@@ -845,7 +853,7 @@ export function indexDelta(today, yesterday) {
   const spotYesterday = yesterday.spot_ok !== false;
   const spreadOk = spotToday && spotYesterday;
   const wins = {};
-  for (const s of ['venice', 'openrouter', 'antseed', 'surplus', 'total']) {
+  for (const s of ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus', 'total']) {
     const a = today.source_wins?.[s];
     const b = yesterday.source_wins?.[s];
     wins[s] = spreadOk && typeof a === 'number' && typeof b === 'number' ? a - b : null;
@@ -942,11 +950,12 @@ export function sourcePresence(snap) {
     venice: has('v'),
     openrouter: has('o'),
     antseed: has('a'),
+    deepinfra: has('d'),
     surplus: snap.surplus ? snap.surplus.spot_ok !== false && has('x') : false,
   };
 }
 
-export const CHANGE_SOURCES = ['venice', 'openrouter', 'antseed', 'surplus'];
+export const CHANGE_SOURCES = ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus'];
 
 /** One UTC day's full change list: the diff of that day's snapshot against the previous stored day
  *  (diffSnapshots, the same function /api/changes, /api/movers and /feed.xml use), plus the counts

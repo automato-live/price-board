@@ -1,5 +1,5 @@
 // worker/index.js — the live inference price board (v6).
-// Fetches Venice's, OpenRouter's and Surplus Intelligence's public price lists and AntSeed's trusted
+// Fetches Venice's, OpenRouter's, DeepInfra's and Surplus Intelligence's public price lists and AntSeed's trusted
 // listings at request time (cached ~10 min in memory, per isolate), reads DIEM supply/staked from
 // Base over 5 public RPCs (last good read kept in D1), stores one snapshot per UTC day in D1
 // (table `snapshots`) and one daily inference price index row per UTC day (table `price_index`),
@@ -11,7 +11,7 @@
 //   GET /stats                     server-rendered inference statistics page: daily price index
 //                                  + history chart + index vs yesterday, biggest movers, inline SVG charts
 //   GET /changes                   server-rendered list of every price change per UTC day across the
-//                                  stored snapshots (all four sources); /changes?date=YYYY-MM-DD for one day
+//                                  stored snapshots (all five sources); /changes?date=YYYY-MM-DD for one day
 //   GET /calculator                v10 interactive workload cost calculator: pick a model, tokens per
 //                                  day, get the 30-day bill per venue sorted cheapest first, the % vs
 //                                  the priciest, the cheapest model anywhere; ?model=&in=&out= shareable
@@ -20,7 +20,7 @@
 //   GET /feed.xml                  Atom 1.0 feed of the day's changes
 //   GET /sitemap.xml               home, /stats, /changes, /calculator, /llms.txt and every /m/<slug>, lastmod = today
 //   GET /llms.txt                  what this board is, its endpoints, units and sources
-//   GET /api/prices                every row: Venice, OpenRouter, AntSeed, Surplus, cheapest, % gap
+//   GET /api/prices                every row: Venice, OpenRouter, AntSeed, DeepInfra, Surplus, cheapest, % gap
 //   GET /api/model?slug=<id>       one model, with its history
 //   GET /api/changes               what changed vs the last stored UTC day snapshot
 //   GET /api/alerts                the same diff as JSON, shaped for alerts
@@ -30,6 +30,7 @@
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
 //   GET /api/antseed               AntSeed network summary (antseedstats.com, CC BY 4.0)
+//   GET /api/deepinfra             DeepInfra read status (models priced, matched rows, error)
 //   GET /api/stats                 the on-chain inference statistics + `index` (today + 60-day history)
 //   GET /api/health                what is fresh and what failed, plus `cron` (the daily job's last run)
 // scheduled() (cron "5 0 * * *", 00:05 UTC) writes the day's snapshot + index row without a visit and
@@ -38,7 +39,7 @@
 
 import {
   URLS, DIEM, BLEND, BLEND_BASIS,
-  parseVenice, parseOpenRouter, parseAntSeed, parseSurplusPrices, parseSurplusMarkets, marketsPayloadList, splitSpotRead,
+  parseVenice, parseOpenRouter, parseAntSeed, parseDeepInfra, parseSurplusPrices, parseSurplusMarkets, marketsPayloadList, splitSpotRead,
   buildRows, cheapestList, freeRows, paidRows, modelPriceSummary,
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId, compactKey,
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
@@ -82,6 +83,7 @@ const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
   openrouter: { url: URLS.openrouter, note: 'pricing.{prompt,completion} per token x 1e6, read from the public list' },
   antseed: { url: URLS.antseedPrices, note: 'antseedstats.com/api/v1/prices?trusted=true (CC BY 4.0, antseedstats.com); trusted sellers only, cheapest paid listing per model; free ($0) listings kept apart' },
+  deepinfra: { url: URLS.deepinfra, note: 'DeepInfra public model list (JSON array). pricing.cents_per_input_token and cents_per_output_token are CENTS per token, so USD per 1M tokens = cents x 10000. Kept only: type "text-generation", pricing.type "tokens", private 0, a finite input price and an output price above 0; rate_per_input_token_cached (when above 0) is the cached-input price. Private models, embeddings and non-token prices are skipped, never 0.' },
   surplus: {
     prices: URLS.surplusPrices,
     markets: URLS.surplusMarkets,
@@ -364,6 +366,29 @@ async function readAntSeed() {
   return out;
 }
 
+/** DeepInfra's public model list (https://api.deepinfra.com/models/list): a keyless JSON array.
+ *  parseDeepInfra() keeps text-generation rows with token pricing, private 0 and a positive token
+ *  price (USD per 1M = cents x 10000). A failed or empty read is ok:false with `error`, never 0
+ *  models, and it never touches the other four sources. */
+async function readDeepInfra() {
+  const out = { ok: false, fetched_at: nowIso(), source: 'DeepInfra: api.deepinfra.com/models/list' };
+  try {
+    const raw = await getJson(URLS.deepinfra);
+    const list = parseDeepInfra(raw);
+    out.read_at = nowIso();
+    out.raw_rows = Array.isArray(raw) ? raw.length : (Array.isArray(raw?.data) ? raw.data.length : 0);
+    out.models = list;
+    out.models_priced = list.length;
+    if (list.length > 0) out.ok = true;
+    else out.error = 'no priced text-generation model in the list';
+  } catch (e) {
+    out.error = String(e?.message ?? e).slice(0, 120);
+    out.models = [];
+    out.models_priced = 0;
+  }
+  return out;
+}
+
 /** Build (or reuse for ~10 min) the whole board. Every upstream failure is recorded, never hidden. */
 async function getBoard(env, { fresh = false } = {}) {
   const now = Date.now();
@@ -375,13 +400,15 @@ async function getBoard(env, { fresh = false } = {}) {
     // v9: each source's own read completion time (not one shared date for every source)
     let veniceReadAt = null;
     let openrouterReadAt = null;
-    const [vRes, oRes, asRes, spRes, diemFresh] = await Promise.all([
+    const [vRes, oRes, asRes, spRes, diemFresh, diRes] = await Promise.all([
       getJson(URLS.venice).then((v) => { veniceReadAt = nowIso(); return v; }).catch((e) => ((errors.venice = String(e?.message ?? e).slice(0, 120)), null)),
       getJson(URLS.openrouter).then((v) => { openrouterReadAt = nowIso(); return v; }).catch((e) => ((errors.openrouter = String(e?.message ?? e).slice(0, 120)), null)),
       readAntSeed(),
       readSurplus(env),
       readDiem(),
+      readDeepInfra(),
     ]);
+    if (diRes.error) errors.deepinfra = diRes.error;
     if (!spRes.ok) errors.surplus = spRes.error ?? 'no answer';
     else if (spRes.markets_ok !== true) errors.surplus_markets = spRes.markets_error ?? 'no live spot market was read';
     else if (spRes.markets_stale === true) errors.surplus_markets = `live read failed (${spRes.markets_error ?? 'no answer'}); served the last good read from ${spRes.markets_read_at ?? 'D1'}`;
@@ -400,18 +427,20 @@ async function getBoard(env, { fresh = false } = {}) {
     const venice = vRes ? parseVenice(vRes) : [];
     const openrouter = oRes ? parseOpenRouter(oRes) : [];
     const antseedMap = parseAntSeed(asRes.listings ?? []);
+    const deepinfra = diRes.models ?? [];
     // One Surplus read, two builds: `full` (with the live spot asks) and `priced` (that depends only
     // on the reference matrix). When the spot market was read the rows are `full`; when it was not,
     // the rows are `priced`, so the spot asks — and any cheapest/gap that came from a spot ask — are
     // left out of the board, /api/stats, the snapshot and the index together. `full` feeds the
     // spot-only stats (coverage, discounts) so they never read 0 for a market that was not read.
-    const split = splitSpotRead(spRes, (spPrices, spMarkets) => buildRows(venice, openrouter, antseedMap, { prices: spPrices, markets: spMarkets }));
+    const split = splitSpotRead(spRes, (spPrices, spMarkets) => buildRows(venice, openrouter, antseedMap, { prices: spPrices, markets: spMarkets }, deepinfra));
     const rows = split.markets_ok ? split.full : split.priced;
     const fullRows = split.full;
     const free = freeRows(rows);
     const paid = paidRows(rows);
     const matchedOr = paid.filter((r) => r.openrouter).length;
     const matchedAs = paid.filter((r) => r.antseed).length;
+    const matchedDi = paid.filter((r) => r.deepinfra).length;
     const matchedSp = paid.filter((r) => r.surplus).length;
     const antseed = {
       ok: asRes.ok === true,
@@ -481,10 +510,26 @@ async function getBoard(env, { fresh = false } = {}) {
     // the oldest read used in a match, and which sources were served stale (a last-good read kept
     // from D1 after a failed fetch). Annotates every matched priced row before anything counts them.
     const matched_at = nowIso();
+    // v23: a failed (or empty) DeepInfra read is unavailable: every count is null, never 0
+    const diOk = diRes.ok === true;
+    const deepinfraOut = {
+      ok: diOk,
+      source: diRes.source,
+      fetched_at: diRes.fetched_at,
+      read_at: diRes.read_at ?? null,
+      error: diRes.error ?? null,
+      raw_rows: diOk ? (diRes.raw_rows ?? 0) : null,
+      models_priced: diOk ? (diRes.models_priced ?? 0) : null,
+      models_matched: diOk ? matchedDi : null,
+      note: diOk
+        ? 'DeepInfra public model list: text-generation, public (private 0), token pricing only; USD per 1M tokens = cents per token x 10000'
+        : 'api.deepinfra.com did not answer; the DeepInfra column is empty, not zero',
+    };
     const read_at_by_source = {
       venice: veniceReadAt,
       openrouter: openrouterReadAt,
       antseed: asRes.listings_read_at ?? null,
+      deepinfra: diRes.ok ? (diRes.read_at ?? null) : null,
       surplus_prices: spRes.prices_read_at ?? null,
       surplus_markets: spotOK ? (spRes.markets_read_at ?? null) : null,
       diem: diem?.unavailable ? null : (diem?.read_at ?? diem?.fetched_at ?? null),
@@ -493,6 +538,7 @@ async function getBoard(env, { fresh = false } = {}) {
       venice: false,
       openrouter: false,
       antseed: false,
+      deepinfra: false,
       surplus_markets: spotOK && spRes.markets_stale === true,
       diem: diem?.stale === true,
     };
@@ -521,6 +567,9 @@ async function getBoard(env, { fresh = false } = {}) {
         matched_openrouter: matchedOr,
         antseed_models: antseedMap.size,
         matched_antseed: matchedAs,
+        // null, never 0, when the DeepInfra read failed: unavailable is not "0 models priced"
+        deepinfra_priced: diOk ? (diRes.models_priced ?? 0) : null,
+        matched_deepinfra: diOk ? matchedDi : null,
         surplus_reference_models: spRes.reference_models ?? 0,
         // null, never 0, when the live spot market was not read
         surplus_markets: spotOK ? (spRes.market_models ?? null) : null,
@@ -538,6 +587,7 @@ async function getBoard(env, { fresh = false } = {}) {
       // v9: a stale read prints its age ("stale, 24h") on the board payload too, never a bare "stale"
       diem: diemOut,
       antseed,
+      deepinfra: deepinfraOut,
       surplus,
       sources: SOURCES,
       errors,
@@ -1509,7 +1559,7 @@ function csvCell(v) {
 
 /** CSV of the board, for anyone who wants it in a sheet. Free rows are flagged, not dropped. */
 function boardCsv(board) {
-  const head = ['slug', 'name', 'free', 'venice_in', 'venice_out', 'openrouter_in', 'openrouter_out', 'antseed_in', 'antseed_out', 'antseed_seller', 'surplus_ref_in', 'surplus_ref_out', 'surplus_lowest_in', 'surplus_lowest_out', 'surplus_spot_in', 'surplus_spot_out', 'surplus_spot_sellers', 'surplus_live_discount_pct', 'cheapest', 'cheapest_blend', 'gap_pct', 'vs_openrouter_cheaper', 'vs_openrouter_gap_pct', 'fetched_at'];
+  const head = ['slug', 'name', 'free', 'venice_in', 'venice_out', 'openrouter_in', 'openrouter_out', 'antseed_in', 'antseed_out', 'antseed_seller', 'deepinfra_in', 'deepinfra_out', 'deepinfra_cache', 'surplus_ref_in', 'surplus_ref_out', 'surplus_lowest_in', 'surplus_lowest_out', 'surplus_spot_in', 'surplus_spot_out', 'surplus_spot_sellers', 'surplus_live_discount_pct', 'cheapest', 'cheapest_blend', 'gap_pct', 'vs_openrouter_cheaper', 'vs_openrouter_gap_pct', 'fetched_at'];
   const lines = [head.join(',')];
   for (const r of board.rows) {
     const s = r.surplus;
@@ -1520,6 +1570,7 @@ function boardCsv(board) {
       r.antseed && r.antseed.paid !== false ? r.antseed.input : null,
       r.antseed && r.antseed.paid !== false ? r.antseed.output : null,
       r.antseed?.seller,
+      r.deepinfra?.input, r.deepinfra?.output, r.deepinfra?.cache ?? null,
       s?.reference?.input, s?.reference?.output,
       s?.lowest?.input, s?.lowest?.output,
       s?.spot?.input, s?.spot?.output, s?.spot?.sellers_this_model, s?.spot?.live_discount_pct,
@@ -1789,6 +1840,7 @@ async function mcpToolGetModelPrice(args, env, board) {
         venice: row.venice ?? null,
         openrouter: row.openrouter ?? null,
         antseed: row.antseed ?? null,
+        deepinfra: row.deepinfra ?? null,
         surplus: row.surplus ?? null,
         // v18: cheapest (posted list prices, with its note) and cheapest_including_spot (the same
         // comparison plus the Surplus live spot best ask, source "surplus-spot")
@@ -2100,6 +2152,7 @@ async function handleApi(req, env, url, boardIn) {
       errors: board.errors,
       diem: board.diem,
       antseed: board.antseed,
+      deepinfra: board.deepinfra,
       surplus: board.surplus,
       rows: paidRows(board.rows),
       free_rows: freeRows(board.rows),
@@ -2278,6 +2331,15 @@ async function handleApi(req, env, url, boardIn) {
   if (p === '/api/antseed') {
     return json({ fetched_at: board.antseed.fetched_at ?? fetched_at, source: board.antseed.source, antseed: board.antseed });
   }
+  if (p === '/api/deepinfra') {
+    return json({
+      fetched_at: board.deepinfra?.fetched_at ?? fetched_at,
+      source: SOURCES.deepinfra,
+      deepinfra: board.deepinfra ?? { ok: false, error: 'no DeepInfra read on this board' },
+      ok: board.deepinfra?.ok === true,
+      note: 'USD per 1M tokens = cents per token x 10000; a failed read is unavailable (ok:false), never 0 models',
+    });
+  }
   if (p === '/api/surplus') {
     const at = board.matched_at ?? fetched_at;
     const spStaleAge = board.surplus.markets_stale === true ? ageSeconds(board.surplus.markets_read_at ?? null, at) : null;
@@ -2319,6 +2381,9 @@ async function handleApi(req, env, url, boardIn) {
       diem_stale_read_at: board.diem.stale ? (board.diem.read_at ?? board.diem.fetched_at ?? null) : null,
       diem_stale_age_hours: diemStaleAge === null ? null : Math.round((diemStaleAge / 3600) * 100) / 100,
       antseed: board.antseed.ok ? 'ok' : 'unavailable',
+      deepinfra: board.deepinfra?.ok ? 'ok' : 'unavailable',
+      deepinfra_models_priced: board.deepinfra?.ok ? (board.deepinfra.models_priced ?? null) : null,
+      deepinfra_error: board.deepinfra?.ok ? null : (board.deepinfra?.error ?? null),
       surplus: board.surplus.ok ? 'ok' : 'unavailable',
       // the live spot market on its own: "ok" | "stale (last good read, <age>)" | "unavailable". Never a 0.
       surplus_markets: board.surplus.markets_ok ? (board.surplus.markets_stale ? 'stale (last good read)' : 'ok') : 'unavailable',
@@ -2385,6 +2450,7 @@ async function handleApi(req, env, url, boardIn) {
       errors: board.errors,
       diem: board.diem,
       antseed: board.antseed,
+      deepinfra: board.deepinfra,
       surplus: board.surplus,
       rows: board.rows,
       free_rows: freeRows(board.rows),
@@ -2404,7 +2470,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 

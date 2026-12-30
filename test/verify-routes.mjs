@@ -313,6 +313,178 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   }
 }
 
+// ---------------- v23: DeepInfra as the fifth venue (fixture: 3 rows parse of 7 raw) ----------------
+{
+  const parse = (t) => { try { return JSON.parse(t); } catch { return null; } };
+  const pr = await get('/api/prices');
+  const pb = parse(pr.text);
+  const carbon = (pb?.rows ?? []).find((r) => r.slug === 'gemini-4-carbon');
+  const okPr = pr.status === 200 && pb?.counts?.deepinfra_priced === 3 && pb?.counts?.matched_deepinfra === 1
+    && !!pb?.source?.deepinfra && pb.source.deepinfra.url === 'https://api.deepinfra.com/models/list'
+    && !!carbon?.deepinfra && carbon.deepinfra.input === 4 && carbon.deepinfra.output === 20 && carbon.deepinfra.blend === 8
+    && String(carbon?.cheapest?.note ?? '').includes('DeepInfra')
+    && pb?.deepinfra?.ok === true && pb?.deepinfra?.models_priced === 3;
+  push({ label: 'v23 /api/prices DeepInfra block, counts, source', path: '/api/prices', status: pr.status, ct: 'application/json', ok: okPr, notes: okPr ? 'deepinfra_priced 3 · matched 1 · gemini 4/20 blend 8 · source listed' : `counts=${JSON.stringify(pb?.counts)} carbon.deepinfra=${JSON.stringify(carbon?.deepinfra)} deepinfra=${JSON.stringify(pb?.deepinfra)}` });
+  const vn = await get('/venues', { accept: 'text/html' });
+  const okV = vn.status === 200 && vn.text.includes('id="deepinfra"') && vn.text.includes('Cheapest on DeepInfra') && vn.text.includes('api.deepinfra.com/models/list') && vn.text.includes('cents_per_input_token') && !/NaN|undefined/.test(vn.text);
+  push({ label: 'v23 /venues has a DeepInfra section', path: '/venues', status: vn.status, ct: 'text/html', ok: okV, notes: okV ? 'section + cheapest table + units note' : 'MISSING DeepInfra section or NaN/undefined on the page' });
+  const pp = await get('/prices', { accept: 'text/html' });
+  // the fixture has no row priced on all five venues, so any row whose data-src names deepinfra counts
+  const diSrcRows = [...pp.text.matchAll(/data-src="([^"]*)"/g)].map((m) => m[1]).filter((s) => /\bdeepinfra\b/.test(s));
+  const okP = pp.status === 200 && pp.text.includes('DeepInfra in') && pp.text.includes('DeepInfra out') && pp.text.includes('cheaper-deepinfra') && diSrcRows.length >= 1 && !/NaN|undefined/.test(pp.text);
+  push({ label: 'v23 /prices has the DeepInfra columns + filter', path: '/prices', status: pp.status, ct: 'text/html', ok: okP, notes: okP ? `DeepInfra in/out columns, filter option, ${diSrcRows.length} row(s) data-src names deepinfra` : `MISSING DeepInfra column or filter (data-src rows with deepinfra: ${diSrcRows.length})` });
+  const hl = await get('/api/health');
+  const hb = parse(hl.text);
+  const okH = hl.status === 200 && hb?.deepinfra === 'ok' && hb?.deepinfra_models_priced === 3 && !!hb?.sources?.deepinfra && hb?.read_at_by_source?.deepinfra !== undefined;
+  push({ label: 'v23 /api/health names deepinfra', path: '/api/health', status: hl.status, ct: 'application/json', ok: okH, notes: okH ? 'deepinfra ok · 3 priced · read_at present' : `deepinfra=${hb?.deepinfra} priced=${hb?.deepinfra_models_priced} sources=${!!hb?.sources?.deepinfra}` });
+  const di = await get('/api/deepinfra');
+  const db = parse(di.text);
+  const okD = di.status === 200 && db?.ok === true && db?.deepinfra?.models_priced === 3 && db?.deepinfra?.models_matched === 1 && !!db?.source?.url;
+  push({ label: 'v23 /api/deepinfra', path: '/api/deepinfra', status: di.status, ct: 'application/json', ok: okD, notes: okD ? 'ok · 3 priced · 1 matched' : `ok=${db?.ok} priced=${db?.deepinfra?.models_priced} matched=${db?.deepinfra?.models_matched}` });
+  // MCP get_model_price carries the deepinfra block, and the tools/list descriptions mention DeepInfra
+  const postMcp = async (body) => {
+    const res = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) }), env, ctx);
+    return { status: res.status, text: await res.text() };
+  };
+  const gm = await postMcp({ jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
+  let gp = null;
+  try { gp = JSON.parse(JSON.parse(gm.text).result.content[0].text); } catch { gp = null; }
+  const okG = gm.status === 200 && gp?.model?.deepinfra?.input === 4 && gp?.model?.deepinfra?.output === 20 && !!gp?.sources?.deepinfra && typeof gp?.answer === 'string';
+  push({ label: 'v23 MCP get_model_price includes deepinfra', path: '/mcp', status: gm.status, ct: 'json', ok: okG, notes: okG ? `deepinfra ${gp.model.deepinfra.input}/${gp.model.deepinfra.output} · answer: ${String(gp.answer).slice(0, 80)}` : `deepinfra=${JSON.stringify(gp?.model?.deepinfra)} answer=${String(gp?.answer ?? '').slice(0, 60)}` });
+  const cm = await postMcp({ jsonrpc: '2.0', id: 43, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 10 } } });
+  let cp = null;
+  try { cp = JSON.parse(JSON.parse(cm.text).result.content[0].text); } catch { cp = null; }
+  const cheapGem = (cp?.models ?? []).find((m) => m.slug === 'gemini-4-carbon');
+  const okCheap = cm.status === 200 && cheapGem && cheapGem.deepinfra && cheapGem.deepinfra.input === 4 && cheapGem.deepinfra.output === 20;
+  push({ label: 'v23 MCP cheapest_models includes deepinfra', path: '/mcp', status: cm.status, ct: 'json', ok: okCheap, notes: okCheap ? `gemini-4-carbon deepinfra ${cheapGem.deepinfra.input}/${cheapGem.deepinfra.output} (source ${cheapGem.source})` : `gemini deepinfra=${JSON.stringify(cheapGem?.deepinfra)} models=${(cp?.models ?? []).map((m) => m.slug).join(',')}` });
+  const tl = await postMcp({ jsonrpc: '2.0', id: 42, method: 'tools/list', params: {} });
+  let tools = [];
+  try { tools = JSON.parse(tl.text)?.result?.tools ?? []; } catch { tools = []; }
+  const toolsTxt = JSON.stringify(tools);
+  const nTools = (toolsTxt.match(/DeepInfra/g) ?? []).length;
+  // the two price tools name DeepInfra, and price_changes lists deepinfra among the sources it diffs
+  const namedTools = tools.filter((t) => /deepinfra/i.test(String(t.description ?? ''))).map((t) => t.name);
+  const okTl = tl.status === 200 && nTools >= 2 && ['get_model_price', 'cheapest_models'].every((n) => namedTools.includes(n)) && namedTools.includes('price_changes');
+  push({ label: 'v23 MCP tools/list descriptions mention DeepInfra', path: '/mcp', status: tl.status, ct: 'json', ok: okTl, notes: `${nTools} DeepInfra mentions across ${namedTools.length} tools: ${namedTools.join(', ')}` });
+  // the CSV, llms.txt, /about and /api-docs name the fifth venue
+  const csv = await get('/api/prices.csv');
+  const csvHead = csv.text.split('\n')[0];
+  const okC = csv.status === 200 && csvHead.includes('deepinfra_in') && csvHead.includes('deepinfra_out') && csvHead.includes('deepinfra_cache');
+  push({ label: 'v23 /api/prices.csv DeepInfra columns', path: '/api/prices.csv', status: csv.status, ct: 'text/csv', ok: okC, notes: okC ? 'deepinfra_in/out/cache columns present' : 'MISSING DeepInfra CSV columns' });
+  const llms = await get('/llms.txt');
+  const okL = llms.status === 200 && llms.text.includes('api.deepinfra.com/models/list') && llms.text.includes('cents x 10000') && llms.text.includes('DeepInfra');
+  push({ label: 'v23 llms.txt documents DeepInfra', path: '/llms.txt', status: llms.status, ct: 'text/plain', ok: okL, notes: okL ? 'source, units and name present' : 'MISSING DeepInfra in llms.txt' });
+  const ab = await get('/about', { accept: 'text/html' });
+  const okA = ab.status === 200 && ab.text.includes('api.deepinfra.com/models/list') && ab.text.includes('cents_per_input_token');
+  push({ label: 'v23 /about lists the DeepInfra source', path: '/about', status: ab.status, ct: 'text/html', ok: okA, notes: okA ? 'source row + fields' : 'MISSING DeepInfra source row' });
+  const ad = await get('/api-docs', { accept: 'text/html' });
+  const okAd = ad.status === 200 && ad.text.includes('/api/deepinfra') && ad.text.includes('DeepInfra');
+  push({ label: 'v23 /api-docs names DeepInfra and /api/deepinfra', path: '/api-docs', status: ad.status, ct: 'text/html', ok: okAd, notes: okAd ? 'endpoint row + venue named' : 'MISSING DeepInfra in /api-docs' });
+  const st = await get('/api/stats');
+  const sb = parse(st.text);
+  const okS = st.status === 200 && sb?.counts?.deepinfra_priced === 3 && sb?.pricing?.source_wins && typeof sb.pricing.source_wins.deepinfra === 'number' && sb?.index?.today?.source_wins && typeof sb.index.today.source_wins.deepinfra === 'number' && sb?.index?.today?.total_models && typeof sb.index.today.total_models.deepinfra === 'number';
+  push({ label: 'v23 /api/stats source_wins + total_models carry deepinfra', path: '/api/stats', status: st.status, ct: 'application/json', ok: okS, notes: okS ? `wins.deepinfra ${sb.pricing.source_wins.deepinfra} · total_models.deepinfra ${sb.index.today.total_models.deepinfra}` : `wins=${JSON.stringify(sb?.pricing?.source_wins)} total=${JSON.stringify(sb?.index?.today?.total_models)}` });
+  // the daily brief definitions mention deepinfra among the sources (a 503 here means no two stored days yet)
+  const bf = await get('/api/daily-brief');
+  const bb = parse(bf.text);
+  const defs = bb?.definitions?.source ?? '';
+  push({ label: 'v23 brief definitions name deepinfra', path: '/api/daily-brief', status: bf.status, ct: 'application/json', ok: bf.status === 200 ? defs.includes('deepinfra') : (bf.status === 503 && bb?.unavailable === true), notes: bf.status === 200 ? `source definition: ${String(defs).slice(0, 90)}` : 'no two stored snapshots yet: unavailable, never zeros' });
+}
+
+// ---------------- v23: DeepInfra through the stored snapshot, the day diff and the daily brief ----------------
+{
+  const parse = (t) => { try { return JSON.parse(t); } catch { return null; } };
+  stubFetch();
+  const w = (await import('../worker/index.js?verify=v23-deepinfra-snap')).default;
+  const env3 = { DB: fakeD1() };
+  const g3 = async (path, headers = {}) => {
+    const res = await w.fetch(new Request('https://app-runway.example' + path, { headers }), env3, ctx);
+    return { status: res.status, ct: res.headers.get('content-type') ?? '', text: await res.text() };
+  };
+  // yesterday's snapshot, from today's live rows, with gemini-4-carbon's DeepInfra input at $2 (today it reads $4)
+  const bd = parse((await g3('/api/board')).text);
+  const pair = (e) => (e ? [e.input, e.output] : null);
+  const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const day1Rows = (bd?.rows ?? []).map((r) => ({
+    k: r.key, s: r.slug,
+    v: pair(r.venice), o: pair(r.openrouter),
+    a: r.antseed && r.antseed.paid !== false ? pair(r.antseed) : null,
+    d: r.slug === 'gemini-4-carbon' ? [2, 20] : pair(r.deepinfra),
+    x: r.surplus && r.surplus.spot ? pair(r.surplus.spot) : null,
+    f: r.free === true ? 1 : 0,
+  }));
+  const day1 = JSON.stringify({ day: yday, fetched_at: `${yday}T00:05:00.000Z`, rows: day1Rows, diem: null, antseed: null, surplus: bd?.surplus ? { markets: bd.surplus.markets ?? null, reference_models: bd.surplus.reference_models ?? null, spot_ok: bd.surplus.spot_ok === true, markets_read_at: bd.surplus.markets_read_at ?? null, spot_matched: bd.surplus.spot_matched ?? null } : null, counts: bd?.counts ?? null });
+  await env3.DB.prepare('INSERT OR IGNORE INTO snapshots (day, json, created_at) VALUES (?, ?, ?)').bind(yday, day1, `${yday}T00:05:00.000Z`).run();
+  // the snapshot stores the DeepInfra price as `d` (absent, never 0, on a row DeepInfra does not price)
+  const stored = JSON.parse(env3.DB.rows.get(yday).json);
+  const storedGem = (stored.rows ?? []).find((r) => r.s === 'gemini-4-carbon');
+  const storedAstra = (stored.rows ?? []).find((r) => r.s === 'openai-gpt-6-astra');
+  const okSnap = storedGem && Array.isArray(storedGem.d) && storedGem.d[0] === 2 && storedGem.d[1] === 20 && storedAstra && storedAstra.d === null;
+  push({ label: 'v23 snapshot stores DeepInfra prices as d', path: '/api/board', status: 200, ct: 'application/json', ok: okSnap, notes: okSnap ? 'gemini d [2,20] · a row DeepInfra does not price has d null, never 0' : `gemini d=${JSON.stringify(storedGem?.d)} astra d=${JSON.stringify(storedAstra?.d)}` });
+  // the day diff against the stored day carries the DeepInfra move (2 -> 4 on gemini-4-carbon input)
+  const ch = await g3('/api/changes');
+  const cj = parse(ch.text);
+  const dRow = (cj?.changes?.prices ?? []).find((c) => c.slug === 'gemini-4-carbon' && c.source === 'deepinfra' && c.field === 'input');
+  const okCh = ch.status === 200 && !!dRow && dRow.from === 2 && dRow.to === 4 && dRow.dir === 'up';
+  push({ label: 'v23 /api/changes carries a DeepInfra move', path: '/api/changes', status: ch.status, ct: 'application/json', ok: okCh, notes: okCh ? `gemini-4-carbon deepinfra input ${dRow.from} -> ${dRow.to} (${dRow.dir})` : `no deepinfra move in prices: ${JSON.stringify((cj?.changes?.prices ?? []).map((p) => `${p.slug}:${p.source}:${p.field}`))}` });
+  // the /changes page names DeepInfra as a compared source
+  const page = await g3('/changes', { accept: 'text/html' });
+  const okPage = page.status === 200 && page.text.includes('DeepInfra') && page.text.includes('gemini-4-carbon') && !/NaN|undefined/.test(page.text);
+  push({ label: 'v23 /changes page names DeepInfra as compared', path: '/changes', status: page.status, ct: 'text/html', ok: okPage, notes: okPage ? 'DeepInfra row + the changed model, no NaN/undefined' : 'MISSING DeepInfra or NaN on /changes' });
+  // the daily brief (two stored days: the seeded day and today's stored snapshot) carries DeepInfra
+  await g3('/api/prices.csv'); // stores today's snapshot
+  const bf2 = await g3('/api/daily-brief?fresh=1');
+  const bb2 = parse(bf2.text);
+  const diVenue = bb2?.by_venue?.deepinfra;
+  const okBrief = bf2.status === 200 && String(bb2?.definitions?.source ?? '').includes('deepinfra')
+    && Array.isArray(bb2?.compared_sources) && bb2.compared_sources.includes('deepinfra')
+    && typeof diVenue === 'number'
+    && (bb2?.top_movers ?? []).some((m) => m.source === 'deepinfra');
+  push({ label: 'v23 daily brief carries DeepInfra', path: '/api/daily-brief', status: bf2.status, ct: 'application/json', ok: okBrief, notes: okBrief ? `by_venue.deepinfra ${diVenue} · compared_sources includes deepinfra · a DeepInfra top mover · definitions name it` : `status=${bf2.status} defs=${String(bb2?.definitions?.source ?? '').slice(0, 40)} by_venue=${JSON.stringify(bb2?.by_venue)} compared=${JSON.stringify(bb2?.compared_sources)} movers=${JSON.stringify((bb2?.top_movers ?? []).map((m) => `${m.slug}:${m.source}`))}` });
+}
+
+// ---------------- v23: a failed DeepInfra read is unavailable everywhere, never 0 ----------------
+{
+  const parse = (t) => { try { return JSON.parse(t); } catch { return null; } };
+  stubFetch({ deepinfraFail: true });
+  const w = (await import('../worker/index.js?verify=v23-deepinfra-fail')).default;
+  const env4 = { DB: fakeD1() };
+  const g4 = async (path, headers = {}) => {
+    const res = await w.fetch(new Request('https://app-runway.example' + path, { headers }), env4, ctx);
+    return { status: res.status, ct: res.headers.get('content-type') ?? '', text: await res.text() };
+  };
+  const pj = parse((await g4('/api/prices')).text);
+  const gem = (pj?.rows ?? []).find((r) => r.slug === 'gemini-4-carbon');
+  const okP = pj?.deepinfra?.ok === false && !!pj?.errors?.deepinfra
+    && pj?.counts?.deepinfra_priced === null && pj?.counts?.matched_deepinfra === null
+    && pj?.deepinfra?.models_priced === null && pj?.deepinfra?.models_matched === null
+    && gem && gem.deepinfra === null && !!gem.cheapest
+    && pj?.counts?.matched_openrouter > 0 && pj?.counts?.matched_antseed > 0 && pj?.counts?.matched_surplus > 0;
+  push({ label: 'v23 failed DeepInfra: counts null, never 0', path: '/api/prices', status: 200, ct: 'application/json', ok: okP, notes: okP ? 'deepinfra ok:false, error set, every count null, row deepinfra null, other four sources still serve' : `counts=${JSON.stringify(pj?.counts)} deepinfra=${JSON.stringify(pj?.deepinfra)} errors=${JSON.stringify(pj?.errors)}` });
+  const hj = parse((await g4('/api/health')).text);
+  const okH = hj?.deepinfra === 'unavailable' && hj?.deepinfra_models_priced === null && hj?.read_at_by_source?.deepinfra === null;
+  push({ label: 'v23 failed DeepInfra: /api/health unavailable', path: '/api/health', status: 200, ct: 'application/json', ok: okH, notes: okH ? 'deepinfra unavailable · models priced null · read_at null' : `deepinfra=${hj?.deepinfra} priced=${hj?.deepinfra_models_priced} read_at=${hj?.read_at_by_source?.deepinfra}` });
+  const dj = parse((await g4('/api/deepinfra')).text);
+  const okD = dj?.ok === false && !!dj?.deepinfra?.error;
+  push({ label: 'v23 failed DeepInfra: /api/deepinfra error', path: '/api/deepinfra', status: 200, ct: 'application/json', ok: okD, notes: okD ? `ok:false with error: ${String(dj.deepinfra.error).slice(0, 40)}` : `ok=${dj?.ok} error=${dj?.deepinfra?.error}` });
+  const vf = await g4('/venues', { accept: 'text/html' });
+  const okV = vf.status === 200 && vf.text.includes('empty, not zero') && vf.text.includes('unavailable') && !/NaN|undefined/.test(vf.text);
+  push({ label: 'v23 failed DeepInfra: /venues says unavailable', path: '/venues', status: vf.status, ct: 'text/html', ok: okV, notes: okV ? 'unavailable + "empty, not zero", no NaN/undefined' : 'MISSING unavailable wording on /venues' });
+  const sf = parse((await g4('/api/stats')).text);
+  const okS = sf?.counts?.deepinfra_priced === null
+    && sf?.pricing?.source_wins?.deepinfra === null
+    && sf?.index?.today?.total_models?.deepinfra === null
+    && typeof sf?.pricing?.source_wins?.total === 'number' && sf.pricing.source_wins.total > 0;
+  push({ label: 'v23 failed DeepInfra: /api/stats null, never 0', path: '/api/stats', status: 200, ct: 'application/json', ok: okS, notes: okS ? `wins.deepinfra null · total_models.deepinfra null · total wins ${sf.pricing.source_wins.total}` : `counts.deepinfra_priced=${sf?.counts?.deepinfra_priced} wins.deepinfra=${JSON.stringify(sf?.pricing?.source_wins?.deepinfra)} total_models.deepinfra=${sf?.index?.today?.total_models?.deepinfra}` });
+  const spg = await g4('/stats', { accept: 'text/html' });
+  const okSp = spg.status === 200 && !spg.text.includes('DeepInfra 0') && !/NaN|undefined/.test(spg.text);
+  push({ label: 'v23 failed DeepInfra: /stats prints no DeepInfra 0', path: '/stats', status: spg.status, ct: 'text/html', ok: okSp, notes: okSp ? 'no "DeepInfra 0" tile or text, no NaN/undefined' : 'FOUND "DeepInfra 0" or NaN/undefined on /stats' });
+  const prg = await g4('/prices', { accept: 'text/html' });
+  const okPrg = prg.status === 200 && prg.text.includes('deepinfra') && prg.text.includes('empty, not zero') && !/NaN|undefined/.test(prg.text);
+  push({ label: 'v23 failed DeepInfra: /prices banner names it', path: '/prices', status: prg.status, ct: 'text/html', ok: okPrg, notes: okPrg ? 'error banner names deepinfra, "empty, not zero"' : 'MISSING deepinfra error banner on /prices' });
+  stubFetch();
+}
+
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------
 {
   globalThis.fetch = async () => new Response('down', { status: 503 });

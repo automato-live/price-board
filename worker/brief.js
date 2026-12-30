@@ -36,7 +36,7 @@ export { diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageG
 export const BRIEF_CACHE_SECONDS = 300; // 5 minutes
 export const BRIEF_TEXT_MAX = 250; // the ready-to-post text is at most this many characters
 export const BRIEF_BOARD_URL = 'https://app-runway.automato.workers.dev';
-export const BRIEF_SOURCES = ['venice', 'openrouter', 'antseed', 'surplus'];
+export const BRIEF_SOURCES = ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus'];
 export const BRIEF_TOP_MOVERS = 5; // how many of the day's biggest moves the brief lists
 
 // v21: the plain-words meaning of every field in the brief a first-time reader cannot parse. The
@@ -44,7 +44,7 @@ export const BRIEF_TOP_MOVERS = 5; // how many of the day's biggest moves the br
 // beside it are the rest. One object, carried on every brief as `definitions`.
 export const BRIEF_DEFINITIONS = {
   spot: SPOT_NOTE,
-  source: 'the venue the price came from: venice, openrouter, antseed or surplus',
+  source: 'the venue the price came from: venice, openrouter, antseed, deepinfra or surplus',
   field: "'input' or 'output', USD per 1M tokens",
   from: 'the price on the previous stored day',
   to: 'the price on the latest stored day',
@@ -117,7 +117,7 @@ export function moveDirection(from, to) {
   return { direction: doubled ? 'doubled' : 'raised', word: 'raised', halved: false, doubled, from: a, to: b, delta, pct };
 }
 
-/** The four price pairs one snapshot row carries, in the same order diffSnapshots compares them. */
+/** The five price pairs one snapshot row carries, in the same order diffSnapshots compares them. */
 export function snapshotPairs(row) {
   const out = {};
   const pair = (arr) => {
@@ -130,6 +130,7 @@ export function snapshotPairs(row) {
   out.venice = pair(row?.v);
   out.openrouter = pair(row?.o);
   out.antseed = pair(row?.a);
+  out.deepinfra = pair(row?.d);
   out.surplus = pair(row?.x);
   return out;
 }
@@ -484,7 +485,7 @@ export function coverageText(day, cov, big = null) {
   return cands.find((c) => c.length <= BRIEF_TEXT_MAX) ?? `${moveTiny} ${link}`.slice(0, BRIEF_TEXT_MAX);
 }
 
-const VENUE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', surplus: 'Surplus' };
+const VENUE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', deepinfra: 'DeepInfra', surplus: 'Surplus' };
 
 /**
  * The day's dominant move: the venue with the most changes, whether those changes mostly went down

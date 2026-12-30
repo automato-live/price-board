@@ -67,23 +67,25 @@ export function sourceWinsSvg(wins, { width = 640 } = {}) {
     ['venice', 'Venice', '#c9a3ff'],
     ['openrouter', 'OpenRouter', '#79c0ff'],
     ['antseed', 'AntSeed', '#7ee787'],
+    ['deepinfra', 'DeepInfra', '#ff9bcb'],
     ['surplus', 'Surplus', '#f0b86e'],
   ];
-  const rows = order.map(([k, label, color]) => ({ key: k, label, color, count: Number(wins?.[k]) || 0, share: wins?.share_pct?.[k] ?? null }));
+  // v23: a source whose read failed has a null win count (it was in no comparison), drawn as "—"
+  const rows = order.map(([k, label, color]) => ({ key: k, label, color, count: wins?.[k] === null ? null : (Number(wins?.[k]) || 0), share: wins?.share_pct?.[k] ?? null }));
   const W = width, rowH = 30, padT = 12, padL = 92, padR = 112;
   const H = padT * 2 + rows.length * rowH;
   const innerW = W - padL - padR;
-  const max = Math.max(1, ...rows.map((r) => r.count));
-  const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(`Cheapest source wins: ${rows.map((r) => `${r.label} ${r.count}`).join(', ')}`)}" font-family="${SANS}">`];
+  const max = Math.max(1, ...rows.map((r) => r.count ?? 0));
+  const out = [`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(`Cheapest source wins: ${rows.map((r) => `${r.label} ${r.count === null ? 'unavailable' : r.count}`).join(', ')}`)}" font-family="${SANS}">`];
   out.push(`<title>Which source is cheapest for the same matched model</title>`);
   out.push(`<rect x="0" y="0" width="${W}" height="${H}" fill="#161b22" rx="8"/>`);
   rows.forEach((r, i) => {
     const cy = padT + i * rowH + rowH / 2;
-    const bw = Math.max(r.count > 0 ? 4 : 0, (r.count / max) * innerW);
+    const bw = r.count === null ? 0 : Math.max(r.count > 0 ? 4 : 0, (r.count / max) * innerW);
     out.push(`<text x="${padL - 10}" y="${(cy + 4).toFixed(1)}" fill="#e6edf3" font-size="12" text-anchor="end">${esc(r.label)}</text>`);
     out.push(`<rect x="${padL}" y="${(cy - 8).toFixed(1)}" width="${innerW}" height="16" rx="4" fill="#1c232c"/>`);
     if (bw > 0) out.push(`<rect x="${padL}" y="${(cy - 8).toFixed(1)}" width="${bw.toFixed(1)}" height="16" rx="4" fill="${r.color}"/>`);
-    const right = `${r.count}${r.share === null || r.share === undefined ? '' : ` · ${r.share}%`}`;
+    const right = r.count === null ? 'unavailable' : `${r.count}${r.share === null || r.share === undefined ? '' : ` · ${r.share}%`}`;
     out.push(`<text x="${W - 12}" y="${(cy + 4).toFixed(1)}" fill="#93a1b1" font-size="11.5" text-anchor="end">${esc(right)}</text>`);
   });
   out.push(`</svg>`);
@@ -160,6 +162,7 @@ const BADGE_COLORS = {
   venice: '#8957e5',
   openrouter: '#1f6feb',
   antseed: '#2da44e',
+  deepinfra: '#bf3989',
   surplus: '#d29922',
   site: '#1f6feb',
   neutral: '#6e7781',

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import {
   normalizeId, compactKey, prefixMatch, parseVenice, parseOpenRouter, parseAntSeed,
-  parseSurplusPrices, parseSurplusMarkets, freeRows, paidRows, diemWithFallback,
+  parseSurplusPrices, parseSurplusMarkets, parseDeepInfra, freeRows, paidRows, diemWithFallback,
   buildRows, cheapestList, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
   modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel, round, surplusLowestAsk, surplusSpotEntry,
   modelPriceSummary,
@@ -132,6 +132,65 @@ test('parseOpenRouter scales per-token prices by 1e6 and flags variants', () => 
   assert.equal(byId['z-ai/glm-5.3:free'].slug, 'glm-5-3');
   assert.ok(Math.abs(byId['qwen/qwen4-max'].input - 1.425) < 1e-9);
   assert.equal(byId['bad/prices'], undefined, 'unparseable prices dropped');
+});
+
+// v23: DeepInfra's public model list — the real shape (a JSON array, prices in CENTS per token):
+// one valid row, a private:1 row, an embeddings row, a row with a null output price, a deprecated
+// row with replaced_by, a non-token (image) pricing row and one model the other venues list too.
+const DEEPINFRA_JSON = [
+  { model_name: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 7e-6, cents_per_output_token: 0.000026, rate_per_input_token_cached: null }, max_tokens: 262144, private: 0 },
+  { model_name: 'meta-llama/Llama-4-Secret-Private', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0001, cents_per_output_token: 0.0002, rate_per_input_token_cached: null }, max_tokens: 8192, private: 1 },
+  { model_name: 'BAAI/bge-base-en-v1.5', type: 'embeddings', tags: ['embeddings'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0 }, max_tokens: 512, private: 0 },
+  { model_name: 'Qwen/Qwen3-Null-Out', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0000834, cents_per_output_token: null, rate_per_input_token_cached: null }, max_tokens: 32768, private: 0 },
+  { model_name: 'Qwen/Qwen2.5-7B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0.00001 }, max_tokens: 32768, private: 0, deprecated: 1763168602, replaced_by: 'Qwen/Qwen3-30B-A3B' },
+  { model_name: 'black-forest-labs/FLUX-1-schnell', type: 'image-generation', tags: ['image'], pricing: { type: 'image', cents_per_input_token: 0.01, cents_per_output_token: 0 }, private: 0 },
+  { model_name: 'google/gemini-4-carbon', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: null }, max_tokens: 1000000, private: 0 },
+];
+
+test('parseDeepInfra: cents per token x 10000 -> USD per 1M; keeps public text-generation token rows only', () => {
+  const d = parseDeepInfra(DEEPINFRA_JSON);
+  assert.equal(d.length, 3, '3 of 7 rows kept: the valid row, the deprecated/replaced row and the shared gemini row');
+  const byId = Object.fromEntries(d.map((m) => [m.id, m]));
+  const q = byId['Qwen/Qwen3-Coder-30B-A3B-Instruct'];
+  assert.ok(q, 'the valid text-generation row is kept');
+  assert.equal(q.input, 0.07, '7e-6 cents/token = $0.07 per 1M');
+  assert.equal(q.output, 0.26, '0.000026 cents/token = $0.26 per 1M');
+  assert.equal(q.cache, null, 'a null cached rate stays null, never 0');
+  assert.equal(q.slug, 'qwen3-coder-30b-a3b-instruct', 'vendor prefix stripped, same slug as the other venues');
+  assert.equal(q.key, compactKey('qwen3-coder-30b-a3b-instruct'));
+  assert.equal(q.name, 'Qwen/Qwen3-Coder-30B-A3B-Instruct');
+  assert.equal(q.context, 262144);
+  assert.equal(q.variant, '');
+  // a deprecated row that still lists a public token price is kept (replaced_by is not a reason to drop a listed price)
+  const old = byId['Qwen/Qwen2.5-7B-Instruct'];
+  assert.ok(old, 'deprecated/replaced row kept: it is still publicly priced');
+  assert.equal(old.slug, 'qwen2-5-7b-instruct', 'dots to dashes like every other id');
+  assert.equal(old.input, 0.5, '0.00005 cents/token = $0.5 per 1M');
+  assert.equal(old.output, 1, '0.0001 cents/token = $1 per 1M');
+  assert.equal(old.cache, 0.1, 'rate_per_input_token_cached 0.00001 cents = $0.1 per 1M');
+  assert.equal(byId['meta-llama/Llama-4-Secret-Private'], undefined, 'private:1 is not in the public price list');
+  assert.equal(byId['BAAI/bge-base-en-v1.5'], undefined, 'an embeddings row is not a text-generation row');
+  assert.equal(byId['Qwen/Qwen3-Null-Out'], undefined, 'a null cents_per_output_token is skipped, never 0');
+  assert.equal(byId['black-forest-labs/FLUX-1-schnell'], undefined, 'non-token pricing (type image) is skipped');
+  assert.equal(parseDeepInfra([]).length, 0, 'an empty list parses to no rows (never a row of 0)');
+  assert.equal(parseDeepInfra(null).length, 0, 'a null body parses to no rows');
+  assert.equal(parseDeepInfra({ data: DEEPINFRA_JSON }).length, 3, 'a {data:[...]} wrapper is accepted too');
+  // zero input is allowed when the output price is above 0; a zero or negative output is not a price
+  const edge = parseDeepInfra([
+    { model_name: 'x/zero-in', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0, cents_per_output_token: 0.0001 }, private: 0 },
+    { model_name: 'x/zero-out', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.0001, cents_per_output_token: 0 }, private: 0 },
+    { model_name: 'x/string-cents', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: '0.0000834', cents_per_output_token: '0.0002' }, private: 0 },
+    { model_name: 'x/no-pricing-type', type: 'text-generation', pricing: { cents_per_input_token: 0.0001, cents_per_output_token: 0.0002 }, private: 0 },
+    { model_name: 'x/private-flag-missing', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.0001, cents_per_output_token: 0.0002 } },
+  ]);
+  const e = Object.fromEntries(edge.map((m) => [m.id, m]));
+  assert.ok(e['x/zero-in'], '0 input with a positive output is kept');
+  assert.equal(e['x/zero-in'].input, 0);
+  assert.equal(e['x/zero-out'], undefined, 'a 0 output price is skipped');
+  assert.ok(e['x/string-cents'], 'string cents are read as numbers');
+  assert.equal(e['x/string-cents'].input, 0.834, '0.0000834 cents/token = $0.834 per 1M');
+  assert.equal(e['x/no-pricing-type'], undefined, 'pricing.type must be "tokens"');
+  assert.equal(e['x/private-flag-missing'], undefined, 'private must be 0');
 });
 
 test('parseAntSeed keeps trusted live listings, cheapest PAID offer per model, free kept apart', () => {
@@ -436,6 +495,62 @@ test('buildRows joins on normalized slug and vendor-prefix ids', () => {
   assert.equal(row('glm-5-3').cheapest, null, 'a free row never has a cheapest');
   assert.equal(freeRows(rows).length, 1);
   assert.equal(paidRows(rows).length, 9);
+});
+
+test('v23 buildRows: DeepInfra is a fifth priced source on the row, in cheapest, gap, snapshot and history', () => {
+  const v = parseVenice({ data: [
+    { id: 'qwen3-coder-30b-a3b-instruct', type: 'text', model_spec: { name: 'Qwen3 Coder 30B', pricing: { input: { usd: 0.5 }, output: { usd: 2 } } } },
+    { id: 'gemini-4-carbon', type: 'text', model_spec: { name: 'Gemini 4 Carbon', pricing: { input: { usd: 5 }, output: { usd: 25 } } } },
+  ] });
+  const di = parseDeepInfra(DEEPINFRA_JSON);
+  const r = buildRows(v, [], new Map(), null, di);
+  const qwen = r.find((x) => x.slug === 'qwen3-coder-30b-a3b-instruct');
+  assert.ok(qwen.deepinfra, 'DeepInfra matched the model by its normalized id (Qwen/Qwen3-Coder-30B-A3B-Instruct)');
+  assert.equal(qwen.deepinfra.input, 0.07);
+  assert.equal(qwen.deepinfra.output, 0.26);
+  assert.equal(qwen.deepinfra.blend, 0.1175, 'blend(0.07, 0.26) = 0.75*0.07 + 0.25*0.26');
+  assert.equal(qwen.matched, true, 'matched because DeepInfra lists it');
+  assert.equal(qwen.cheapest.source, 'deepinfra', 'DeepInfra wins cheapest when it is the lowest posted price');
+  assert.equal(qwen.cheapest.blend, 0.1175);
+  assert.equal(qwen.priciest.source, 'venice', 'venice blend 0.75*0.5+0.25*2 = 0.875');
+  assert.equal(qwen.gap_pct, 86.6, 'gap = (0.875-0.1175)/0.875 = 86.57%');
+  // the shared model: venice 5/25 (blend 10) vs deepinfra 0.0004/0.002 cents x 10000 = 4/20 (blend 8)
+  const carbon = r.find((x) => x.slug === 'gemini-4-carbon');
+  assert.equal(carbon.deepinfra.input, 4);
+  assert.equal(carbon.deepinfra.output, 20);
+  assert.equal(carbon.deepinfra.blend, 8);
+  assert.equal(carbon.cheapest.source, 'deepinfra', 'DeepInfra is cheaper than Venice on the blend (8 vs 10)');
+  assert.equal(carbon.priciest.source, 'venice');
+  // a model DeepInfra does not list has deepinfra: null and the other sources unchanged
+  const only = buildRows(parseVenice({ data: [{ id: 'venice-only-x', type: 'text', model_spec: { pricing: { input: { usd: 1 }, output: { usd: 2 } } } }] }), [], new Map(), null, di)[0];
+  assert.equal(only.deepinfra, null);
+  assert.equal(only.matched, false, 'unmatched when only Venice lists it');
+  assert.equal(only.cheapest.source, 'venice');
+  // snapshot: the DeepInfra pair is stored as `d`; the diff compares it; historyFor reads it back
+  const snap1 = makeSnapshot({ rows: r, fetched_at: '2026-12-30T00:05:00.000Z' }, '2026-12-30');
+  const sq = snap1.rows.find((x) => x.s === 'qwen3-coder-30b-a3b-instruct');
+  assert.deepEqual(sq.d, [0.07, 0.26], 'the snapshot stores the DeepInfra [input, output] pair as d');
+  assert.deepEqual(sq.v, [0.5, 2]);
+  // a price move on DeepInfra shows in diffSnapshots under source deepinfra
+  const r2 = buildRows(v, [], new Map(), null, parseDeepInfra([{ model_name: 'Qwen/Qwen3-Coder-30B-A3B-Instruct', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000014, cents_per_output_token: 0.000026 }, private: 0 }]));
+  const snap2 = makeSnapshot({ rows: r2, fetched_at: '2026-12-31T00:05:00.000Z' }, '2026-12-31');
+  const diff = diffSnapshots(snap1, snap2);
+  const mv = diff.prices.find((p) => p.slug === 'qwen3-coder-30b-a3b-instruct' && p.source === 'deepinfra');
+  assert.ok(mv, 'a DeepInfra price move is a diff price row');
+  assert.equal(mv.field, 'input');
+  assert.equal(mv.from, 0.07);
+  assert.equal(mv.to, 0.14, '0.000014 cents/token = $0.14 per 1M (doubled from 7e-6 cents)');
+  assert.equal(mv.dir, 'up');
+  const hist = historyFor([snap1, snap2], 'qwen3-coder-30b-a3b-instruct');
+  assert.equal(hist.days.length, 2);
+  assert.equal(hist.days[0].deepinfra.input, 0.07, 'history carries the DeepInfra price by day');
+  assert.equal(hist.days[1].deepinfra.input, mv.to);
+  // annotateRowFreshness: a matched row with a DeepInfra price carries its read time
+  annotateRowFreshness(r, { matched_at: '2026-12-30T00:06:00.000Z', read_at: { venice: '2026-12-30T00:05:00.000Z', deepinfra: '2026-12-30T00:05:30.000Z' }, stale: {} });
+  const q2 = r.find((x) => x.slug === 'qwen3-coder-30b-a3b-instruct');
+  assert.equal(q2.matched_at_by_source.deepinfra, '2026-12-30T00:05:30.000Z');
+  assert.equal(q2.oldest_source, 'venice', 'the oldest read used on the row is venice');
+  assert.deepEqual(q2.stale_sources, []);
 });
 
 test('gap and vs_openrouter are computed on the blend', () => {

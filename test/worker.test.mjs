@@ -15,7 +15,7 @@ const test = async (name, fn) => {
   }
 };
 
-import { VENICE, OPENROUTER, ANTSEED_PRICES, ANTSEED_SUMMARY, ANTSEED_SELLERS, SURPLUS_PRICES, SURPLUS_MARKETS, DIEM_SUPPLY_HEX, DIEM_STAKED_HEX, IDX_V6_COLS, IDX_SPOT_COLS, IDX_COLS, fakeD1, stubFetch } from './verify-fixtures.mjs';
+import { VENICE, OPENROUTER, ANTSEED_PRICES, ANTSEED_SUMMARY, ANTSEED_SELLERS, SURPLUS_PRICES, SURPLUS_MARKETS, DEEPINFRA, DIEM_SUPPLY_HEX, DIEM_STAKED_HEX, IDX_V6_COLS, IDX_SPOT_COLS, IDX_COLS, fakeD1, stubFetch } from './verify-fixtures.mjs';
 
 let seq = 0;
 const freshWorker = async () => (await import(`../worker/index.js?t=${++seq}`)).default;
@@ -2138,6 +2138,179 @@ await test('v17: /venues has one section per venue and says unavailable, never 0
   assert.equal(failed.res.status, 200);
   assert.ok(failed.text.includes('unavailable'), 'a failed venue says unavailable');
   assert.ok(!/NaN|undefined/.test(failed.text));
+});
+
+await test('v23: DeepInfra is a fifth venue — /api/prices, /venues, /prices, /api/health, MCP, snapshot, and unavailable never 0', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  // /api/prices carries the DeepInfra block, the counts and the source note
+  const pr = await call(worker, env, '/api/prices');
+  assert.equal(pr.res.status, 200);
+  const pj = JSON.parse(pr.text);
+  assert.equal(pj.counts.deepinfra_priced, 3, 'three DeepInfra rows parse from the fixture (private, embeddings, null-output and image rows skipped)');
+  assert.equal(pj.counts.matched_deepinfra, 1, 'gemini-4-carbon is matched to DeepInfra');
+  assert.ok(pj.source.deepinfra && pj.source.deepinfra.url === 'https://api.deepinfra.com/models/list', 'the source list names DeepInfra');
+  const carbon = pj.rows.find((r) => r.slug === 'gemini-4-carbon');
+  assert.ok(carbon.deepinfra, 'the row carries a deepinfra block');
+  assert.equal(carbon.deepinfra.input, 4, '0.0004 cents/token = $4 per 1M in');
+  assert.equal(carbon.deepinfra.output, 20);
+  assert.equal(carbon.deepinfra.blend, 8);
+  assert.ok(carbon.cheapest.note.includes('DeepInfra'), 'the cheapest note names DeepInfra among the posted list prices');
+  assert.equal(pj.deepinfra.ok, true);
+  assert.equal(pj.deepinfra.models_priced, 3);
+  assert.equal(pj.read_at_by_source.deepinfra !== null, true, 'the DeepInfra read time is on the payload');
+  assert.equal(pj.errors.deepinfra, undefined, 'no DeepInfra error on a good read');
+  // a model only DeepInfra lists (in the fixture, qwen3-coder) is NOT a board row (rows cover Venice models) — the matched row is gemini
+  assert.equal(pj.rows.some((r) => r.slug === 'qwen3-coder-30b-a3b-instruct'), false, 'rows still cover the priced Venice text models only');
+  // /api/model for the matched model, with the plain-text answer
+  const md = await call(worker, env, '/api/model?slug=gemini-4-carbon');
+  const mj = JSON.parse(md.text);
+  assert.equal(mj.model.deepinfra.input, 4, '/api/model carries the deepinfra block');
+  // /api/health names the DeepInfra source and its status
+  const hl = await call(worker, env, '/api/health');
+  const hj = JSON.parse(hl.text);
+  assert.equal(hj.deepinfra, 'ok');
+  assert.equal(hj.deepinfra_models_priced, 3);
+  assert.ok(hj.sources.deepinfra, 'health sources include deepinfra');
+  // /api/deepinfra
+  const di = await call(worker, env, '/api/deepinfra');
+  assert.equal(di.res.status, 200);
+  const dj = JSON.parse(di.text);
+  assert.equal(dj.ok, true);
+  assert.equal(dj.deepinfra.models_priced, 3);
+  assert.equal(dj.deepinfra.models_matched, 1);
+  // /venues has a DeepInfra section
+  const vn = await call(worker, env, '/venues');
+  assert.equal(vn.res.status, 200);
+  for (const s of ['id="deepinfra"', 'DeepInfra', 'api.deepinfra.com/models/list', 'cents_per_input_token', 'Cheapest on DeepInfra']) {
+    assert.ok(vn.text.includes(s), `/venues has ${s}`);
+  }
+  assert.ok(!/NaN|undefined/.test(vn.text));
+  // /prices has the DeepInfra columns, the filter option and the row values
+  const pp = await call(worker, env, '/prices');
+  assert.equal(pp.res.status, 200);
+  for (const s of ['DeepInfra in', 'DeepInfra out', 'cheaper-deepinfra', 'deepinfra']) {
+    assert.ok(pp.text.includes(s), `/prices has ${s}`);
+  }
+  assert.ok(pp.text.includes('data-src="venice openrouter antseed deepinfra surplus"') || pp.text.includes('deepinfra'), 'the row data-src names deepinfra');
+  // the CSV has the DeepInfra columns and the gemini values
+  const csv = await call(worker, env, '/api/prices.csv');
+  const head = csv.text.split('\n')[0];
+  assert.ok(head.includes('deepinfra_in') && head.includes('deepinfra_out') && head.includes('deepinfra_cache'), 'CSV header has the DeepInfra columns');
+  const gemLine = csv.text.split('\n').find((l) => l.startsWith('gemini-4-carbon,'));
+  assert.ok(gemLine && gemLine.includes(',4,20,'), 'the gemini CSV row carries 4 and 20');
+  // llms.txt names DeepInfra and its units
+  const llms = await call(worker, env, '/llms.txt');
+  assert.ok(llms.text.includes('DeepInfra') && llms.text.includes('cents x 10000'), 'llms.txt documents DeepInfra and its units');
+  // /about has the DeepInfra source row; /api-docs names /api/deepinfra
+  const ab = await call(worker, env, '/about');
+  assert.ok(ab.text.includes('api.deepinfra.com/models/list'), '/about documents the DeepInfra source');
+  const ad = await call(worker, env, '/api-docs');
+  assert.ok(ad.text.includes('/api/deepinfra') && ad.text.includes('DeepInfra'), '/api-docs names DeepInfra');
+  // MCP get_model_price includes the deepinfra block, and its answer/source list mention it
+  const mcpPost = async (body) => {
+    const res = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) }), env, { waitUntil: (p) => { try { Promise.resolve(p).catch(() => {}); } catch { /* ignore */ } } });
+    return { status: res.status, text: await res.text() };
+  };
+  const gm = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
+  const gp = JSON.parse(JSON.parse(gm.text).result.content[0].text);
+  assert.equal(gp.model.deepinfra.input, 4, 'MCP get_model_price carries the deepinfra block');
+  assert.ok(gp.sources.deepinfra, 'MCP get_model_price sources name deepinfra');
+  const tl = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  assert.ok(tl.text.includes('DeepInfra'), 'tools/list descriptions mention DeepInfra');
+  // a failed DeepInfra read: unavailable, never 0, and the other four sources still serve
+  stubFetch({ deepinfraFail: true });
+  const w2 = await freshWorker();
+  const fail = await call(w2, { DB: fakeD1() }, '/api/prices');
+  assert.equal(fail.res.status, 200);
+  const fj = JSON.parse(fail.text);
+  assert.equal(fj.deepinfra.ok, false);
+  assert.equal(fj.deepinfra.models_priced, null, 'a failed read is unavailable, never 0 models');
+  assert.equal(fj.deepinfra.models_matched, null, 'never 0 matched');
+  assert.equal(fj.counts.deepinfra_priced, null, 'the board count is null, never 0');
+  assert.equal(fj.counts.matched_deepinfra, null);
+  assert.ok(fj.errors.deepinfra, 'the failure is recorded in errors');
+  assert.ok(fj.counts.matched_openrouter > 0 && fj.counts.matched_antseed > 0 && fj.counts.matched_surplus > 0, 'the other four sources still serve');
+  // the stats keep the failed DeepInfra out of the win counts and priced-model counts, never as 0
+  const sf = await call(w2, { DB: fakeD1() }, '/api/stats');
+  assert.equal(sf.body.counts.deepinfra_priced, null);
+  assert.equal(sf.body.pricing.source_wins.deepinfra, null, 'a source that was not read won nothing, not 0');
+  assert.equal(sf.body.index.today.total_models.deepinfra, null, 'models priced on DeepInfra is unavailable, never 0');
+  const spf = await call(w2, { DB: fakeD1() }, '/stats');
+  assert.ok(spf.text.includes('unavailable') || spf.text.includes('—'), '/stats says unavailable, not 0');
+  assert.ok(!spf.text.includes('DeepInfra 0'), '/stats never prints DeepInfra 0 on a failed read');
+  assert.ok(!/NaN|undefined/.test(spf.text));
+  assert.equal(fj.rows.find((r) => r.slug === 'gemini-4-carbon').deepinfra, null, 'no deepinfra price on the row, never 0');
+  assert.ok(fj.rows.find((r) => r.slug === 'gemini-4-carbon').cheapest, 'cheapest still computed from the other sources');
+  const hf = JSON.parse((await call(w2, { DB: fakeD1() }, '/api/health')).text);
+  assert.equal(hf.deepinfra, 'unavailable');
+  assert.equal(hf.deepinfra_models_priced, null, 'never 0 models on a failed read');
+  const vf = await call(w2, { DB: fakeD1() }, '/venues');
+  assert.equal(vf.res.status, 200);
+  assert.ok(vf.text.includes('the DeepInfra column is empty, not zero'), '/venues says unavailable, not 0');
+  assert.ok(!/NaN|undefined/.test(vf.text));
+  const df = JSON.parse((await call(w2, { DB: fakeD1() }, '/api/deepinfra')).text);
+  assert.equal(df.ok, false);
+  assert.ok(df.deepinfra.error, 'the error is reported');
+  // an empty list is also unavailable, never "0 models"
+  stubFetch({ deepinfra: [] });
+  const w3 = await freshWorker();
+  const ef = JSON.parse((await call(w3, { DB: fakeD1() }, '/api/deepinfra')).text);
+  assert.equal(ef.ok, false);
+  assert.ok(ef.deepinfra.error.includes('no priced'), 'an empty list says no priced model, never a count of 0');
+});
+
+await test('v23: the daily snapshot stores DeepInfra prices as d and the diff/price_changes report a DeepInfra move', async () => {
+  // day 1
+  stubFetch();
+  const w1 = await freshWorker();
+  const env = { DB: fakeD1() };
+  const p1 = await call(w1, env, '/api/prices?fresh=1');
+  assert.equal(p1.res.status, 200);
+  // day 2: DeepInfra raises gemini-4-carbon input from 0.0004 to 0.0008 cents ($4 -> $8 per 1M)
+  const DEEP2 = DEEPINFRA.map((m) => (m.model_name === 'google/gemini-4-carbon' ? { ...m, pricing: { ...m.pricing, cents_per_input_token: 0.0008 } } : m));
+  stubFetch({ deepinfra: DEEP2 });
+  const w2 = await freshWorker();
+  const env2 = { DB: fakeD1() };
+  // store day 1 (the day before today) as the same board with gemini-4-carbon's DeepInfra input at $2:
+  // the live read today has it at $4, so the day diff must report a DeepInfra move 2 -> 4
+  const bd = JSON.parse((await call(w2, env2, '/api/board')).text);
+  const pair = (e) => (e ? [e.input, e.output] : null);
+  const day1Rows = bd.rows.map((r) => ({
+    k: r.key, s: r.slug,
+    v: pair(r.venice), o: pair(r.openrouter),
+    a: r.antseed && r.antseed.paid !== false ? pair(r.antseed) : null,
+    d: r.slug === 'gemini-4-carbon' ? [2, 20] : pair(r.deepinfra),
+    x: r.surplus && r.surplus.spot ? pair(r.surplus.spot) : null,
+    f: r.free === true ? 1 : 0,
+  }));
+  const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const day1 = JSON.stringify({ day: yday, fetched_at: `${yday}T00:05:00.000Z`, rows: day1Rows, diem: null, antseed: null, surplus: bd.surplus ? { markets: bd.surplus.markets ?? null, reference_models: bd.surplus.reference_models ?? null, spot_ok: bd.surplus.spot_ok === true, markets_read_at: bd.surplus.markets_read_at ?? null, spot_matched: bd.surplus.spot_matched ?? null } : null, counts: bd.counts ?? null });
+  await env2.DB.prepare('INSERT OR IGNORE INTO snapshots (day, json, created_at) VALUES (?, ?, ?)').bind(yday, day1, `${yday}T00:05:00.000Z`).run();
+  const ch = await call(w2, env2, '/api/changes');
+  assert.equal(ch.res.status, 200);
+  const cj = JSON.parse(ch.text);
+  assert.equal(cj.against_day, yday, 'the diff is against the stored day');
+  assert.ok(cj.coverage && cj.coverage.alarm === false, `the day pair is high coverage (${JSON.stringify(cj.coverage)})`);
+  const dRow = (cj.changes.prices ?? []).find((c) => c.slug === 'gemini-4-carbon' && c.source === 'deepinfra');
+  assert.ok(dRow, `a DeepInfra move shows in /api/changes (prices: ${JSON.stringify((cj.changes.prices ?? []).map((p) => `${p.slug}:${p.source}:${p.field}`))})`);
+  assert.equal(dRow.field, 'input');
+  assert.equal(dRow.from, 2);
+  assert.equal(dRow.to, 8, 'today read gemini-4-carbon at $8 per 1M in (0.0008 cents/token)');
+  assert.equal(dRow.dir, 'up');
+  // the /changes page (dayChanges view) reports DeepInfra as a compared source with one change
+  const page = await call(w2, env2, '/changes');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.text.includes('DeepInfra'), '/changes page names DeepInfra as a compared source');
+  assert.ok(page.text.includes('gemini-4-carbon'), 'and lists the changed model');
+  // the MCP price_changes tool carries by_source.deepinfra with the count
+  const mcp = await w2.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'price_changes', arguments: {} } }) }), env2, { waitUntil: (p) => { try { Promise.resolve(p).catch(() => {}); } catch { /* ignore */ } } });
+  const mp = JSON.parse(JSON.parse(await mcp.text()).result.content[0].text);
+  assert.ok(mp.by_source.deepinfra, 'MCP price_changes by_source carries deepinfra');
+  assert.equal(mp.by_source.deepinfra.compared, true);
+  assert.equal(mp.by_source.deepinfra.changes, 1, 'exactly the one DeepInfra change');
+  assert.ok((mp.changes ?? []).some((c) => c.slug === 'gemini-4-carbon' && c.source === 'deepinfra'), 'and the DeepInfra change is listed');
 });
 
 await test('v17: /diem shows supply, staked and share staked — counts only, never a price', async () => {

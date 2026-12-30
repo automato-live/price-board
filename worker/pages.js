@@ -1,6 +1,6 @@
 // worker/pages.js — v17: the dedicated research pages of the price board site:
 //   GET /prices   searchable, sortable model table by venue: cheapest place, gap, per-venue prices
-//   GET /venues   one section per venue: Venice, OpenRouter, AntSeed, Surplus Intelligence
+//   GET /venues   one section per venue: Venice, OpenRouter, AntSeed, DeepInfra, Surplus Intelligence
 //   GET /diem     DIEM supply, staked and history (counts only, never a price)
 // Every page is server-rendered inside the shared shell (worker/site.js): sticky nav with the
 // active page marked, breadcrumbs, footer, dark mode. No external asset, no hand-typed price:
@@ -24,9 +24,9 @@ export const p1m = (n) => {
 export const pct1 = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? '—' : `${Math.round(Number(n) * 10) / 10}%`);
 const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
 const num = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) ? null : Number(n));
-const srcCls = (s) => (s === 'venice' ? 'v' : s === 'openrouter' ? 'o' : s === 'antseed' ? 'a' : 's');
+const srcCls = (s) => (s === 'venice' ? 'v' : s === 'openrouter' ? 'o' : s === 'antseed' ? 'a' : s === 'deepinfra' ? 'd' : 's');
 const pill = (s, spot = false) => `<span class="pill ${srcCls(s)}">${esc(s)}${spot ? ' spot' : ''}</span>`;
-const SOURCE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', surplus: 'Surplus' };
+const SOURCE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', deepinfra: 'DeepInfra', surplus: 'Surplus' };
 const tile = (k, v, n = '') => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>${n ? `<div class="n">${esc(n)}</div>` : ''}</div>`;
 
 /** One board read -> the row's per-venue tags for the filter select on /prices. */
@@ -37,13 +37,14 @@ function rowTags(r) {
   if (r.cheapest && r.cheapest.source === 'venice') t.push('cheaper-venice');
   if (r.cheapest && r.cheapest.source === 'openrouter') t.push('cheaper-openrouter');
   if (r.cheapest && r.cheapest.source === 'antseed') t.push('cheaper-antseed');
+  if (r.cheapest && r.cheapest.source === 'deepinfra') t.push('cheaper-deepinfra');
   if (r.cheapest && r.cheapest.source === 'surplus') t.push('cheaper-surplus');
   if (r.venice && r.openrouter && r.venice.blend < r.openrouter.blend) t.push('cheaper-venice');
   if (r.venice && r.openrouter && r.openrouter.blend < r.venice.blend) t.push('cheaper-openrouter');
   return [...new Set(t)].join(' ');
 }
 
-/** GET /prices — the full model table: every priced row across the four venues, with the
+/** GET /prices — the full model table: every priced row across the five venues, with the
  *  cheapest place, its blended price and the % gap; free listings kept apart. Server-rendered,
  *  then one small inline script adds live search, the filter and column sorting (no JS: the
  *  table is still complete and ?q= filters on the server). */
@@ -78,13 +79,14 @@ export function pricesPageHtml({ board = {}, stats = null, fetchedAt = null, q =
     const v = r.venice ?? null;
     const o = r.openrouter ?? null;
     const a = r.antseed && r.antseed.paid !== false ? r.antseed : null;
+    const d = r.deepinfra ?? null;
     const s = r.surplus ?? null;
     const ref = s && s.reference ? s.reference : null;
     const spot = s && s.spot ? s.spot : null;
     const ch = r.cheapest ?? null;
     const gap = num(r.gap_pct);
     const search = `${String(r.name ?? '').toLowerCase()} ${String(r.slug ?? '').toLowerCase()}`;
-    const srcTxt = [v ? 'venice' : '', o ? 'openrouter' : '', a ? 'antseed' : '', ref || spot ? 'surplus' : ''].filter(Boolean).join(' ');
+    const srcTxt = [v ? 'venice' : '', o ? 'openrouter' : '', a ? 'antseed' : '', d ? 'deepinfra' : '', ref || spot ? 'surplus' : ''].filter(Boolean).join(' ');
     return `<tr data-search="${esc(search)}" data-src="${esc(srcTxt)}" data-tags="${esc(rowTags(r))}">`
       + `<td class="left"><a href="/m/${encodeURIComponent(r.slug)}">${esc(r.name ?? r.slug)}</a><br><span class="tiny mono muted">${esc(r.slug)}</span></td>`
       + `<td class="left">${ch ? pill(ch.source, ch.spot === true) : '<span class="muted">—</span>'}</td>`
@@ -92,6 +94,7 @@ export function pricesPageHtml({ board = {}, stats = null, fetchedAt = null, q =
       + (ch && num(ch.input) !== null ? `<td data-v="${esc(String(ch.input))}">${esc(p1m(ch.input))}</td><td data-v="${esc(String(ch.output))}">${esc(p1m(ch.output))}</td>` : '<td class="muted">—</td><td class="muted">—</td>')
       + inOut(v) + inOut(o)
       + (a ? inOut(a) : '<td class="muted">—</td><td class="muted">—</td>')
+      + (d ? inOut(d) : '<td class="muted">—</td><td class="muted">—</td>')
       + (ref ? `<td data-v="${esc(String(ref.input))}">${esc(p1m(ref.input))}</td><td data-v="${esc(String(ref.output))}">${esc(p1m(ref.output))}</td>` : '<td class="muted">—</td><td class="muted">—</td>')
       + (spot ? `<td data-v="${esc(String(spot.input))}">${esc(p1m(spot.input))}</td><td data-v="${esc(String(spot.output))}">${esc(p1m(spot.output))}</td>` : '<td class="muted">—</td><td class="muted">—</td>')
       + (spot && spot.sellers_this_model !== null && spot.sellers_this_model !== undefined ? `<td data-v="${esc(String(spot.sellers_this_model))}">${esc(fmtNum(spot.sellers_this_model))}</td>` : '<td class="muted">—</td>')
@@ -125,6 +128,7 @@ export function pricesPageHtml({ board = {}, stats = null, fetchedAt = null, q =
 <th data-sort="num">Venice in<span class="arrow">↕</span></th><th data-sort="num">Venice out<span class="arrow">↕</span></th>
 <th data-sort="num">OpenRouter in<span class="arrow">↕</span></th><th data-sort="num">OpenRouter out<span class="arrow">↕</span></th>
 <th data-sort="num">AntSeed in<span class="arrow">↕</span></th><th data-sort="num">AntSeed out<span class="arrow">↕</span></th>
+<th data-sort="num">DeepInfra in<span class="arrow">↕</span></th><th data-sort="num">DeepInfra out<span class="arrow">↕</span></th>
 <th data-sort="num">Surplus ref in<span class="arrow">↕</span></th><th data-sort="num">Surplus ref out<span class="arrow">↕</span></th>
 <th data-sort="num">Spot in<span class="arrow">↕</span></th><th data-sort="num">Spot out<span class="arrow">↕</span></th>
 <th data-sort="num">Spot sellers (this model)<span class="arrow">↕</span></th>
@@ -138,7 +142,7 @@ export function pricesPageHtml({ board = {}, stats = null, fetchedAt = null, q =
   const pageBody = `<main class="wrap">
 <header class="pagehead">
   <h1>Prices <em>per model, per venue.</em></h1>
-  <p class="sub">Every priced model the board matched across Venice, OpenRouter, AntSeed and Surplus Intelligence, USD per 1M tokens: the cheapest place, its blended price, the gap, and what each venue charges. Read live at ${esc(when(readAt))} UTC · ${esc(fmtNum(counts.matched_total ?? counts.matched_any ?? 0))} matched models · ${esc(fmtNum(counts.free_rows ?? 0))} free listings kept apart.</p>
+  <p class="sub">Every priced model the board matched across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, USD per 1M tokens: the cheapest place, its blended price, the gap, and what each venue charges. Read live at ${esc(when(readAt))} UTC · ${esc(fmtNum(counts.matched_total ?? counts.matched_any ?? 0))} matched models · ${esc(fmtNum(counts.free_rows ?? 0))} free listings kept apart.</p>
 </header>
 ${errBanner}
 <div class="controls">
@@ -150,12 +154,13 @@ ${errBanner}
     <option value="cheaper-venice">Cheapest on Venice</option>
     <option value="cheaper-openrouter">Cheapest on OpenRouter</option>
     <option value="cheaper-antseed">Cheapest on AntSeed</option>
+    <option value="cheaper-deepinfra">Cheapest on DeepInfra</option>
     <option value="cheaper-surplus">Cheapest on Surplus</option>
   </select>
 </div>
 <div class="panel flush" style="padding:10px 12px">
 ${tableHtml}
-<p class="tiny muted" style="margin:8px 0 0">Blended price = 0.75 × input + 0.25 × output, USD per 1M tokens. Click a column heading to sort. A missing price is “—”, never 0; a source that failed to answer shows in the banner above and leaves its column empty. A Surplus spot ask is a live spot market that varies per offer; its reference price is the listed one. “Spot sellers (this model)” is upstream num_sellers (distinct sellers on that model); Surplus also publishes a healthy_seller_count counted per provider, which can be higher and is not a subset of it. AntSeed is the cheapest trusted seller's listed price, not a sale.</p>
+<p class="tiny muted" style="margin:8px 0 0">Blended price = 0.75 × input + 0.25 × output, USD per 1M tokens. Click a column heading to sort. A missing price is “—”, never 0; a source that failed to answer shows in the banner above and leaves its column empty. A Surplus spot ask is a live spot market that varies per offer; its reference price is the listed one. “Spot sellers (this model)” is upstream num_sellers (distinct sellers on that model); Surplus also publishes a healthy_seller_count counted per provider, which can be higher and is not a subset of it. AntSeed is the cheapest trusted seller's listed price, not a sale; DeepInfra is its public list price per 1M tokens (cents per token x 10000).</p>
 </div>
 ${free.length ? `<section class="panel" id="free">
 <h2 style="margin-top:0">Free listings ($0)</h2>
@@ -221,7 +226,7 @@ ${free.length ? `<section class="panel" id="free">
 
   return pageShell({
     title: 'Prices — every model, every venue — inference price board',
-    description: 'Searchable, sortable table of what each AI model costs per 1M tokens on Venice, OpenRouter, AntSeed and Surplus Intelligence: cheapest place, blended price and % gap.',
+    description: 'Searchable, sortable table of what each AI model costs per 1M tokens on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence: cheapest place, blended price and % gap.',
     active: 'prices',
     trail: [{ label: 'Prices' }],
     fetchedAt: readAt,
@@ -304,6 +309,22 @@ ${winTable('openrouter')}
 <p class="tiny muted">OpenRouter is the benchmark column: <span class="mono">vs_openrouter</span> on every row of <a href="/api/prices">/api/prices</a> says which of Venice and OpenRouter is cheaper and by how much.</p>
 </section>`;
 
+  // v23: DeepInfra — its public model list, prices in cents per token (USD per 1M = cents x 10000)
+  const di = board.deepinfra ?? {};
+  const diSec = `<section class="panel" id="deepinfra">
+<h2 style="margin-top:0">${pill('deepinfra')} DeepInfra</h2>
+<p class="sub">DeepInfra's public model list, <span class="mono">api.deepinfra.com/models/list</span>: <span class="mono">pricing.cents_per_input_token</span> and <span class="mono">cents_per_output_token</span> are in cents per token, so USD per 1M tokens = cents × 10000 (7e-6 → $0.07/M in). Kept only: <span class="mono">type: "text-generation"</span>, <span class="mono">pricing.type: "tokens"</span>, <span class="mono">private: 0</span>, and a finite input price with an output price above 0. Private models, embeddings and non-token prices are skipped, never 0.</p>
+${di.ok === false || errs.deepinfra ? `<p><span class="pill bad">unavailable</span> <span class="tiny muted">${esc(String(errs.deepinfra ?? di.error ?? 'api.deepinfra.com did not answer').slice(0, 140))} — the DeepInfra column is empty, not zero.</span></p>` : `<p class="tiny muted">Model list read at ${esc(when(di.fetched_at))} UTC.</p>`}
+<div class="tiles cols-3">
+${tile('Priced models', di.ok === false || errs.deepinfra ? 'unavailable' : fmtNum(counts.deepinfra_priced), 'text-generation, public, priced per token')}
+${tile('Matched to Venice', di.ok === false || errs.deepinfra ? 'unavailable' : fmtNum(counts.matched_deepinfra), 'same model on both')}
+${tile('Cheapest on', wins && wins.total ? fmtNum(wins.deepinfra ?? 0) : '—', winLine('deepinfra'))}
+</div>
+<h3>Cheapest on DeepInfra</h3>
+${winTable('deepinfra')}
+<p class="tiny muted">DeepInfra rows carry a <span class="mono">deepinfra</span> block on every row of <a href="/api/prices">/api/prices</a> (<span class="mono">deepinfra != null</span>) and the cached input price when <span class="mono">rate_per_input_token_cached</span> is listed.</p>
+</section>`;
+
   const asSec = `<section class="panel" id="antseed">
 <h2 style="margin-top:0">${pill('antseed')} AntSeed</h2>
 <p class="sub">A peer-to-peer market where sellers advertise models by the token. The board reads the trusted, live listings from <span class="mono">antseedstats.com/api/v1/prices?trusted=true</span> (CC BY 4.0, antseedstats.com) and keeps the cheapest paid listing per model. An AntSeed listing is what a seller advertises, not a sale.</p>
@@ -346,12 +367,13 @@ ${spotOk && Array.isArray(spStats.top) && spStats.top.length ? `<h3>Biggest live
 
   const body = `<main class="wrap">
 <header class="pagehead">
-  <h1>The four <em>venues.</em></h1>
+  <h1>The five <em>venues.</em></h1>
   <p class="sub">What each venue lists, what it is cheapest on, and how fresh the read is — from the same board read as <a href="/prices">/prices</a>, at ${esc(when(readAt))} UTC. A venue that failed to answer says unavailable, never 0.</p>
 </header>
 ${veniceSec}
 ${orSec}
 ${asSec}
+${diSec}
 ${spSec}
 <section class="panel" id="method">
 <h3>How the venues are compared</h3>
@@ -364,8 +386,8 @@ ${spSec}
 </main>`;
 
   return pageShell({
-    title: 'Venues — Venice, OpenRouter, AntSeed, Surplus — inference price board',
-    description: 'What each venue lists and what it is cheapest on: Venice, OpenRouter, AntSeed and Surplus Intelligence, from the same live board read.',
+    title: 'Venues — Venice, OpenRouter, AntSeed, DeepInfra, Surplus — inference price board',
+    description: 'What each venue lists and what it is cheapest on: Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, from the same live board read.',
     active: 'venues',
     trail: [{ label: 'Venues' }],
     fetchedAt: readAt,
