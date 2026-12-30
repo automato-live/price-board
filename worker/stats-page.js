@@ -7,8 +7,8 @@ import {
   gapHistogramSvg, sourceWinsSvg, sellersBarSvg, diemLineSvg, indexHistorySvg,
   modelBadge, siteBadge, badgeSnippets,
 } from './charts.js';
+import { pageShell, esc as xesc } from './site.js';
 
-const xesc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pct = (n) => (typeof n === 'number' && Number.isFinite(n) ? `${Math.round(n * 10) / 10}%` : '—');
 const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
 /** USD per 1M tokens, more decimals for a small price and never padded past 2:
@@ -39,34 +39,7 @@ const signedP1m = (n) => {
   return `${v > 0 ? '+' : v < 0 ? '-' : ''}${p1m(Math.abs(v))}`;
 };
 
-const STATS_CSS = `:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2a3340;--txt:#e6edf3;--dim:#93a1b1;--accent:#7ee787;--accent2:#79c0ff;--warn:#f0b86e;--bad:#ff7b72}
-*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
-body{padding:14px 12px 44px;max-width:820px;margin:0 auto;-webkit-text-size-adjust:100%}
-h1{font-size:22px;line-height:1.2;margin:2px 0 4px}h2{font-size:16px;margin:0 0 8px}h3{font-size:13px;margin:12px 0 6px}
-a{color:var(--accent2);text-decoration:none}a:hover{text-decoration:underline}
-.nav{color:var(--dim)}.sub,.muted{color:var(--dim)}.tiny{font-size:12px}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:12px}
-.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:4px}
-@media(min-width:640px){.tiles{grid-template-columns:repeat(4,1fr)}}
-.tile{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 10px}
-.tile .k{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.4px}
-.tile .v{font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
-.tile .n{font-size:11px;color:var(--dim);margin-top:2px}
-.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11.5px;border:1px solid var(--line);background:var(--panel2);color:var(--dim);white-space:nowrap}
-.pill.warn{color:var(--warn);border-color:#5a4526}.pill.a{color:var(--accent);border-color:#2c5237}
-table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{padding:7px 6px;text-align:right;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
-th{color:var(--dim);font-weight:600;font-size:12px}th.left,td.left{text-align:left}
-.chartwrap{margin-top:8px;overflow-x:auto}
-.chartwrap svg{display:block;width:100%;max-width:100%;height:auto}
-pre{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 10px;overflow-x:auto;margin:6px 0 10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#c9d1d9}
-.badgerow{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:6px}
-.badgerow img{display:block;height:20px;width:auto}
-ul{margin:6px 0 0;padding-left:20px}li{margin:4px 0}
-.delta{margin:10px 0 2px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);font-size:13.5px}
-.scroll{overflow-x:auto}
-footer{margin-top:24px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}`;
+
 
 const tile = (k, v, n = '') => `<div class="tile"><div class="k">${xesc(k)}</div><div class="v">${xesc(v)}</div>${n ? `<div class="n">${xesc(n)}</div>` : ''}</div>`;
 
@@ -274,18 +247,15 @@ ${(spot.top ?? []).length ? `<table><thead><tr><th class="left">Model</th><th>Li
   const siteSnip = badgeSnippets({ origin: base, imgPath: '/badge/site.svg', linkPath: '/', alt: 'inference prices: matched models and median gap' });
   const siteB = siteBadge(st);
 
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Inference statistics — price board</title>
-<meta name="description" content="Live inference statistics: Venice, OpenRouter, AntSeed and Surplus Intelligence prices for the same matched models, the median and average gap, a gap histogram, which source is cheapest, AntSeed seller concentration on-chain, DIEM staked over time and Surplus spot discounts.">
-<style>${STATS_CSS}</style>
-</head>
-<body>
-<p class="tiny nav"><a href="/">← price board</a> · <a href="/changes">changes by day</a> · <a href="/calculator">cost calculator</a> · <a href="/mcp">MCP for agents</a> · <a href="/cards">stat cards</a> · <a href="/cards#embed">embeddable charts</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/stats" class="mono">/api/stats</a></p>
-<header>
+  return pageShell({
+    title: 'Inference statistics — price board',
+    description: 'Live inference statistics: Venice, OpenRouter, AntSeed and Surplus Intelligence prices for the same matched models, the median and average gap, a gap histogram, which source is cheapest, AntSeed seller concentration on-chain, DIEM staked over time and Surplus spot discounts.',
+    active: 'stats',
+    trail: [{ label: 'Statistics' }],
+    fetchedAt: readAt,
+    body: `<main class="wrap">
+<nav class="daybar" aria-label="On this page"><a href="#today">Today</a><a href="#index">Index</a><a href="#movers">Movers</a><a href="#freshness">Freshness</a><a href="#gaps">Gaps</a><a href="#antseed">AntSeed</a><a href="#diem">DIEM</a><a href="#surplus">Surplus</a><a href="#badges">Badges</a></nav>
+<header class="pagehead">
   <h1>Inference statistics</h1>
   <p class="sub">The same model priced on Venice, OpenRouter, AntSeed and Surplus Intelligence, and what the on-chain numbers say. Server-rendered from a live read at ${xesc(when(readAt))} UTC${st.day ? ` · day ${xesc(st.day)}` : ''}. No key, no client script.</p>
 </header>
@@ -368,14 +338,11 @@ ${freshSection}
 <pre>${xesc(badgeSnippets({ origin: base, imgPath: `/badge/${encodeURIComponent(ex.slug)}.svg`, linkPath: `/m/${encodeURIComponent(ex.slug)}`, alt: `${ex.slug} inference price: ${b.value}` }).html)}</pre>`;
   }).join('') : '<p class="muted">No matched model with a price yet, so no model badge examples.</p>'}
   <p class="tiny muted">Any slug works: <span class="mono">/badge/&lt;slug&gt;.svg</span> — the slug is the same one <a href="/api/prices">/api/prices</a> lists.</p>
+  <p class="tiny muted">Every badge, the two embeddable charts and all the stat cards, with copy-paste Markdown and HTML: <a href="/cards#embed">/cards#embed</a> · the chart gallery is <a href="/charts">/charts</a>.</p>
 </section>
-
-<footer>
-  <p>Data as of ${xesc(when(readAt))} UTC. Sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0, antseedstats.com), Surplus Intelligence, DIEM via Base eth_call. JSON for everything on this page: <a href="/api/stats" class="mono">/api/stats</a> · stat cards for posting: <a href="/cards">/cards</a>.</p>
-  <p>Nothing here is investment advice.</p>
-</footer>
-</body>
-</html>`;
+</main>`,
+    noSearchScript: true,
+  });
 }
 
 // small alias so a missing trend never throws

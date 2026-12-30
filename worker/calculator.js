@@ -19,6 +19,8 @@
 // them without a DOM, and the same functions are also inlined into the page script by
 // calcClientScript() (their .toString()), so the page and the tests run one implementation.
 
+import { NAV, NAV_CSS, siteNav } from './site.js';
+
 export const CALC_DAYS = 30;
 
 // Presets: the workload shapes the question is asked about, tokens in millions per day.
@@ -729,9 +731,10 @@ export function calculatorPageHtml({ origin = '', fetchedAt = null, modelCount =
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Workload cost calculator — price board</title>
 <meta name="description" content="Pick a model, enter input and output tokens per day, and see the monthly bill (30 days) on Venice, OpenRouter, AntSeed and Surplus Intelligence — sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload. Or add several models to a stack and see which venue is cheapest for the whole stack.">
-<style>${CALC_CSS}</style>
+<style>${CALC_CSS}${NAV_CSS}</style>
 </head>
 <body>
+${siteNav({ active: 'calculator', search: false })}
 <p class="tiny nav"><a href="/">← price board</a> · <a href="/stats">stats</a> · <a href="/changes">changes</a> · <a href="/cards">stat cards</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/prices" class="mono">/api/prices</a></p>
 <header>
   <h1>Workload cost calculator</h1>

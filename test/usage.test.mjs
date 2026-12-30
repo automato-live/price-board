@@ -46,6 +46,11 @@ await test('normalizePath: page, api, mcp, card, badge, feed and unknown paths a
   assert.deepEqual(n('/changes/'), { path: '/changes', path_group: 'page' });
   assert.deepEqual(n('/calculator'), { path: '/calculator', path_group: 'page' });
   assert.deepEqual(n('/cards'), { path: '/cards', path_group: 'page' });
+  // v17: each new page keeps its own name in top_paths and counts as a page view
+  for (const pg of ['/prices', '/venues', '/diem', '/charts', '/api-docs', '/about']) {
+    assert.deepEqual(n(pg), { path: pg, path_group: 'page' }, `${pg} is a page view under its own name`);
+    assert.deepEqual(n(pg + '/'), { path: pg, path_group: 'page' }, `${pg}/ normalises to ${pg}`);
+  }
   assert.deepEqual(n('/m/gemini-4-carbon'), { path: '/m/gemini-4-carbon', path_group: 'page' });
   assert.deepEqual(n('/model/Gemini-4-Carbon/'), { path: '/m/gemini-4-carbon', path_group: 'page' });
   assert.deepEqual(n('/m/not%20a%20slug'), { path: '/m/*', path_group: 'page' }, 'an unsafe slug collapses to a wildcard');

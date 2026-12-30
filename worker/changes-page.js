@@ -2,8 +2,9 @@
 // price change per UTC day across the stored daily snapshots (Venice, OpenRouter, AntSeed, Surplus).
 // No client script and no external assets. A day with no price change says "no changes"; a source
 // that was not read on both days says "unavailable", never 0.
+// v17: rendered inside the site's shared shell (sticky nav, breadcrumbs, footer, design tokens).
 
-const xesc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+import { pageShell, esc as xesc } from './site.js';
 const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
 const pctTxt = (n) => (typeof n === 'number' && Number.isFinite(n) ? `${n > 0 ? '+' : ''}${Math.round(n * 10) / 10}%` : '—');
 
@@ -25,33 +26,7 @@ const signedP1m = (n) => {
 
 const SOURCE_LABEL = { venice: 'Venice', openrouter: 'OpenRouter', antseed: 'AntSeed', surplus: 'Surplus' };
 
-const CHANGES_CSS = `:root{--bg:#0e1116;--panel:#161b22;--panel2:#1c232c;--line:#2a3340;--txt:#e6edf3;--dim:#93a1b1;--accent:#7ee787;--accent2:#79c0ff;--warn:#f0b86e;--bad:#ff7b72}
-*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
-body{padding:14px 12px 44px;max-width:820px;margin:0 auto;-webkit-text-size-adjust:100%}
-h1{font-size:22px;line-height:1.2;margin:2px 0 4px}h2{font-size:16px;margin:0 0 8px}h3{font-size:13px;margin:12px 0 6px}
-a{color:var(--accent2);text-decoration:none}a:hover{text-decoration:underline}
-.nav{color:var(--dim)}.sub,.muted{color:var(--dim)}.tiny{font-size:12px}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:12px}
-.tiles{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:4px}
-@media(min-width:640px){.tiles{grid-template-columns:repeat(4,1fr)}}
-.tile{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 10px}
-.tile .k{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.4px}
-.tile .v{font-size:19px;font-weight:700;font-variant-numeric:tabular-nums;margin-top:2px}
-.tile .n{font-size:11px;color:var(--dim);margin-top:2px}
-.pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11.5px;border:1px solid var(--line);background:var(--panel2);color:var(--dim);white-space:nowrap}
-.pill.warn{color:var(--warn);border-color:#5a4526}.pill.a{color:var(--accent);border-color:#2c5237}.pill.bad{color:var(--bad);border-color:#5a2626}
-table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{padding:7px 6px;text-align:right;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
-th{color:var(--dim);font-weight:600;font-size:12px}th.left,td.left{text-align:left}
-.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
-.daybar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:8px}
-.daybar a,.daybar span.cur{display:inline-block;padding:3px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel2);font-size:12.5px;white-space:nowrap}
-.daybar span.cur{color:var(--txt);border-color:#2c5237;background:#16241c}
-.delta{margin:10px 0 2px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2);font-size:13.5px}
-.delta.lowcov{border-color:#5a2626;background:#20161a}
-ul{margin:6px 0 0;padding-left:20px}li{margin:4px 0}
-footer{margin-top:24px;font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:12px}`;
+
 
 const tile = (k, v, n = '') => `<div class="tile"><div class="k">${xesc(k)}</div><div class="v">${xesc(v)}</div>${n ? `<div class="n">${xesc(n)}</div>` : ''}</div>`;
 
@@ -144,19 +119,15 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
     return `<p class="tiny muted" id="gap">Gap: ${xesc(g.models_with_gap)} model${g.models_with_gap === 1 ? '' : 's'} with a gap${g.median_gap_pct !== null && g.median_gap_pct !== undefined ? `, median ${xesc(g.median_gap_pct)}%` : ''}.</p>`;
   })();
 
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Price changes${day ? ` — ${xesc(day)}` : ''} — price board</title>
-<meta name="description" content="Every inference price change per UTC day across Venice, OpenRouter, AntSeed and Surplus Intelligence: model, source, old and new price per 1M tokens, % change and direction.">
-<link rel="alternate" type="application/atom+xml" title="Price board changes" href="${xesc(base)}/feed.xml">
-<style>${CHANGES_CSS}</style>
-</head>
-<body>
-<p class="tiny nav"><a href="/">← price board</a> · <a href="/stats">stats</a> · <a href="/calculator">cost calculator</a> · <a href="/feed.xml">Atom feed</a> · <a href="/llms.txt">llms.txt</a> · <a href="/api/changes" class="mono">/api/changes</a></p>
-<header>
+  return pageShell({
+    title: `Price changes${day ? ` — ${day}` : ''} — price board`,
+    description: 'Every inference price change per UTC day across Venice, OpenRouter, AntSeed and Surplus Intelligence: model, source, old and new price per 1M tokens, % change and direction.',
+    active: 'changes',
+    trail: [{ label: 'Changes' }],
+    fetchedAt: readAt,
+    head: `<link rel="alternate" type="application/atom+xml" title="Price board changes" href="${xesc(base)}/feed.xml">`,
+    body: `<main class="wrap">
+<header class="pagehead">
   <h1>Price changes${day ? ` — ${xesc(day)}` : ''}</h1>
   <p class="sub">Every price change stored for the day across Venice, OpenRouter, AntSeed and Surplus Intelligence, USD per 1M tokens, input and output listed separately. Read at ${xesc(when(readAt))} UTC${day ? ` · ${head}` : ''}. No key, no client script.</p>
 </header>
@@ -203,11 +174,7 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
     <li>Nothing here is investment advice.</li>
   </ul>
 </section>
-
-<footer>
-  <p>Data as of ${xesc(when(readAt))} UTC. Sources: Venice, OpenRouter, antseedstats.com (CC BY 4.0, antseedstats.com), Surplus Intelligence, DIEM via Base eth_call. Statistics: <a href="/stats">/stats</a> · JSON: <a href="/api/changes" class="mono">/api/changes</a> · Atom: <a href="/feed.xml">/feed.xml</a>.</p>
-  <p>Nothing here is investment advice.</p>
-</footer>
-</body>
-</html>`;
+</main>`,
+    noSearchScript: true,
+  });
 }

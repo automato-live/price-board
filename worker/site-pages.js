@@ -1,0 +1,333 @@
+// worker/site-pages.js — v17: the landing page (GET /), the embeddable charts gallery
+// (GET /charts), the API docs (GET /api-docs) and the methods page (GET /about).
+// All four render inside the shared shell (worker/site.js) from data already read by the worker:
+// the board read, the /api/stats payload, the daily index and the stored-snapshot daily brief.
+// Nothing is hand-typed: a failed read says "unavailable", never 0.
+
+import { pageShell, esc, NAV, NAV_MORE } from './site.js';
+import { fmtNum, fmtUsd } from './stats.js';
+import { p1m, pct1 } from './pages.js';
+import { embedGalleryHtml } from './chart.js';
+import { indexHistorySvg, diemLineSvg } from './charts.js';
+import { CARD_NAMES, CARD_TITLES } from './cards.js';
+
+const when = (iso) => String(iso ?? '').replace('T', ' ').slice(0, 16);
+const srcCls = (s) => (s === 'venice' ? 'v' : s === 'openrouter' ? 'o' : s === 'antseed' ? 'a' : 's');
+const pill = (s, spot = false) => `<span class="pill ${srcCls(s)}">${esc(s)}${spot ? ' spot' : ''}</span>`;
+const tile = (k, v, n = '') => `<div class="tile"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>${n ? `<div class="n">${esc(n)}</div>` : ''}</div>`;
+
+/** GET / — the landing page: the headline price index, four key stats, the brief of the day,
+ *  and the links to every page and data endpoint. Server-rendered, no client script needed. */
+export function landingPageHtml({ board = {}, stats = null, index = null, brief = null, fetchedAt = null, origin = '' } = {}) {
+  const st = stats ?? {};
+  const b = board ?? {};
+  const counts = b.counts ?? {};
+  const readAt = fetchedAt ?? b.fetched_at ?? null;
+  const idx = index ?? null;
+  const today = idx?.today ?? null;
+  const delta = idx?.delta ?? null;
+  const history = Array.isArray(idx?.history) ? idx.history : [];
+  const pricing = st.pricing ?? {};
+  const errs = b.errors ?? {};
+  const errKeys = Object.keys(errs);
+
+  // ── the headline index ──
+  const gapNow = today && today.median_gap_pct !== null && today.median_gap_pct !== undefined
+    ? Number(today.median_gap_pct) : (pricing.median_gap_pct ?? null);
+  const gapDelta = delta && delta.median_gap_pct !== null && delta.median_gap_pct !== undefined ? Number(delta.median_gap_pct) : null;
+  const deltaTxt = gapDelta === null ? '' : ` <span class="pill ${gapDelta >= 0 ? 'warn' : 'ok'}">${gapDelta > 0 ? '+' : ''}${esc(fmtNum(gapDelta, 1))} pts vs ${esc(delta.against_day ?? 'yesterday')}</span>`;
+  const indexCard = `<div class="card" id="c-index">
+  <div class="k">Daily price index · median gap</div>
+  <div class="v" id="c-index-v">${gapNow === null || gapNow === undefined ? 'unavailable' : esc(pct1(gapNow))}</div>
+  <div class="n" id="c-index-n">${gapNow === null || gapNow === undefined ? 'no matched model priced on two venues yet' : `cheapest vs priciest venue, across ${esc(fmtNum(today?.matched ?? counts.matched_total ?? 0))} matched models${deltaTxt}`}</div>
+</div>`;
+  let indexChart = '';
+  if (history.length >= 2) {
+    try { indexChart = indexHistorySvg(history, { width: 640, height: 210 }); } catch { indexChart = ''; }
+  }
+  const indexPanel = `<section class="panel" id="index-panel">
+  <h2 style="margin-top:0">The daily index${idx?.from_day ? ` <span class="tiny muted">${esc(idx.from_day)} → ${esc(idx.to_day ?? idx.today?.day ?? '')}</span>` : ''}</h2>
+  ${indexChart ? `<div class="chartwrap">${indexChart}</div>` : '<p class="empty">History starts the first UTC day the board is stored: one row a day, written at 00:05 UTC. No earlier stored day yet, so there is no line to draw.</p>'}
+  <p class="tiny muted">Median gap % = how far the priciest listed venue sits above the cheapest, on the blend (0.75 × input + 0.25 × output), one row per UTC day. The full index with its delta, source wins and movers is at <a href="/stats#index">/stats</a>; the JSON is <a href="/api/stats" class="mono">/api/stats</a> (<span class="mono">index</span>).</p>
+</section>`;
+
+  // ── the four key stats ──
+  const matched = counts.matched_total ?? counts.matched_any ?? null;
+  const ch = Array.isArray(b.cheapest) ? b.cheapest[0] : null;
+  const d = b.diem ?? {};
+  const a = b.antseed ?? {};
+  const asStats = st.antseed ?? {};
+  const asSum = asStats.sales_summary ?? a.summary ?? null;
+  const cheapestCard = ch
+    ? `<div class="card"><div class="k">Cheapest to run anywhere</div><div class="v small">${esc(p1m(ch.blend))}</div><div class="n"><b>${esc(ch.name ?? ch.slug)}</b> ${pill(ch.source, ch.spot === true)} ${esc(p1m(ch.input))} in / ${esc(p1m(ch.output))} out · blended</div></div>`
+    : `<div class="card"><div class="k">Cheapest to run anywhere</div><div class="v small">unavailable</div><div class="n">no matched model priced on this read</div></div>`;
+  const diemCard = d.unavailable
+    ? `<div class="card"><div class="k">DIEM staked · counts only</div><div class="v small">unavailable</div><div class="n">Base read failed — shown as unavailable, never zero</div></div>`
+    : `<div class="card"><div class="k">DIEM staked · counts only</div><div class="v small">${esc(fmtNum(d.staked, 0))}</div><div class="n">${esc(fmtNum(d.share_pct, 1))}% of ${esc(fmtNum(d.supply, 0))} supply${d.stale ? ' · <span class="pill warn">stale</span> last good read' : ''} · <a href="/diem">history →</a></div></div>`;
+  const antCard = a.ok === false
+    ? `<div class="card"><div class="k">AntSeed settled · 24h</div><div class="v small">unavailable</div><div class="n">antseedstats did not answer — empty, not zero</div></div>`
+    : `<div class="card"><div class="k">AntSeed settled · 24h</div><div class="v small">${esc(fmtUsd(asSum?.settled_24h_usd ?? a.settled_24h_usd))}</div><div class="n">${esc(fmtNum(asSum?.sellers ?? a.sellers))} sellers · ${esc(fmtNum(asSum?.buyers_24h ?? a.buyers_24h))} buyers in 24h · <a href="/venues#antseed">venues →</a></div></div>`;
+  const cards = `<section class="cards tiles-4" aria-label="key numbers">
+  ${indexCard}
+  <div class="card"><div class="k">Matched models</div><div class="v">${matched === null ? 'unavailable' : esc(fmtNum(matched))}</div><div class="n">${counts.matched_openrouter !== null && counts.matched_openrouter !== undefined ? `${esc(fmtNum(counts.matched_openrouter))} on OpenRouter, ${esc(fmtNum(counts.matched_antseed))} on AntSeed, ${esc(fmtNum(counts.matched_surplus))} on Surplus` : 'same model on 2+ venues'} · ${esc(fmtNum(counts.free_rows ?? 0))} free rows kept apart</div></div>
+  ${cheapestCard}
+  ${diemCard}
+</section>`;
+
+  // ── the brief of the day (from the stored snapshots only) ──
+  const br = brief && brief.unavailable !== true && brief.day ? brief : null;
+  let briefPanel;
+  if (br) {
+    const movers = Array.isArray(br.top_movers) ? br.top_movers.slice(0, 4) : [];
+    const byV = br.by_venue ?? null;
+    const cov = br.coverage ?? null;
+    const lowCov = br.low_coverage === true;
+    briefPanel = `<section class="panel" id="brief">
+  <h2 style="margin-top:0">Brief of the day <span class="tiny muted">${esc(br.day)}${br.prev_day ? ` vs ${esc(br.prev_day)}` : ''}</span></h2>
+  <p class="brief-head" id="brief-headline" style="font-size:16px;font-weight:650;margin:2px 0 6px">${esc(br.headline ?? '')}</p>
+  ${br.text ? `<p class="sub" id="brief-text">${esc(br.text)}</p>` : ''}
+  ${lowCov ? `<div class="banner" id="low-coverage"><b>Low coverage.</b> ${cov ? `Only ${esc(pct1(Math.round((cov.coverage ?? 0) * 1000) / 10))} of the smaller day's models were matched on both days` : 'Coverage could not be measured'}, so the day's total change count and the gap are not reported — only the row-backed move above is named. <a href="/changes">See the rows →</a></div>` : ''}
+  ${byV && !lowCov ? `<div class="tiles cols-3" style="margin-top:8px">
+${tile('Price changes', fmtNum(br.counts?.changes ?? 0), br.counts?.models !== undefined ? `${fmtNum(br.counts.models)} models` : '')}
+${tile('Venice', fmtNum(byV.venice ?? 0), 'changes')}
+${tile('OpenRouter', fmtNum(byV.openrouter ?? 0), 'changes')}
+${tile('AntSeed', fmtNum(byV.antseed ?? 0), 'changes')}
+${tile('Surplus', fmtNum(byV.surplus ?? 0), 'changes')}
+${tile('Gaps', br.gaps && br.gaps.models_with_gap !== null && br.gaps.models_with_gap !== undefined ? fmtNum(br.gaps.models_with_gap) : '—', br.gaps && br.gaps.median_gap_pct !== null && br.gaps.median_gap_pct !== undefined ? `median ${pct1(br.gaps.median_gap_pct)}` : 'not measured')}
+</div>` : ''}
+  ${movers.length ? `<h3 style="margin-top:12px">Biggest moves</h3><div class="scroll"><table><thead><tr><th class="left">Model</th><th class="left">Venue</th><th>Old</th><th>New</th><th class="left">Moved</th></tr></thead><tbody>${movers.map((m) => `<tr><td class="left"><a href="/m/${encodeURIComponent(m.slug ?? '')}">${esc(m.name ?? m.slug ?? '—')}</a></td><td class="left">${esc(m.venue ?? m.source ?? '—')}${m.field ? ` <span class="tiny muted">${esc(m.field)}</span>` : ''}</td><td>${esc(p1m(m.from))}</td><td>${esc(p1m(m.to))}</td><td class="left"><span class="pill ${m.word === 'raised' ? 'warn' : 'ok'}">${esc(m.word ?? '—')}</span></td></tr>`).join('')}</tbody></table></div>` : ''}
+  <p class="tiny muted" style="margin-top:10px">Computed from the two stored daily snapshots only (never a live read), so every direction word comes from the old → new pair printed beside it. <a href="/changes">Every price change →</a> · JSON: <a href="/api/daily-brief" class="mono">/api/daily-brief</a></p>
+</section>`;
+  } else {
+    briefPanel = `<section class="panel" id="brief">
+  <h2 style="margin-top:0">Brief of the day</h2>
+  <p><span class="pill warn">unavailable</span> <span class="tiny muted">${esc(brief?.error ?? 'the daily brief needs two stored snapshots; a failed read is unavailable, never a page of zeros')}</span></p>
+  <p class="tiny muted">A brief is computed from the two latest stored UTC-day snapshots. The first stored day has no earlier day to compare against yet. JSON: <a href="/api/daily-brief" class="mono">/api/daily-brief</a>.</p>
+</section>`;
+  }
+
+  // ── the links ──
+  const links = [
+    { href: '/prices', title: 'Prices', text: 'Searchable, sortable table: every matched model across Venice, OpenRouter, AntSeed and Surplus — cheapest place, blend and gap.' },
+    { href: '/venues', title: 'Venues', text: 'One section each: what Venice, OpenRouter, AntSeed and Surplus list, what each is cheapest on, how fresh the read is.' },
+    { href: '/diem', title: 'DIEM', text: 'Supply, staked and share staked from Base — counts only, never a price — with the daily history.' },
+    { href: '/changes', title: 'Changes', text: 'Every price change per UTC day across the stored snapshots: old → new, % and direction, with the coverage alarm.' },
+    { href: '/stats', title: 'Statistics', text: 'The daily index, biggest movers, gap histogram, which venue is cheapest, AntSeed concentration, Surplus spot discounts.' },
+    { href: '/calculator', title: 'Calculator', text: 'Enter tokens per day and get the 30-day bill per venue, cheapest first — or a whole stack of models.' },
+    { href: '/charts', title: 'Charts & badges', text: 'Embeddable, self-updating SVGs for your README: the daily gap chart, the changes chart, badges, with copy-paste snippets.' },
+    { href: '/api-docs', title: 'API & MCP', text: 'Every JSON endpoint, the keyless MCP server for AI agents, badges, the Atom feed and the CSV.' },
+    { href: '/about', title: 'About & methods', text: 'Sources, matching, the blend, the coverage rules and what the board will never claim.' },
+  ];
+  const linkGrid = `<div class="linkgrid" id="links">${links.map((l) => `<a class="linkcard" href="${esc(l.href)}"><b>${esc(l.title)}</b><span>${esc(l.text)}</span></a>`).join('')}</div>`;
+
+  const errBanner = errKeys.length
+    ? `<div class="banner" id="errors"><b>Some sources did not answer on this read:</b> ${errKeys.map((k) => `<span class="mono">${esc(k)}</span>`).join(', ')}. Their columns are empty, not zero.</div>`
+    : '';
+
+  const body = `<main class="wrap">
+<header class="pagehead">
+  <h1>What AI inference costs, <em>on every venue.</em></h1>
+  <p class="sub">The same model priced on Venice, OpenRouter, AntSeed and Surplus Intelligence — USD per 1M tokens, read live from each public list, with the daily index, the day's changes and on-chain settlement counts. No key.</p>
+  <div class="stamp" id="stamp">Data as of <b>${esc(when(readAt))} UTC</b>. Venice: ${errs.venice ? 'unavailable' : `${esc(fmtNum(counts.venice_text_priced))} priced rows`} · OpenRouter: ${errs.openrouter ? 'unavailable' : `${esc(fmtNum(counts.openrouter_priced))} priced models`} · AntSeed: ${a.ok === false ? 'unavailable' : `${esc(fmtNum(a.listings_read))} trusted listings`} · Surplus: ${b.surplus && b.surplus.ok === false ? 'unavailable' : `${esc(fmtNum(b.surplus?.reference_models))} reference models, ${b.surplus && b.surplus.markets_ok ? `${esc(fmtNum(b.surplus.markets))} live markets` : 'live spot market unavailable'}`} · DIEM: ${d.unavailable ? 'unavailable' : d.stale ? 'stale, last good read' : 'Base eth_call'}.</div>
+</header>
+${errBanner}
+${cards}
+${indexPanel}
+${briefPanel}
+<h2 id="pages">Every page</h2>
+${linkGrid}
+<section class="panel" id="agents">
+  <h3>For AI agents</h3>
+  <p class="tiny muted">The board is a keyless, free, read-only MCP server and a set of JSON endpoints: <span class="mono">POST /mcp</span> (JSON-RPC 2.0) with 5 tools — <span class="mono">get_model_price</span>, <span class="mono">cheapest_models</span>, <span class="mono">price_changes</span>, <span class="mono">price_index</span>, <span class="mono">diem</span>. The install page (copy-paste config for Claude, Cursor, VS Code, Windsurf) is at <a href="/mcp">/mcp</a>; the server card is <a href="/.well-known/mcp.json" class="mono">/.well-known/mcp.json</a>. All endpoints, the badges and the Atom feed are documented at <a href="/api-docs">/api-docs</a>; <a href="/llms.txt">llms.txt</a> is the same in plain text.</p>
+  <p class="tiny muted">Also: <a href="/api/usage" class="mono">/api/usage</a> (the board's own traffic, read from its request log) · <a href="/cards">/cards</a> (stat cards for X: every card as SVG and PNG) · <a href="/chart/gap.svg?days=14" class="mono">GET /chart/gap.svg?days=14</a> and <a href="/chart/changes.svg?days=14" class="mono">GET /chart/changes.svg?days=14</a> (embeddable charts) · <a href="/feed.xml">/feed.xml</a> (Atom) · <a href="/api/prices.csv" class="mono">/api/prices.csv</a>.</p>
+</section>
+</main>`;
+
+  return pageShell({
+    title: 'Inference price board — Venice vs OpenRouter vs AntSeed vs Surplus',
+    description: 'What the same AI model costs on Venice, OpenRouter, AntSeed and Surplus Intelligence (USD per 1M tokens), with the daily price index, the day\'s changes, DIEM staked counts and a keyless MCP server for agents.',
+    active: 'home',
+    trail: [],
+    fetchedAt: readAt,
+    body,
+    noSearchScript: false,
+  });
+}
+
+/** GET /charts — the embeddable gallery: the self-updating charts and badges with copy-paste
+ *  Markdown and HTML, plus links to every stat card (SVG + PNG) and the /cards gallery. */
+export function chartsPageHtml({ origin = '', fetchedAt = null } = {}) {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  const embeds = embedGalleryHtml({ origin: base });
+  const cards = CARD_NAMES.map((n) => `<a class="linkcard" href="/card/${esc(n)}.svg"><b>${esc(n)}</b><span>${esc(CARD_TITLES[n] ?? '')} — <span class="mono">/card/${esc(n)}.svg</span> · <span class="mono">/card/${esc(n)}.png</span></span></a>`).join('');
+  const body = `<main class="wrap">
+<header class="pagehead">
+  <h1>Charts &amp; <em>badges.</em></h1>
+  <p class="sub">Live SVGs that update by themselves: embed one in a README or a site with <span class="mono">&lt;img src&gt;</span> inside an <span class="mono">&lt;a href&gt;</span> that links back to the board. No key, no script, no external font — inline SVG text only. A window with no recorded day draws a grey “no data yet” panel, never a zero line. <span class="mono">?theme=dark</span> for dark pages, <span class="mono">?days=1..90</span> (default 14) for the window; <span class="mono">image/svg+xml</span>, 5-minute cache.</p>
+</header>
+<section class="panel" id="embed">
+<h2 style="margin-top:0">Embeddable charts and badges</h2>
+${embeds}
+</section>
+<section class="panel" id="cards">
+<h2 style="margin-top:0">Stat cards for X</h2>
+<p class="tiny muted">Every stat is a 1200 × 630 card rendered from the same live read as the board, as an SVG at <span class="mono">/card/&lt;name&gt;.svg</span> and a PNG at <span class="mono">/card/&lt;name&gt;.png</span> (10-minute cache) so it can be posted without an image model. One model's spread: <span class="mono">/card/spread.png?slug=&lt;slug&gt;</span>. The gallery with every preview: <a href="/cards">/cards</a>.</p>
+<div class="linkgrid">${cards}</div>
+</section>
+<section class="panel" id="data">
+<h3>The numbers behind the charts</h3>
+<p class="tiny muted">The gap chart reads the daily price index at <a href="/api/stats" class="mono">/api/stats</a> (<span class="mono">index.history</span>); the changes chart reads the stored daily change counts at <a href="/api/changes" class="mono">/api/changes</a>. The stored tables (<span class="mono">price_index</span>, <span class="mono">daily_changes</span>) are one row per UTC day, written by the daily job at 00:05 UTC or the first request of the day.</p>
+</section>
+</main>`;
+  return pageShell({
+    title: 'Charts and badges — embeddable inference price charts — price board',
+    description: 'Embeddable, self-updating SVG charts and badges for AI inference prices: the daily cross-venue gap, price changes per day, and a badge per model, with copy-paste Markdown and HTML.',
+    active: 'charts',
+    trail: [{ label: 'Charts' }],
+    fetchedAt,
+    body,
+    noSearchScript: true,
+  });
+}
+
+/** GET /api-docs — every endpoint, the MCP server, the badges, the Atom feed and the CSV. */
+export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
+  const base = String(origin ?? '').replace(/\/+$/, '');
+  const endpoints = [
+    ['GET /api/prices', 'Every priced row: Venice, OpenRouter, AntSeed, Surplus (reference + spot), cheapest, priciest, % gap, vs_openrouter; <span class="mono">free_rows</span> kept apart.'],
+    ['GET /api/board', 'Everything the landing page shows in one call: counts, rows, free rows, cheapest, changes, stats, index, trends and sparks.'],
+    ['GET /api/model?slug=&lt;slug&gt;', 'One model with its per-venue prices and its history by stored day.'],
+    ['GET /api/history?slug=&lt;slug&gt;', 'Price per venue by UTC day, from the stored snapshots.'],
+    ['GET /api/watchlist?slugs=a,b,c', 'The board rows for a slug list.'],
+    ['GET /api/changes', 'What changed vs the last stored UTC day snapshot, with the coverage gates (<span class="mono">gates</span>).'],
+    ['GET /api/daily-brief', 'The self-writing daily brief from the two latest stored snapshots: headline, text, top movers, gaps, coverage and the <span class="mono">post</span> block. 5-minute cache; <span class="mono">?fresh=1</span> bypasses it; 503 <span class="mono">unavailable:true</span> with fewer than two stored days.'],
+    ['GET /api/alerts', 'The same diff as JSON, shaped for alerts.'],
+    ['GET /api/movers?n=12', 'Biggest movers since yesterday: the largest price change per 1M tokens.'],
+    ['GET /api/cheapest?n=20', 'Matched, priced models ranked by cheapest blended price.'],
+    ['GET /api/gaps?n=8', 'The widest gaps between the cheapest and the priciest venue.'],
+    ['GET /api/sellers?n=10', 'AntSeed top sellers by settled revenue (antseedstats.com, CC BY 4.0).'],
+    ['GET /api/stats', 'The inference statistics plus <span class="mono">index</span> (today, yesterday, delta, 60-day history), gap histogram, source wins, AntSeed concentration, Surplus spot stats, DIEM trend, cache savings.'],
+    ['GET /api/diem', 'DIEM supply and staked (counts only), from Base; the last good read if stale.'],
+    ['GET /api/antseed', 'AntSeed network summary.'],
+    ['GET /api/surplus', 'Surplus Intelligence reference matrix and live spot stats.'],
+    ['GET /api/health', 'What is fresh and what failed, plus <span class="mono">cron</span>: the daily job\'s last run.'],
+    ['GET /api/usage', 'The board\'s own traffic from its request log: per day for 14 days, today\'s top paths and referer hosts, MCP tool calls by name, MCP methods and client names.'],
+    ['GET /api/prices.csv', 'The table as CSV.'],
+  ];
+  const rows = endpoints.map(([ep, desc]) => `<tr><td class="left mono nowrap">${ep}</td><td class="left wrap-ok">${desc}</td></tr>`).join('');
+  const body = `<main class="wrap">
+<header class="pagehead">
+  <h1>API, MCP and <em>embeds.</em></h1>
+  <p class="sub">Read-only, keyless, free. Every JSON response carries <span class="mono">fetched_at</span> and its source; a failed read is <span class="mono">null</span> (or <span class="mono">unavailable</span>), never 0. Units are USD per 1M tokens; blended = 0.75 × input + 0.25 × output. The same list in plain text for agents: <a href="/llms.txt">/llms.txt</a>.</p>
+</header>
+<section class="panel" id="json">
+<h2 style="margin-top:0">JSON endpoints</h2>
+<div class="scroll"><table><thead><tr><th class="left">Endpoint</th><th class="left">What it returns</th></tr></thead><tbody>${rows}</tbody></table></div>
+<pre>curl -s "${esc(base)}/api/model?slug=gemini-4-carbon"</pre>
+<p class="tiny muted">Unknown paths answer 404 with the full endpoint list in <span class="mono">endpoints</span>.</p>
+</section>
+<section class="panel" id="mcp">
+<h2 style="margin-top:0">MCP server for AI agents</h2>
+<p class="sub"><span class="mono">POST /mcp</span> speaks JSON-RPC 2.0 (streamable HTTP): <span class="mono">initialize</span>, <span class="mono">tools/list</span>, <span class="mono">tools/call</span>. No key, no account. Five tools: <span class="mono">get_model_price</span>, <span class="mono">cheapest_models</span>, <span class="mono">price_changes</span>, <span class="mono">price_index</span>, <span class="mono">diem</span>.</p>
+<p class="tiny muted">The install page with copy-paste config for Claude, Claude Code, Cursor, VS Code and Windsurf is at <a href="/mcp">/mcp</a> (send <span class="mono">Accept: text/html</span>); <span class="mono">GET /mcp</span> with <span class="mono">Accept: application/json</span> returns the machine-readable description. The server card is <a href="/.well-known/mcp.json" class="mono">/.well-known/mcp.json</a> (alias <a href="/.well-known/mcp/server-card.json" class="mono">/.well-known/mcp/server-card.json</a>).</p>
+<pre>curl -s -X POST "${esc(base)}/mcp" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"diem","arguments":{}}}'</pre>
+</section>
+<section class="panel" id="embeds">
+<h2 style="margin-top:0">Badges, charts and the feed</h2>
+<div class="scroll"><table><thead><tr><th class="left">Endpoint</th><th class="left">What it returns</th></tr></thead><tbody>
+<tr><td class="left mono nowrap">GET /badge/site.svg</td><td class="left wrap-ok">Embeddable shields-style SVG badge: “inference prices” + matched models and median gap; links back to the board.</td></tr>
+<tr><td class="left mono nowrap">GET /badge/&lt;slug&gt;.svg</td><td class="left wrap-ok">Badge for one model: “&lt;venue&gt; cheapest $in/$out” per 1M tokens; links to <span class="mono">/m/&lt;slug&gt;</span>.</td></tr>
+<tr><td class="left mono nowrap">GET /chart/gap.svg?days=14</td><td class="left wrap-ok">Self-updating SVG chart of the daily cross-venue median gap % and matched models per UTC day. <span class="mono">?days=1..90</span>, <span class="mono">?theme=dark</span>, 5-minute cache, <span class="mono">image/svg+xml</span>.</td></tr>
+<tr><td class="left mono nowrap">GET /chart/changes.svg?days=14</td><td class="left wrap-ok">Self-updating SVG bars: price changes per UTC day. A day with no stored count is a dashed stub (“unavailable”), never a 0 bar.</td></tr>
+<tr><td class="left mono nowrap">GET /card/&lt;name&gt;.svg · .png</td><td class="left wrap-ok">Stat cards for X (1200 × 630): overview, index, brief, gaps, diem, cheapest, antseed, surplus, sources, cache, spread (<span class="mono">?slug=</span>).</td></tr>
+<tr><td class="left mono nowrap">GET /feed.xml</td><td class="left wrap-ok">Atom 1.0 feed of the day's price changes, each entry linking to <span class="mono">/m/&lt;slug&gt;</span>.</td></tr>
+<tr><td class="left mono nowrap">GET /llms.txt</td><td class="left wrap-ok">What the board is, every endpoint, the units, the blend, matching rules and sources, in plain text.</td></tr>
+<tr><td class="left mono nowrap">GET /sitemap.xml</td><td class="left wrap-ok">Every page and model page, lastmod today.</td></tr>
+</tbody></table></div>
+<p class="tiny muted">Copy-paste snippets for every badge and chart: <a href="/charts">/charts</a>. All stat cards: <a href="/cards">/cards</a>.</p>
+</section>
+<section class="panel" id="pages">
+<h3>Pages</h3>
+<p class="tiny muted">${NAV.map((n) => `<a href="${esc(n.href)}">${esc(n.label)}</a>`).join(' · ')} · ${NAV_MORE.map((m) => `<a href="${esc(m.href)}">${esc(m.label)}</a>`).join(' · ')}</p>
+</section>
+</main>`;
+  return pageShell({
+    title: 'API, MCP and embeds — inference price board',
+    description: 'Every JSON endpoint of the inference price board, the keyless MCP server for AI agents, embeddable badges and charts, the Atom feed and the CSV.',
+    active: 'api',
+    trail: [{ label: 'API & MCP' }],
+    fetchedAt,
+    body,
+    noSearchScript: true,
+  });
+}
+
+/** GET /about — methods, sources, matching, the blend and the coverage rules. */
+export function aboutPageHtml({ fetchedAt = null, origin = '' } = {}) {
+  const base = String(origin ?? '').replace(/\/+$/, '') || 'https://app-runway.automato.workers.dev';
+  const body = `<main class="wrap">
+<header class="pagehead">
+  <h1>About, <em>methods and sources.</em></h1>
+  <p class="sub">What this board reads, how it compares venues, and the rules that decide what it will and will not claim. Every number on the site comes from one of these reads; nothing is hand-typed.</p>
+</header>
+<section class="panel" id="sources">
+<h2 style="margin-top:0">Sources</h2>
+<div class="scroll"><table><thead><tr><th class="left">Venue</th><th class="left">Read</th><th class="left">Fields</th></tr></thead><tbody>
+<tr><td class="left">Venice</td><td class="left wrap-ok"><span class="mono">api.venice.ai/api/v1/models</span></td><td class="left wrap-ok">text models with <span class="mono">model_spec.pricing.{input,output,cache_input}.usd</span>, already USD per 1M tokens.</td></tr>
+<tr><td class="left">OpenRouter</td><td class="left wrap-ok"><span class="mono">openrouter.ai/api/v1/models</span></td><td class="left wrap-ok"><span class="mono">pricing.{prompt,completion}</span> per token × 1e6; <span class="mono">input_cache_read</span> is the cached-input price. <span class="mono">:free</span> listings are free rows.</td></tr>
+<tr><td class="left">AntSeed</td><td class="left wrap-ok"><span class="mono">antseedstats.com/api/v1/prices?trusted=true</span> (CC BY 4.0, antseedstats.com), <span class="mono">/network/summary</span>, <span class="mono">/sellers</span></td><td class="left wrap-ok">trusted, live listings only; the cheapest paid listing per model. Free ($0) listings are kept apart. Network summary gives sellers, buyers and settled volume; the sellers list gives settled revenue. Counts and volume only, no token price.</td></tr>
+<tr><td class="left">Surplus Intelligence</td><td class="left wrap-ok"><span class="mono">api.surplusintelligence.ai/v1/prices</span> and <span class="mono">/api/markets</span></td><td class="left wrap-ok"><span class="mono">/v1/prices</span> is the reference matrix in USD per 1M (provider <span class="mono">venice</span> is the reference price, <span class="mono">lowest</span> the cheapest provider listed); <span class="mono">/api/markets</span> is a live spot best ask in micro-dollars per 1M, divided by 1e6. The spot ask varies per offer.</td></tr>
+<tr><td class="left">DIEM</td><td class="left wrap-ok">Base <span class="mono">eth_call</span> on the DIEM contract, over 5 public RPCs</td><td class="left wrap-ok"><span class="mono">totalSupply()</span> and <span class="mono">totalStaked()</span> — counts only, never a price. The last good read is kept in D1 and served marked stale if every RPC fails.</td></tr>
+</tbody></table></div>
+</section>
+<section class="panel" id="matching">
+<h2 style="margin-top:0">Matching and the blend</h2>
+<ul class="tiny">
+<li><b>Same model across venues.</b> Ids are normalized: the vendor prefix (before the last <span class="mono">/</span>) is stripped, a <span class="mono">:variant</span> suffix split off, dots/underscores/spaces turned into dashes, and only letters and digits compared. An exact match wins, then a vendor-prefix match. An <span class="mono">e2ee-</span> model never matches its plain twin.</li>
+<li><b>Blended price.</b> <span class="mono">0.75 × input + 0.25 × output</span>, USD per 1M tokens. Input and output are always shown separately too; the blend is one stated assumption, so a different mix can move the winner.</li>
+<li><b>Cheapest place.</b> The lowest blended price among the venues that price the model on that read; ties keep the earlier listed venue. A Surplus live spot ask counts only when the spot market was read.</li>
+<li><b>Gap.</b> How far the priciest priced venue sits above the cheapest, as a % of the priciest, on the blend. A model needs at least two priced venues to have a gap. A free ($0) offer is a free offer, never a price to compare.</li>
+<li><b>Free rows.</b> Models whose only offers are $0 are listed apart and kept out of cheapest and gap.</li>
+</ul>
+</section>
+<section class="panel" id="coverage">
+<h2 style="margin-top:0">Coverage rules — what the daily brief and the changes page will claim</h2>
+<p class="sub">Two gates in series, decided after a hand-typed post once said prices “doubled” on a day they halved. The brief is computed from the two latest <b>stored</b> UTC-day snapshots and nothing else.</p>
+<ul class="tiny">
+<li><b>Gate 1 — per-row presence, always on.</b> A model may be <b>named</b> as a price change only when its row is present in both stored days. The direction word printed beside a move is read from that move's own old → new pair: <span class="mono">new &lt; old</span> → cut (halved at half or less), <span class="mono">new &gt; old</span> → raised (doubled at twice or more); equal prices or a missing side is not a change.</li>
+<li><b>Gate 2 — overlap share, 90% of the smaller day.</b> The share gates only the aggregate: the day's total change count, the by-venue split, the dominant-venue claim and the gap. At 90% or above they show with the dropped-row count beside them. Below 90% the day is <b>low coverage</b>: those counts are not reported (<span class="mono">null</span>, never 0) and the gap is suppressed; the page keeps every row-backed change listed and says the day total is not reported.</li>
+<li><b>Unmeasurable coverage</b> (a day missing or with no rows) is <span class="mono">null</span> — never 0%, never a 100% claim — and gates the aggregate off.</li>
+<li><b>Direction words are checked.</b> <span class="mono">checkTextAgainstBrief</span> refuses any text whose direction word or price the stored diff does not support; the daily post's text is only posted when that check passes.</li>
+</ul>
+</section>
+<section class="panel" id="honesty">
+<h2 style="margin-top:0">What the board will not claim</h2>
+<ul class="tiny">
+<li><b>Null, never zero.</b> A failed read is <span class="mono">null</span> (or “unavailable” on a page), never 0. A source that did not answer on a read leaves its column empty and is named in the error banner.</li>
+<li><b>A listing is not a sale.</b> An AntSeed listing is what a seller advertises; a seller's revenue is what buyers settled to it on-chain, not a count of outside buyers and not who the buyer was.</li>
+<li><b>Spot asks vary.</b> A Surplus spot ask is a live spot market that varies per offer; its reference price is the listed one.</li>
+<li><b>Counts only for DIEM.</b> Supply, staked and their share — never a price. Nothing here is investment advice.</li>
+<li><b>Freshness per source.</b> Each venue carries its own read time; the oldest read used in a match is shown, and a source served from the last good read is flagged stale with its age.</li>
+</ul>
+</section>
+<section class="panel" id="how">
+<h2 style="margin-top:0">How it runs</h2>
+<ul class="tiny">
+<li>One snapshot per UTC day is stored (D1 table <span class="mono">snapshots</span>), with the day's price index row (<span class="mono">price_index</span>) and the day's change count (<span class="mono">daily_changes</span>), written by a daily job at 00:05 UTC — or by the first request of the day if the job has not run.</li>
+<li>The daily brief reads only those stored snapshots; the live pages read the live board (cached for 10 minutes; <span class="mono">?fresh=1</span> bypasses the cache).</li>
+<li>Machine-readable: <a href="/api-docs">/api-docs</a> · <a href="/llms.txt">/llms.txt</a> · MCP at <span class="mono">POST /mcp</span> (<a href="/mcp">install page</a>) · the board's own traffic at <a href="/api/usage" class="mono">/api/usage</a>.</li>
+<li>Source of the code: <a href="https://github.com/automato-live/price-board">github.com/automato-live/price-board</a> · board origin: <span class="mono">${esc(base)}</span>.</li>
+</ul>
+</section>
+</main>`;
+  return pageShell({
+    title: 'About, methods and sources — inference price board',
+    description: 'How the inference price board reads Venice, OpenRouter, AntSeed and Surplus Intelligence, how it matches models, the blend, the coverage rules and what it will never claim.',
+    active: 'about',
+    trail: [{ label: 'About' }],
+    fetchedAt,
+    body,
+    noSearchScript: true,
+  });
+}

@@ -15,327 +15,7 @@ const test = async (name, fn) => {
   }
 };
 
-const VENICE = {
-  data: [
-    { id: 'gemini-4-carbon', type: 'text', model_spec: { name: 'Gemini 4 Carbon', pricing: { input: { usd: 5 }, output: { usd: 25 }, cache_input: { usd: 0.25 } } } },
-    { id: 'z-ai-glm-5-3', type: 'text', model_spec: { name: 'GLM 5.3', pricing: { input: { usd: 1.75 }, output: { usd: 5.5 } } } },
-    { id: 'openai-gpt-6-astra', type: 'text', model_spec: { name: 'GPT-6 Astra', pricing: { input: { usd: 10 }, output: { usd: 50 } } } },
-    { id: 'venice-uncensored-1-2', type: 'text', model_spec: { name: 'Venice Uncensored', pricing: { input: { usd: 0.5 }, output: { usd: 2 } } } },
-    { id: 'image-only', type: 'image', model_spec: { pricing: { input: { usd: 1 }, output: { usd: 1 } } } },
-  ],
-};
-const OPENROUTER = {
-  data: [
-    { id: 'google/gemini-4-carbon', name: 'Google: Gemini 4 Carbon', pricing: { prompt: '0.000004', completion: '0.00002', input_cache_read: '0.0000002' } },
-    { id: 'z-ai/glm-5.3', name: 'Z.AI: GLM 5.3', pricing: { prompt: '0.00000175', completion: '0.0000055' } },
-    { id: 'openai/gpt-6-astra', name: 'OpenAI: GPT-6 Astra', pricing: { prompt: '0.00001', completion: '0.00005' } },
-    { id: 'z-ai/glm-5.3:free', name: 'Z.AI: GLM 5.3 (free)', pricing: { prompt: '0', completion: '0' } },
-  ],
-};
-const ANTSEED_PRICES = {
-  data: {
-    total: 5,
-    listings: [
-      { seller: '0xaaa', seller_name: 'HallPass', model: 'openai-gpt-6-astra', input_usd_per_m: 0.04, output_usd_per_m: 0.2, trusted: true, live: true, health: 'healthy' },
-      { seller: '0xbbb', seller_name: 'Venice.ai Proxy', model: 'openai-gpt-6-astra', input_usd_per_m: 0.05, output_usd_per_m: 0.25, trusted: true, live: true, health: 'healthy' },
-      { seller: '0xaaa', seller_name: 'HallPass', model: 'z-ai-glm-5-3', input_usd_per_m: 0.2, output_usd_per_m: 0.6, trusted: true, live: true, health: 'healthy' },
-      { seller: '0xccc', seller_name: 'Untrusted', model: 'z-ai-glm-5-3', input_usd_per_m: 0.001, output_usd_per_m: 0.001, trusted: false, live: true },
-      // a free trusted seller lists a model that is otherwise unpriced: it becomes a free row, not a priced one
-      { seller: '0xfff', seller_name: 'FreeOnly', model: 'free-giveaway-model', input_usd_per_m: 0, output_usd_per_m: 0, trusted: true, live: true, free: true },
-    ],
-  },
-  meta: { as_of_block: 76226966 },
-};
-// Surplus Intelligence: /v1/prices in USD per 1M, /api/markets in micro-dollars per 1M
-const SURPLUS_PRICES = {
-  models: [
-    { model: 'gemini-4-carbon', displayName: 'Google: Gemini 4 Carbon', modelProvider: 'Google', providers: [{ provider: 'venice', providerName: 'Venice AI', providerModelId: 'gemini-4-carbon', pricing: { input: 5, output: 25, cacheRead: 0.25 } }] },
-    { model: 'openai-gpt-oss-120b', displayName: 'OpenAI: GPT-OSS 120B', modelProvider: 'OpenAI', providers: [{ provider: 'venice', providerName: 'Venice AI', providerModelId: 'openai-gpt-oss-120b', pricing: { input: 0.1, output: 0.5 } }] },
-    { model: 'z-ai-glm-5.3', displayName: 'Z.AI: GLM 5.3', modelProvider: 'Z.AI', providers: [
-      { provider: 'openrouter', providerName: 'OpenRouter', providerModelId: 'z-ai/glm-5.3', pricing: { input: 1.75, output: 5.5 } },
-      { provider: 'venice', providerName: 'Venice AI', providerModelId: 'z-ai-glm-5-3', pricing: { input: 1.75, output: 5.5 } },
-    ] },
-  ],
-};
-const SURPLUS_MARKETS = {
-  markets: [
-    { model: 'openai-gpt-oss-120b', best_trusted_input_per_1m: 70000, best_trusted_output_per_1m: 300000, best_input_per_1m: 70000, best_output_per_1m: 300000, direct_input_per_1m: 700000, direct_output_per_1m: 3000000, best_live_discount_pct: 99.9, median_live_discount_pct: 85, num_sellers: 98, healthy_seller_count: 337 },
-    { model: 'gemini-4-carbon', best_trusted_input_per_1m: 4000000, best_trusted_output_per_1m: 20000000, best_live_discount_pct: null, median_live_discount_pct: null, num_sellers: 12, healthy_seller_count: 9 },
-  ],
-};
-const ANTSEED_SUMMARY = {
-  data: { active_users: { sellers: 108 }, windows: { '24h': { buyers: 444, settled_usd: '12323.80' }, '7d': { settled_usd: '156701.72' } }, lifetime: { settles: 1327158 } },
-  meta: { as_of_ts: 1798435507 },
-};
-const ANTSEED_SELLERS = {
-  data: { total: 375, sellers: [
-    { address: '0x983e9de990b9ac8d36d373db5d0b49a4d7f7d826', name: 'GesundAI', revenue_usd: '227781.38', revenue_24h_usd: '6703.33', revenue_7d_usd: '87972.57', revenue_30d_usd: '193599.83', models: 7, settles: 238262, reputation: 100, organic: true, verified: true, live: true },
-    { address: '0xfc36cdd13d21335bc8e10eed79583754d2e48842', name: 'Inspectant', revenue_usd: '64439.91', revenue_24h_usd: '2328.50', revenue_7d_usd: '21460.07', revenue_30d_usd: '49295.44', models: 47, settles: 75435, reputation: 87.9, organic: false, verified: true, live: true },
-  ] },
-  meta: { as_of_ts: 1798443910 },
-};
-const DIEM_SUPPLY_HEX = '0x' + (37694506118353310000000n).toString(16);
-const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
-
-// in-memory D1 with just the statements the worker runs (snapshots, price_index, diem_last).
-// The price_index table is column-aware like real D1: a statement that names a column the table
-// does not have throws "no such column: <col>" (so the v7 spot-column migration is exercised),
-// ALTER TABLE ADD COLUMN adds a column (or fails when the fake is told it cannot alter), and a
-// SELECT returns the named columns only, with null for a column a stored row never set.
-const IDX_V6_COLS = ['day', 'median_gap_pct', 'avg_gap_pct', 'matched', 'free_rows', 'source_wins', 'cheapest_blend_usd', 'median_cheapest_usd', 'diem_staked', 'total_models', 'created_at', 'updated_at'];
-const IDX_SPOT_COLS = ['spot_ok', 'surplus_markets', 'surplus_spot_matched'];
-const IDX_COLS = [...IDX_V6_COLS, ...IDX_SPOT_COLS];
-function fakeD1(opts = {}) {
-  const rows = new Map();
-  const index = new Map();
-  let diemLast = null;
-  let surplusLast = null;
-  const cronRuns = []; // v8: the scheduled job's rows
-  const reqLog = new Map(); // v12: (day|path_group|path|referer_host|ua_class) -> hits
-  const dailyChanges = new Map(); // v13: day -> { day, changes, models, rose, cut, against_day }
-  const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
-  const alters = []; // every ALTER TABLE on price_index
-  // the table's columns: v7 by default, or a v6 table from before the spot columns existed
-  const indexCols = new Set(opts.indexSchema === 'v6' ? IDX_V6_COLS : IDX_COLS);
-  const sqlError = (msg) => { const e = new Error(msg); e.message = msg; throw e; };
-  const checkCols = (cols) => { for (const c of cols) if (!indexCols.has(c)) sqlError(`no such column: ${c}`); };
-  const project = (r, cols) => { const o = {}; for (const c of cols) o[c] = r[c] === undefined ? null : r[c]; return o; };
-  const listCols = (s) => s.split(',').map((x) => x.trim()).filter(Boolean);
-  const stmt = (sql) => {
-    let args = [];
-    const s = {
-      bind(...a) { args = a; return s; },
-      async first() {
-        if (/SELECT json FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { json: rows.get(args[0]).json } : null;
-        if (/SELECT day FROM daily_changes WHERE day = \?/.test(sql)) return dailyChanges.has(args[0]) ? { day: args[0] } : null;
-        if (/SELECT day FROM snapshots WHERE day = \?/.test(sql)) return rows.has(args[0]) ? { day: args[0] } : null;
-        if (/^SELECT (.+) FROM price_index WHERE day = \?$/.test(sql)) {
-          const cols = listCols(sql.match(/^SELECT (.+) FROM price_index/)[1]);
-          checkCols(cols);
-          return index.has(args[0]) ? project(index.get(args[0]), cols) : null;
-        }
-        if (/SELECT supply, staked, share_pct, read_at FROM diem_last/.test(sql)) return diemLast;
-        if (/SELECT json, markets, read_at FROM surplus_markets_last/.test(sql)) return surplusLast;
-        if (/SELECT ran_at, day, ok, note FROM cron_runs ORDER BY id DESC LIMIT 1/.test(sql)) {
-          const last = cronRuns[cronRuns.length - 1];
-          return last ? { ran_at: last.ran_at, day: last.day, ok: last.ok, note: last.note } : null;
-        }
-        return null;
-      },
-      async all() {
-        if (/SELECT day, json FROM snapshots ORDER BY day DESC LIMIT \?/.test(sql)) {
-          const list = [...rows.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 60);
-          return { results: list.map((r) => ({ day: r.day, json: r.json })) };
-        }
-        if (/^SELECT (.+) FROM price_index( ORDER BY day DESC LIMIT \?)?$/.test(sql)) {
-          const cols = listCols(sql.match(/^SELECT (.+) FROM price_index/)[1]);
-          checkCols(cols);
-          const limit = /LIMIT \?/.test(sql) ? (args[0] ?? 60) : null;
-          const list = [...index.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, limit ?? undefined);
-          return { results: list.map((r) => project(r, cols)) };
-        }
-        if (/SELECT day, changes, models, rose, cut, against_day FROM daily_changes ORDER BY day DESC LIMIT \?/.test(sql)) {
-          const list = [...dailyChanges.values()].sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, args[0] ?? 90);
-          return { results: list.map((r) => ({ ...r })) };
-        }
-        // v12: the /api/usage reads over the in-memory request_log
-        if (/FROM request_log WHERE day >= \? AND day <= \? GROUP BY day, path_group/.test(sql)) {
-          const [from, to] = args;
-          const g = new Map();
-          for (const r of reqLog.values()) {
-            if (r.day < from || r.day > to) continue;
-            const k = r.day + '|' + r.path_group;
-            g.set(k, (g.get(k) ?? 0) + r.hits);
-          }
-          return { results: [...g.entries()].map(([k, hits]) => { const [day, path_group] = k.split('|'); return { day, path_group, hits }; }) };
-        }
-        if (/SELECT path_group, path, SUM\(hits\) AS hits FROM request_log WHERE day = \? GROUP BY path_group, path/.test(sql)) {
-          const g = new Map();
-          for (const r of reqLog.values()) {
-            if (r.day !== args[0]) continue;
-            const k = r.path_group + '|' + r.path;
-            g.set(k, (g.get(k) ?? 0) + r.hits);
-          }
-          return { results: [...g.entries()].map(([k, hits]) => { const [path_group, path] = k.split('|'); return { path_group, path, hits }; }).sort((a, b) => b.hits - a.hits) };
-        }
-        if (/SELECT referer_host, SUM\(hits\) AS hits FROM request_log WHERE day = \? AND referer_host <> ''/.test(sql)) {
-          const g = new Map();
-          for (const r of reqLog.values()) {
-            if (r.day !== args[0] || !r.referer_host) continue;
-            g.set(r.referer_host, (g.get(r.referer_host) ?? 0) + r.hits);
-          }
-          return { results: [...g.entries()].map(([referer_host, hits]) => ({ referer_host, hits })).sort((a, b) => b.hits - a.hits) };
-        }
-        if (/SELECT referer_host, SUM\(hits\) AS hits FROM request_log WHERE day >= \? AND day <= \? AND referer_host <> ''/.test(sql)) {
-          const [from, to] = args;
-          const g = new Map();
-          for (const r of reqLog.values()) {
-            if (r.day < from || r.day > to || !r.referer_host) continue;
-            g.set(r.referer_host, (g.get(r.referer_host) ?? 0) + r.hits);
-          }
-          return { results: [...g.entries()].map(([referer_host, hits]) => ({ referer_host, hits })).sort((a, b) => b.hits - a.hits) };
-        }
-        if (/SELECT path AS tool, SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = 'mcp_tool'/.test(sql)) {
-          const [from, to] = args;
-          const g = new Map();
-          for (const r of reqLog.values()) {
-            if (r.day < from || r.day > to || r.path_group !== 'mcp_tool') continue;
-            const cur = g.get(r.path) ?? { tool: r.path, hits: 0, last_day: null };
-            cur.hits += r.hits;
-            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
-            g.set(r.path, cur);
-          }
-          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
-        }
-        // v14: the JSON-RPC methods and client names recorded under path_group mcp_method / mcp_client
-        const mc = /SELECT path AS (method|client), SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = '(mcp_method|mcp_client)'/.exec(sql);
-        if (mc) {
-          const [from, to] = args;
-          const grp = mc[2];
-          const key = mc[1];
-          const g = new Map();
-          for (const r of reqLog.values()) {
-            if (r.day < from || r.day > to || r.path_group !== grp) continue;
-            const cur = g.get(r.path) ?? { [key]: r.path, hits: 0, last_day: null };
-            cur.hits += r.hits;
-            if (!cur.last_day || r.day > cur.last_day) cur.last_day = r.day;
-            g.set(r.path, cur);
-          }
-          return { results: [...g.values()].sort((a, b) => b.hits - a.hits) };
-        }
-        return { results: [] };
-      },
-      async run() {
-        if (/INSERT OR IGNORE INTO snapshots/.test(sql)) {
-          if (!rows.has(args[0])) rows.set(args[0], { day: args[0], json: args[1], created_at: args[2] });
-        }
-        if (/INSERT OR REPLACE INTO diem_last/.test(sql)) {
-          diemLast = { supply: args[0], staked: args[1], share_pct: args[2], read_at: args[3] };
-        }
-        if (/INSERT OR REPLACE INTO surplus_markets_last/.test(sql)) {
-          surplusLast = { json: args[0], markets: args[1], read_at: args[2] };
-        }
-        if (/UPDATE snapshots SET json = \? WHERE day = \?/.test(sql)) {
-          if (rows.has(args[1])) rows.get(args[1]).json = args[0];
-        }
-        const addCol = /^ALTER TABLE price_index ADD COLUMN (\w+)/.exec(sql);
-        if (addCol) {
-          alters.push(addCol[1]);
-          if (opts.alterFails) sqlError('table price_index cannot be altered');
-          indexCols.add(addCol[1]);
-          return { success: true };
-        }
-        if (/CREATE TABLE IF NOT EXISTS price_index/.test(sql)) return { success: true };
-        if (/CREATE TABLE IF NOT EXISTS cron_runs/.test(sql)) return { success: true };
-        if (/CREATE TABLE IF NOT EXISTS daily_changes/.test(sql)) return { success: true };
-        if (/INSERT OR IGNORE INTO daily_changes \(day, changes, models, rose, cut, against_day, created_at\) VALUES/.test(sql)) {
-          const [day, changes, models, rose, cut, against_day] = args;
-          if (!dailyChanges.has(day)) dailyChanges.set(day, { day, changes, models, rose, cut, against_day });
-          return { success: true };
-        }
-        if (/CREATE TABLE IF NOT EXISTS request_log/.test(sql)) {
-          if (opts.requestLogFails) sqlError('request_log write failed');
-          return { success: true };
-        }
-        if (/INSERT INTO request_log \(day, path_group, path, referer_host, ua_class, hits, updated_at\) VALUES \(\?, \?, \?, \?, \?, \?, \?\) ON CONFLICT\(day, path_group, path, referer_host, ua_class\) DO UPDATE SET hits = hits \+ excluded\.hits/.test(sql)) {
-          if (opts.requestLogFails) sqlError('request_log write failed');
-          const [day, path_group, path, referer_host, ua_class, hits] = args;
-          const key = `${day}|${path_group}|${path}|${referer_host}|${ua_class}`;
-          const cur = reqLog.get(key);
-          if (cur) cur.hits += hits;
-          else reqLog.set(key, { day, path_group, path, referer_host, ua_class, hits });
-          return { success: true };
-        }
-        if (/INSERT INTO cron_runs \(ran_at, day, ok, note\)/.test(sql)) { cronRuns.push({ ran_at: args[0], day: args[1], ok: args[2], note: args[3] }); return { success: true }; }
-        const ins = /^INSERT OR IGNORE INTO price_index \((.+)\) VALUES \(/.exec(sql);
-        if (ins) {
-          const cols = listCols(ins[1]);
-          checkCols(cols);
-          if (cols.length !== args.length) sqlError('column count does not match bind count');
-          const row = {};
-          cols.forEach((c, i) => { row[c] = args[i]; });
-          if (!index.has(row.day)) index.set(row.day, row);
-          writes.push({ kind: 'insert', day: row.day });
-          return { success: true };
-        }
-        const upd = /^UPDATE price_index SET (.+) WHERE day = \?$/.exec(sql);
-        if (upd) {
-          const setCols = upd[1].split(',').map((x) => x.trim().replace(/ = \?$/, ''));
-          checkCols(setCols);
-          const day = args[args.length - 1];
-          const prev = index.get(day);
-          if (prev) setCols.forEach((c, i) => { prev[c] = args[i]; });
-          writes.push({ kind: 'update', day });
-          return { success: true };
-        }
-        return { success: true };
-      },
-    };
-    return s;
-  };
-  return {
-    rows, index, writes, alters, indexCols, cronRuns, reqLog, dailyChanges, prepare: stmt,
-    // D1's batch(): run every statement in one round trip (the worker's usage flush uses it)
-    async batch(stmts) {
-      if (opts.batchFails) throw new Error('batch failed');
-      const out = [];
-      for (const s of stmts) out.push(await s.run());
-      return out;
-    },
-    get diemLast() { return diemLast; }, set diemLast(v) { diemLast = v; },
-    get surplusLast() { return surplusLast; }, set surplusLast(v) { surplusLast = v; },
-  };
-}
-
-function stubFetch(opts = {}) {
-  const calls = [];
-  globalThis.fetch = async (url, init = {}) => {
-    const u = String(url);
-    calls.push(u);
-    if (u.startsWith('https://api.venice.ai/')) {
-      if (opts.veniceFail) return new Response('down', { status: 503 });
-      return new Response(JSON.stringify(opts.venice ?? VENICE), { status: 200, headers: { 'content-type': 'application/json' } });
-    }
-    if (u.startsWith('https://openrouter.ai/')) {
-      if (opts.openrouterFail) return new Response('down', { status: 503 });
-      return new Response(JSON.stringify(opts.openrouter ?? OPENROUTER), { status: 200 });
-    }
-    if (u.startsWith('https://antseedstats.com/api/v1/prices')) {
-      if (opts.antseedFail) return new Response('down', { status: 503 });
-      return new Response(JSON.stringify(opts.antseed ?? ANTSEED_PRICES), { status: 200 });
-    }
-    if (u.startsWith('https://antseedstats.com/api/v1/network/summary')) {
-      if (opts.antseedFail) return new Response('down', { status: 503 });
-      return new Response(JSON.stringify(ANTSEED_SUMMARY), { status: 200 });
-    }
-    if (u.startsWith('https://antseedstats.com/api/v1/sellers')) {
-      if (opts.antseedFail || opts.sellersFail) return new Response('down', { status: 503 });
-      return new Response(JSON.stringify(opts.sellers ?? ANTSEED_SELLERS), { status: 200 });
-    }
-    if (u.startsWith('https://api.surplusintelligence.ai/v1/prices')) {
-      if (opts.surplusPricesFail) return new Response('down', { status: 503 });
-      return new Response(JSON.stringify(opts.surplusPrices ?? SURPLUS_PRICES), { status: 200 });
-    }
-    if (u.startsWith('https://api.surplusintelligence.ai/api/markets')) {
-      if (opts.surplusMarketsFail) return new Response('down', { status: 503 });
-      return new Response(JSON.stringify(opts.surplusMarkets ?? SURPLUS_MARKETS), { status: 200 });
-    }
-    if (/base\.org|base-rpc|llamarpc|merkle\.io|drpc\.org/.test(u)) {
-      if (opts.diemFail) return new Response('down', { status: 503 });
-      // diemFailAfter: fail the first N RPC hosts so the fallback chain is exercised
-      if (opts.diemFailAfter != null) {
-        const idx = ['mainnet.base.org', 'base-rpc.publicnode.com', 'base.llamarpc.com', 'base.merkle.io', 'base.drpc.org'].findIndex((h) => u.includes(h));
-        if (idx < opts.diemFailAfter) return new Response('down', { status: 503 });
-      }
-      const body = JSON.parse(init.body || '{}');
-      const data = body?.params?.[0]?.data;
-      const result = data === '0x18160ddd' ? DIEM_SUPPLY_HEX : data === '0x817b1cd2' ? DIEM_STAKED_HEX : '0x';
-      return new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result }), { status: 200 });
-    }
-    return new Response('not stubbed: ' + u, { status: 404 });
-  };
-  return calls;
-}
+import { VENICE, OPENROUTER, ANTSEED_PRICES, ANTSEED_SUMMARY, ANTSEED_SELLERS, SURPLUS_PRICES, SURPLUS_MARKETS, DIEM_SUPPLY_HEX, DIEM_STAKED_HEX, IDX_V6_COLS, IDX_SPOT_COLS, IDX_COLS, fakeD1, stubFetch } from './verify-fixtures.mjs';
 
 let seq = 0;
 const freshWorker = async () => (await import(`../worker/index.js?t=${++seq}`)).default;
@@ -1534,7 +1214,7 @@ await test('v6: /sitemap.xml lists home, /stats, /llms.txt and every /m/<slug>, 
     assert.ok(text.includes(`<loc>https://app-price-board.example/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
   }
   const locs = text.match(/<loc>([^<]+)<\/loc>/g) || [];
-  assert.equal(locs.length, 9 + slugs.length, 'home, /stats, /changes, /calculator, /api/daily-brief, /cards, /mcp, /.well-known/mcp.json, /llms.txt and one entry per model row');
+  assert.equal(locs.length, 15 + slugs.length, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about) and one entry per model row');
   assert.ok(text.includes('<loc>https://app-price-board.example/.well-known/mcp.json</loc>'), 'sitemap lists the MCP server card');
   assert.equal(new Set(locs).size, locs.length, 'no duplicate loc');
   assert.equal((text.match(new RegExp(`<lastmod>${today}</lastmod>`, 'g')) || []).length, locs.length, 'every url lastmod today');
@@ -2281,6 +1961,258 @@ await test('v13: the charts do not change /mcp, /calculator or /api/usage', asyn
   const usage2 = await call(worker, env, '/api/usage?fresh=1');
   assert.equal(usage2.res.status, 200);
   assert.ok(usage2.body.today.other >= 1, 'a chart hit is counted (grouped as other, not page/card/badge)');
+});
+
+// ── v17: the multi-page research site — /prices, /venues, /diem, /charts, /api-docs, /about ──
+
+// The nav every v17 page renders (worker/site.js NAV): each page carries all ten links, marks
+// itself aria-current="page" and its breadcrumbs lead back to /.
+const NAV_LINKS = ['/', '/prices', '/venues', '/diem', '/changes', '/stats', '/calculator', '/charts', '/api-docs', '/about'];
+
+await test('v17: the six new pages each answer 200 text/html inside the shared shell — nav, active page, crumbs back to /', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const pages = [
+    ['/prices', 'prices'],
+    ['/venues', 'venues'],
+    ['/diem', 'diem'],
+    ['/charts', 'charts'],
+    ['/api-docs', 'api'],
+    ['/about', 'about'],
+  ];
+  for (const [path, key] of pages) {
+    const { res, text } = await call(worker, env, path);
+    assert.equal(res.status, 200, `${path} answers 200`);
+    assert.ok(res.headers.get('content-type').includes('text/html'), `${path} is text/html`);
+    assert.ok(text.startsWith('<!doctype html>'), `${path} is a full document`);
+    assert.ok(text.includes('name="viewport"'), `${path} is mobile`);
+    for (const href of NAV_LINKS) assert.ok(text.includes(`href="${href}"`), `${path} nav links ${href}`);
+    assert.ok(text.includes(`href="${path}" aria-current="page"`), `${path} marks itself the active nav item`);
+    assert.ok(text.includes('<p class="crumbs">'), `${path} has breadcrumbs`);
+    assert.ok(text.includes('<a href="/">Overview</a>'), `${path} crumbs link back to /`);
+    assert.ok(text.includes('href="/" class="brand"') || text.includes('class="brand" href="/"'), `${path} brand links to /`);
+    assert.ok(text.includes('footer class="site"'), `${path} carries the shared footer`);
+    assert.ok(!/NaN|undefined/.test(text), `${path} prints no NaN or undefined`);
+    assert.ok(!/<link[^>]+rel="stylesheet"/.test(text), `${path} loads no external stylesheet`);
+    assert.ok(!/<script[^>]+src=/.test(text), `${path} loads no external script`);
+  }
+});
+
+await test('v17: /prices renders the model table with the cheapest venue, per-venue prices and a ?q= filter', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/prices');
+  assert.equal(res.status, 200);
+  assert.ok(text.includes('<title>Prices — every model, every venue'), 'prices title');
+  for (const s of ['id="ptbl"', 'id="ptbody"', 'Gemini 4 Carbon', 'href="/m/gemini-4-carbon"', 'Venice in', 'OpenRouter in', 'AntSeed in', 'Surplus ref in', 'Spot in', 'Gap', 'data-sort="num"', 'id="pfilter"', 'id="pcount"', '0.75 × input + 0.25 × output']) {
+    assert.ok(text.includes(s), `/prices has ${s}`);
+  }
+  assert.ok(text.includes('data-search="gemini 4 carbon gemini-4-carbon"'), 'a row carries its search text');
+  // the server-side ?q= filter works without JS
+  const filtered = await call(worker, env, '/prices?q=gemini');
+  assert.equal(filtered.res.status, 200);
+  assert.ok(filtered.text.includes('Gemini 4 Carbon'));
+  assert.ok(!filtered.text.includes('z-ai-glm-5-3</span>'), 'a non-matching row is filtered out server-side');
+  assert.ok(filtered.text.includes('1 of 4 priced rows shown'), 'the count says how many rows matched');
+  // the page's own inline script is the only script and it parses
+  const scripts = [...text.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.equal(scripts.length, 1, '/prices has exactly one inline script');
+  assert.doesNotThrow(() => new Function(scripts[0]), '/prices script parses');
+});
+
+await test('v17: /venues has one section per venue and says unavailable, never 0, when a venue fails', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/venues');
+  assert.equal(res.status, 200);
+  for (const s of ['id="venice"', 'id="openrouter"', 'id="antseed"', 'id="surplus"', 'Cheapest on Venice', 'Cheapest on OpenRouter', 'Cheapest on Surplus', 'href="/prices"', 'href="/about"', 'href="/api/prices"']) {
+    assert.ok(text.includes(s), `/venues has ${s}`);
+  }
+  // every source down: the page still answers 200 and says unavailable rather than 0
+  stubFetch({ veniceFail: true, openrouterFail: true, antseedFail: true, surplusPricesFail: true, surplusMarketsFail: true });
+  const w2 = await freshWorker();
+  const failed = await call(w2, { DB: fakeD1() }, '/venues');
+  assert.equal(failed.res.status, 200);
+  assert.ok(failed.text.includes('unavailable'), 'a failed venue says unavailable');
+  assert.ok(!/NaN|undefined/.test(failed.text));
+});
+
+await test('v17: /diem shows supply, staked and share staked — counts only, never a price', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/diem');
+  assert.equal(res.status, 200);
+  for (const s of ['DIEM supply', 'DIEM staked', 'Share staked', 'Days tracked', 'id="today"', 'id="history"', 'totalSupply()', 'totalStaked()', 'href="/api/diem"', 'never a price']) {
+    assert.ok(text.includes(s), `/diem has ${s}`);
+  }
+  assert.ok(text.includes('37,694.51'), 'the supply read is printed');
+  assert.ok(text.includes('29,594.09'), 'the staked read is printed');
+  assert.ok(text.includes('<svg'), 'the history line renders as inline SVG');
+  // every Base RPC down: unavailable, never 0
+  stubFetch({ diemFail: true });
+  const w2 = await freshWorker();
+  const failed = await call(w2, { DB: fakeD1() }, '/diem');
+  assert.equal(failed.res.status, 200);
+  assert.ok(failed.text.includes('unavailable'), 'a failed DIEM read says unavailable');
+  assert.ok(!failed.text.includes('>0<'), 'no zero tile');
+});
+
+await test('v17: /charts lists the embeddable charts and badges with snippets; /api-docs the endpoints and MCP; /about the methods', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const charts = await call(worker, env, '/charts');
+  assert.equal(charts.res.status, 200);
+  for (const s of ['id="embed"', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/badge/site.svg', 'Markdown', 'HTML', 'id="cards"', '/card/overview.svg', 'href="/cards"']) {
+    assert.ok(charts.text.includes(s), `/charts has ${s}`);
+  }
+  const docs = await call(worker, env, '/api-docs');
+  assert.equal(docs.res.status, 200);
+  for (const s of ['/api/prices', '/api/changes', '/api/daily-brief', '/api/usage', '/mcp', '/.well-known/mcp.json', 'get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', '/feed.xml', '/llms.txt', '/sitemap.xml', '/badge/site.svg', '/chart/gap.svg?days=14', '/card/&lt;name&gt;.svg']) {
+    assert.ok(docs.text.includes(s), `/api-docs has ${s}`);
+  }
+  const about = await call(worker, env, '/about');
+  assert.equal(about.res.status, 200);
+  for (const s of ['id="sources"', 'Venice', 'OpenRouter', 'AntSeed', 'Surplus Intelligence', '0.75 × input + 0.25 × output', 'id="coverage"', '90%', 'present in both stored days', 'id="honesty"', 'Null, never zero', 'github.com/automato-live/price-board']) {
+    assert.ok(about.text.includes(s), `/about has ${s}`);
+  }
+});
+
+await test('v17: the new pages are in the sitemap, the 404 endpoint list and llms.txt, and every page links to every other', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const sm = await call(worker, env, '/sitemap.xml');
+  for (const path of ['/prices', '/venues', '/diem', '/charts', '/api-docs', '/about']) {
+    assert.ok(sm.text.includes(`<loc>https://app-price-board.example${path}</loc>`), `sitemap lists ${path}`);
+  }
+  const nf = await call(worker, env, '/api/nope');
+  for (const path of ['/prices', '/venues', '/diem', '/charts', '/api-docs', '/about']) {
+    assert.ok(nf.body.endpoints.includes(path), `the 404 endpoint list names ${path}`);
+  }
+  const llms = await call(worker, env, '/llms.txt');
+  for (const path of ['/prices', '/venues', '/diem', '/charts', '/api-docs', '/about']) {
+    assert.ok(llms.text.includes(path), `llms.txt names ${path}`);
+  }
+  // /stats, /changes and the calculator carry the same nav (they render in the same shell)
+  for (const path of ['/stats', '/changes', '/calculator']) {
+    const page = await call(worker, env, path);
+    assert.equal(page.res.status, 200);
+    for (const href of NAV_LINKS) assert.ok(page.text.includes(`href="${href}"`), `${path} nav links ${href}`);
+  }
+});
+
+await test('v17: /changes is the page by default and the /api/changes JSON for a client that prefers application/json', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  // no Accept header (curl, a plain fetch, the tests): the page
+  const page = await call(worker, env, '/changes');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.res.headers.get('content-type').includes('text/html'));
+  assert.ok(page.text.startsWith('<!doctype html>'));
+  // a browser's Accept: the page
+  const browser = await worker.fetch(new Request('https://app-price-board.example/changes', { headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' } }), env, { waitUntil: (p) => p });
+  assert.equal(browser.status, 200);
+  assert.ok(browser.headers.get('content-type').includes('text/html'));
+  await browser.text();
+  // a client that explicitly prefers JSON: the same body /api/changes serves
+  const wantJson = await worker.fetch(new Request('https://app-price-board.example/changes', { headers: { accept: 'application/json' } }), env, { waitUntil: (p) => p });
+  assert.equal(wantJson.status, 200);
+  assert.ok(wantJson.headers.get('content-type').includes('application/json'));
+  const body = await wantJson.json();
+  const api = await call(worker, env, '/api/changes');
+  for (const k of ['day', 'against_day', 'coverage', 'gates', 'counts', 'gap', 'changes']) {
+    assert.ok(k in body, `/changes as JSON carries ${k}`);
+  }
+  assert.deepEqual(Object.keys(body).sort(), Object.keys(api.body).sort(), 'the same shape as /api/changes');
+  // Accept: application/json with text/html at a lower q is still JSON; the reverse is the page
+  const jsonWins = await worker.fetch(new Request('https://app-price-board.example/changes', { headers: { accept: 'text/html;q=0.5, application/json;q=0.9' } }), env, { waitUntil: (p) => p });
+  assert.ok(jsonWins.headers.get('content-type').includes('application/json'));
+  await jsonWins.text();
+  const htmlWins = await worker.fetch(new Request('https://app-price-board.example/changes', { headers: { accept: 'text/html;q=0.9, application/json;q=0.5' } }), env, { waitUntil: (p) => p });
+  assert.ok(htmlWins.headers.get('content-type').includes('text/html'));
+  await htmlWins.text();
+  // ?date= is a page query: the JSON answer is the /api/changes body (the stored diff), the page
+  // still names an unknown day
+  const dated = await worker.fetch(new Request('https://app-price-board.example/changes?date=2020-01-01', { headers: { accept: 'application/json' } }), env, { waitUntil: (p) => p });
+  assert.equal(dated.status, 200);
+  const dj = await dated.json();
+  assert.ok(dj.day, 'the JSON answer names the day');
+  assert.ok(dj.counts && dj.counts.changes === null, 'one stored day only: no day total, never 0');
+  const datedPage = await call(worker, env, '/changes?date=2020-01-01');
+  assert.ok(datedPage.text.includes('No snapshot is stored for 2020-01-01'), 'the page still names an unknown day');
+});
+
+await test('v17: the new pages are counted as page views under their own path, and the old endpoints still answer', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  for (const path of ['/prices', '/venues', '/diem', '/charts', '/api-docs', '/about']) await call(worker, env, path);
+  await new Promise((r) => setTimeout(r, 30));
+  const u = await call(worker, env, '/api/usage?fresh=1');
+  assert.equal(u.res.status, 200);
+  const paths = Object.fromEntries(u.body.today.top_paths.map((p) => [p.path, p.hits]));
+  for (const path of ['/prices', '/venues', '/diem', '/charts', '/api-docs', '/about']) {
+    assert.equal(paths[path], 1, `${path} is counted under its own name`);
+  }
+  assert.equal(u.body.today.page_views, 6, 'six page views, no attribution rows lost');
+  // /api/daily-brief needs two stored UTC days: with one it answers its honest 503 unavailable, never zeros
+  const brief = await call(worker, env, '/api/daily-brief');
+  assert.ok(brief.res.status === 200 || brief.res.status === 503, '/api/daily-brief still answers');
+  assert.ok(brief.body && typeof brief.body === 'object', '/api/daily-brief still returns JSON');
+  // every pre-v17 endpoint is unchanged
+  const keep = ['/api/prices', '/api/board', '/api/model?slug=gemini-4-carbon', '/api/changes', '/api/alerts', '/api/cheapest', '/api/history?slug=gemini-4-carbon', '/api/watchlist?slugs=gemini-4-carbon', '/api/diem', '/api/antseed', '/api/surplus', '/api/health', '/api/prices.csv', '/api/stats', '/api/movers', '/llms.txt', '/feed.xml', '/sitemap.xml', '/m/gemini-4-carbon', '/model/gemini-4-carbon', '/cards', '/stats', '/calculator', '/mcp', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/badge/site.svg', '/badge/gemini-4-carbon.svg', '/card/overview.svg', '/card/overview.png', '/card/brief.png', '/chart/gap.svg', '/chart/changes.svg'];
+  for (const path of keep) {
+    const r = await call(worker, env, path);
+    assert.equal(r.res.status, 200, `${path} still answers 200`);
+  }
+});
+
+await test('v17: / is the server-rendered landing page when no asset is bound, inside the same shell', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { res, text } = await call(worker, env, '/');
+  assert.equal(res.status, 200, '/ answers 200 with no ASSETS binding');
+  assert.ok(res.headers.get('content-type').includes('text/html'));
+  assert.ok(text.startsWith('<!doctype html>'));
+  assert.ok(text.includes('What AI inference costs'), 'the landing headline');
+  for (const href of ['/', '/prices', '/venues', '/diem', '/changes', '/stats', '/calculator', '/charts', '/api-docs', '/about']) {
+    assert.ok(text.includes(`href="${href}"`), `the landing nav links ${href}`);
+  }
+  assert.ok(text.includes('href="/" aria-current="page"'), 'the landing page marks Overview active');
+  assert.ok(text.includes('id="brief"') && text.includes('id="index-panel"'), 'the brief and the index panel render');
+  assert.ok(text.includes('class="linkcard" href="/prices"'), 'the page links every section');
+  assert.ok(!/NaN|undefined/.test(text));
+  // a bound ASSETS still wins: the static page is served unchanged
+  let hits = 0;
+  const withAssets = { DB: fakeD1(), ASSETS: { fetch: async () => { hits++; return new Response('<html>static board</html>', { status: 200, headers: { 'content-type': 'text/html' } }); } } };
+  const viaAsset = await call(worker, withAssets, '/');
+  assert.equal(hits, 1, 'the asset was asked for');
+  assert.ok(viaAsset.text.includes('static board'), 'the static page wins when it exists');
+  // an ASSETS that 404s falls back to the server-rendered landing page rather than a 404
+  const missingAsset = { DB: fakeD1(), ASSETS: { fetch: async () => new Response('nope', { status: 404 }) } };
+  const fallback = await call(worker, missingAsset, '/');
+  assert.equal(fallback.res.status, 200, 'a 404 asset falls back to the landing page');
+  assert.ok(fallback.text.includes('What AI inference costs'));
+});
+
+await test('v17: every new page still answers 200 when every upstream read fails — unavailable, never 0 or a 500', async () => {
+  stubFetch({ veniceFail: true, openrouterFail: true, antseedFail: true, sellersFail: true, surplusPricesFail: true, surplusMarketsFail: true, diemFail: true });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  for (const path of ['/', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes', '/calculator']) {
+    const { res, text } = await call(worker, env, path);
+    assert.equal(res.status, 200, `${path} answers 200 with every source down`);
+    assert.ok(res.headers.get('content-type').includes('text/html'), `${path} is still HTML`);
+    assert.ok(!/NaN|undefined/.test(text), `${path} prints no NaN or undefined`);
+    assert.ok(text.includes('unavailable'), `${path} says unavailable rather than showing 0`);
+  }
 });
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

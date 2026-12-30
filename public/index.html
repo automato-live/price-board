@@ -136,7 +136,7 @@
 <div class="topbar">
   <span class="brand"><i></i>inference price board</span>
   <nav class="topnav">
-    <a href="/stats">Statistics</a><a href="/changes">Changes</a><a href="/calculator">Calculator</a><a href="/mcp">MCP for agents</a><a href="/cards#embed">Charts</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
+    <a href="/prices">Prices</a><a href="/venues">Venues</a><a href="/diem">DIEM</a><a href="/stats">Statistics</a><a href="/changes">Changes</a><a href="/calculator">Calculator</a><a href="/charts">Charts</a><a href="/api-docs">API docs</a><a href="/about">About</a><a href="/mcp">MCP for agents</a><a href="/cards#embed">Cards</a><a href="#gaps">Gaps</a><a href="#cheapest">Cheapest</a><a href="#stats">On-chain</a><a href="#table">Table</a><a href="#cards">Cards</a><a href="#api">API</a><a href="/llms.txt">llms.txt</a>
   </nav>
 </div>
 <header class="hero">
@@ -299,6 +299,12 @@
     <li><span class="mono">GET /cards</span><span class="r muted tiny">every card on one gallery page, plus the embeddable badges and charts with copy-paste snippets</span></li>
     <li><span class="mono">GET /chart/gap.svg?days=14</span><span class="r muted tiny">embeddable self-updating SVG chart: daily cross-venue median gap % + matched models per UTC day (inline text only, ?theme=dark, ?days=1..90, 5-min cache)</span></li>
     <li><span class="mono">GET /chart/changes.svg?days=14</span><span class="r muted tiny">embeddable self-updating SVG bars: price changes per UTC day; a day with no stored count is dashed (unavailable), never a 0 bar</span></li>
+    <li><span class="mono">GET /prices</span><span class="r muted tiny">the full model table, server-rendered: every priced model across Venice, OpenRouter, AntSeed and Surplus — cheapest venue, blend, gap, per-venue prices; sortable, filterable, <code>?q=</code> works without JS</span></li>
+    <li><span class="mono">GET /venues</span><span class="r muted tiny">one section per venue (Venice, OpenRouter, AntSeed, Surplus): what it listed, what it is cheapest on, its read time; a failed venue says unavailable, never 0</span></li>
+    <li><span class="mono">GET /diem</span><span class="r muted tiny">DIEM supply, staked and share staked, counts only — Base eth_call, with the daily history line and table. Never a price</span></li>
+    <li><span class="mono">GET /charts</span><span class="r muted tiny">the embeddable gallery: the two live SVG charts and the badges with copy-paste Markdown and HTML, plus every stat card</span></li>
+    <li><span class="mono">GET /api-docs</span><span class="r muted tiny">every JSON endpoint, the keyless MCP server, the embeds and the Atom feed on one page</span></li>
+    <li><span class="mono">GET /about</span><span class="r muted tiny">the methods page: sources, matching, the blend, the coverage rules (per-row presence + the 90% overlap gate) and what the board will never claim</span></li>
     <li><span class="mono">GET /stats</span><span class="r muted tiny">inference statistics page: daily price index with history chart and vs-yesterday delta, biggest movers, gap histogram, source wins, AntSeed concentration, DIEM staked line, Surplus spot discounts</span></li>
     <li><span class="mono">GET /changes</span><span class="r muted tiny">every price change per UTC day across the stored snapshots: model, source, old → new per 1M, % change, direction (rose / cut); <code>?date=YYYY-MM-DD</code> for one day</span></li>
     <li><span class="mono">GET /calculator</span><span class="r muted tiny">interactive workload cost calculator: pick a model, enter input/output tokens per day (millions), get the monthly bill (30 days) on each venue, cheapest first, plus the cheapest model anywhere; or add several models to a stack and see the 30-day bill per venue for the whole stack. Shareable <code>?model=&amp;in=&amp;out=</code> and <code>?stack=slug:in:out,slug:in:out</code></span></li>

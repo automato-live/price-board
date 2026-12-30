@@ -248,7 +248,7 @@ const routes = [
   '/card/overview.png', '/card/index.png', '/card/brief.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
   '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
   '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
-  '/stats', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
+  '/stats', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
   '/api/movers', '/sitemap.xml', '/changes', '/changes?date=2020-01-01', '/calculator',
   '/chart/gap.svg', '/chart/changes.svg', '/chart/gap.svg?days=7&theme=dark', '/chart/changes.svg?days=90',
 ];
@@ -1242,6 +1242,56 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   assert.ok(ll16.text.includes('90%'), 'and the threshold');
   assert.ok(ll16.text.includes('present in both stored days'), 'and the per-row naming rule');
   console.log(`v16 coverage: ${cov.overlap} of ${cov.smaller_day} matched (${Math.round(cov.coverage * 100)}%, alarm ${cov.alarm}, dropped ${cov.dropped}, added ${cov.added}), same object on /api/daily-brief and /api/changes; gates per_row always / aggregate ${lowBrief.gates.aggregate}; a low-coverage pair (85%) suppresses the day total and the gap (null, never 0) and names only the row-backed move m-0; empty DB -> coverage null, never 0% or 100%`);
+}
+
+// v17: the multi-page research site — six new pages in the shared shell, the old routes untouched
+{
+  const navHrefs = ['/', '/prices', '/venues', '/diem', '/changes', '/stats', '/calculator', '/charts', '/api-docs', '/about'];
+  const newPages = [['/prices', 'prices'], ['/venues', 'venues'], ['/diem', 'diem'], ['/charts', 'charts'], ['/api-docs', 'api'], ['/about', 'about']];
+  for (const [path, key] of newPages) {
+    const { res, text } = await call(path);
+    assert.equal(res.status, 200, `${path} answers 200`);
+    assert.ok(res.headers.get('content-type').includes('text/html'), `${path} is text/html`);
+    for (const href of navHrefs) assert.ok(text.includes(`href="${href}"`), `${path} nav links ${href}`);
+    assert.ok(text.includes(`href="${path}" aria-current="page"`), `${path} marks itself active`);
+    assert.ok(text.includes('<a href="/">Overview</a>'), `${path} crumbs back to /`);
+    assert.ok(!/NaN|undefined/.test(text), `${path} has no NaN or undefined`);
+    assert.ok(!/<script[^>]+src=/.test(text), `${path} loads no external script`);
+  }
+  // the pre-v17 pages now carry the same nav
+  for (const path of ['/stats', '/changes', '/calculator']) {
+    const { text } = await call(path);
+    for (const href of navHrefs) assert.ok(text.includes(`href="${href}"`), `${path} nav links ${href}`);
+  }
+  // /changes: page by default, the /api/changes JSON for a client that prefers application/json
+  const chPage = await call('/changes');
+  assert.ok(chPage.res.headers.get('content-type').includes('text/html'));
+  const chJsonRes = await worker.fetch(new Request('https://app-price-board.example/changes', { headers: { accept: 'application/json' } }), env, {});
+  assert.ok(chJsonRes.headers.get('content-type').includes('application/json'), '/changes with Accept: application/json is JSON');
+  const chJson = await chJsonRes.json();
+  const chApi = await call('/api/changes');
+  assert.deepEqual(Object.keys(chJson).sort(), Object.keys(chApi.body).sort(), '/changes JSON is the /api/changes body');
+  // the six pages are in the sitemap, the 404 list and llms.txt
+  const sm17 = await call('/sitemap.xml');
+  const nf17 = await call('/api/nope');
+  const ll17 = await call('/llms.txt');
+  for (const [path] of newPages) {
+    assert.ok(sm17.text.includes(`<loc>https://app-price-board.example${path}</loc>`), `sitemap lists ${path}`);
+    assert.ok(nf17.body.endpoints.includes(path), `the 404 endpoint list names ${path}`);
+    assert.ok(ll17.text.includes(path), `llms.txt names ${path}`);
+  }
+  // each new page is a page view under its own name in /api/usage (top_paths is capped at 20 rows,
+  // so this is checked on a fresh DB where the six pages are the only traffic)
+  const w17u = (await import(`../worker/index.js?smoke=v17u`)).default;
+  const env17u = { DB: fakeD1() };
+  for (const [path] of newPages) await w17u.fetch(new Request('https://app-price-board.example' + path), env17u, {});
+  await new Promise((r) => setTimeout(r, 80));
+  const u17res = await w17u.fetch(new Request('https://app-price-board.example/api/usage?fresh=1'), env17u, {});
+  const u17 = await u17res.json();
+  const paths17 = Object.fromEntries(u17.today.top_paths.map((x) => [x.path, x.hits]));
+  for (const [path] of newPages) assert.equal(paths17[path], 1, `${path} is counted as one page view under its own name`);
+  assert.equal(u17.today.page_views, 6, 'six page views, no attribution row lost');
+  console.log(`v17 site: 6 new pages (${newPages.map(([p]) => p).join(', ')}) in the shared shell with the 10-link nav, /stats + /changes + /calculator carry the same nav, /changes negotiates JSON for Accept: application/json (${Object.keys(chJson).length} keys, same as /api/changes), sitemap ${(sm17.text.match(/<loc>/g) || []).length} urls, llms.txt ${ll17.text.length}b`);
 }
 
 const page = await call('/');

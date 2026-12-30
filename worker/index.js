@@ -51,6 +51,11 @@ import {
   mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerManifest, exampleExcerpt,
 } from './mcp.js';
 import { changesPageHtml } from './changes-page.js';
+// v17: the multi-page research site — /prices, /venues, /diem (worker/pages.js) and the landing
+// page, /charts, /api-docs and /about (worker/site-pages.js). Every one renders inside the shared
+// shell (worker/site.js): sticky nav with the active page marked, breadcrumbs, footer.
+import { pricesPageHtml, venuesPageHtml, diemPageHtml } from './pages.js';
+import { landingPageHtml, chartsPageHtml, apiDocsPageHtml, aboutPageHtml } from './site-pages.js';
 import {
   parseAntSeedSummary, parseAntSeedSellers, antseedTopSellers,
   biggestGaps, sourceWins, diemTrend, antseedTrend, surplusTrend, historySparks, surplusStats, inferenceStats,
@@ -1218,6 +1223,28 @@ export function wantsHtml(accept) {
   return jsonQ === null || htmlQ > jsonQ;
 }
 
+// v17: the other direction, for the pages that ALSO have a JSON answer (/changes). A browser's
+// "text/html,application/xhtml+xml,..." gets the page; a client that explicitly lists
+// application/json and either does not list text/html or lists it lower gets the JSON. No Accept
+// header at all (curl, a plain fetch, the tests) is the page: a page route defaults to its page.
+export function acceptsJsonFirst(accept) {
+  const parts = String(accept ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  let htmlQ = null;
+  let jsonQ = null;
+  for (const part of parts) {
+    const [type, ...rest] = part.split(';').map((s) => s.trim().toLowerCase());
+    let q = 1;
+    for (const r of rest) {
+      const m = /^q=([0-9.]+)$/.exec(r);
+      if (m) q = Number(m[1]);
+    }
+    if (type === 'text/html') htmlQ = Math.max(htmlQ ?? 0, q);
+    if (type === 'application/json') jsonQ = Math.max(jsonQ ?? 0, q);
+  }
+  if (jsonQ === null || jsonQ <= 0) return false;
+  return htmlQ === null || jsonQ > htmlQ;
+}
+
 /** GET /mcp as HTML: the install page, with one real excerpt per tool from the same board read the
  *  JSON routes use (10-min cache). A read that fails leaves the excerpts null: the page then says
  *  the live read was unavailable instead of inventing a number. Never throws: a page that cannot be
@@ -2062,7 +2089,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/stats', '/changes?date=', '/calculator', '/mcp', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -2313,6 +2340,47 @@ async function routeRequest(request, env, ctx) {
         return new Response(badgeSvg(modelBadge(row)), { headers: svgHeaders });
       }
 
+      // ── v17: the multi-page research site ──────────────────────────────────────────────────
+      // /prices, /venues, /diem (worker/pages.js) and /charts, /api-docs, /about
+      // (worker/site-pages.js). Every one is server-rendered inside the shared shell
+      // (worker/site.js): sticky nav with the active page marked, breadcrumbs back to /, footer.
+      // Each reads the same 10-minute board cache and stores the day's snapshot like every other
+      // page, so a visit to any of them is a page view in /api/usage. A failed read says
+      // "unavailable" on the page, never 0.
+      if (p === '/prices' || p === '/prices/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const { stats } = await statsFor(env, board);
+        return html(pricesPageHtml({ board, stats, fetchedAt: board.fetched_at, q: url.searchParams.get('q') ?? '', origin: url.origin }));
+      }
+      if (p === '/venues' || p === '/venues/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const { stats } = await statsFor(env, board);
+        return html(venuesPageHtml({ board, stats, fetchedAt: board.fetched_at, origin: url.origin }));
+      }
+      if (p === '/diem' || p === '/diem/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const { stats, index } = await statsFor(env, board);
+        return html(diemPageHtml({ stats, index, fetchedAt: board.fetched_at, origin: url.origin }));
+      }
+      if (p === '/charts' || p === '/charts/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        return html(chartsPageHtml({ origin: url.origin, fetchedAt: board.fetched_at }));
+      }
+      if (p === '/api-docs' || p === '/api-docs/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        return html(apiDocsPageHtml({ origin: url.origin, fetchedAt: board.fetched_at }));
+      }
+      if (p === '/about' || p === '/about/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        return html(aboutPageHtml({ origin: url.origin, fetchedAt: board.fetched_at }));
+      }
+
       if (p === '/stats' || p === '/stats/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
@@ -2330,6 +2398,13 @@ async function routeRequest(request, env, ctx) {
       if (p === '/changes' || p === '/changes/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
+        // v17: /changes is a page for a browser and a plain GET (no Accept header, curl, a test),
+        // and the same JSON as /api/changes for a client that explicitly prefers application/json.
+        if (acceptsJsonFirst(request.headers.get('accept'))) {
+          const apiUrl = new URL(url.href);
+          apiUrl.pathname = '/api/changes';
+          return await handleApi(request, env, apiUrl, board);
+        }
         const date = url.searchParams.get('date');
         const { day, days, view, requested } = await changesFor(env, board, date);
         return html(changesPageHtml({ origin: url.origin, fetchedAt: board.fetched_at, day, days, view, requested }));
@@ -2347,7 +2422,9 @@ async function routeRequest(request, env, ctx) {
       // v13: embeddable, self-updating SVG charts — /chart/gap.svg and /chart/changes.svg.
       // ?days=1..90 (default 14, non-integer -> 14), ?theme=dark. 300s cache, 200 image/svg+xml.
       // A window with no recorded day, or a failed D1 read, draws the grey "no data yet" panel.
-      const chartMatch = /^\/chart\/(gap|changes)\.svg$/.exec(p);
+      // the extension is optional and a trailing slash is allowed, so /chart/gap.svg, /chart/gap
+      // and /chart/gap/ are the same SVG (the documented path stays the .svg one)
+      const chartMatch = /^\/chart\/(gap|changes)(?:\.svg)?\/?$/.exec(p);
       if (chartMatch) {
         const kind = chartMatch[1];
         const days = parseDays(url.searchParams.get('days'));
@@ -2424,15 +2501,28 @@ async function routeRequest(request, env, ctx) {
         return html(modelPageHtml(row, history.days, { fetchedAt: board.fetched_at, blendBasis: BLEND_BASIS, against: prev?.day ?? null, day, origin: url.origin }));
       }
 
+      // v17: the landing page. public/index.html is the static asset (served through the ASSETS
+      // binding when one is bound); when it is not — a local run, a build without assets — the
+      // server-rendered landing page from worker/site-pages.js answers instead, so / is never a
+      // 404. Both render inside the same shell and the same read.
+      if (p === '/' || p === '/index.html') {
+        if (env?.ASSETS) {
+          const assetRes = await env.ASSETS.fetch(request);
+          if (assetRes.status !== 404) return assetRes;
+        }
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const { stats, index } = await statsFor(env, board);
+        const brief = (await briefFor(env, { origin: url.origin })).body;
+        return html(landingPageHtml({ board, stats, index, brief, fetchedAt: board.fetched_at, origin: url.origin }));
+      }
+
       // page and anything else static is served by the assets binding; the first hit of the day also stores the snapshot
       const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
       const snap = await storeDailySnapshot(env, board);
       if (env?.ASSETS) {
         const res = await env.ASSETS.fetch(request);
-        if (res.status !== 404 || p === '/') return res;
-      }
-      if (p === '/' || p === '/index.html') {
-        return new Response('price board: public/index.html is not deployed', { status: 404 });
+        if (res.status !== 404) return res;
       }
       return json({ error: 'not found', path: p, snapshot: snap }, 404);
     } catch (e) {

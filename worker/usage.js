@@ -60,6 +60,8 @@ export function normalizePath(pathname) {
   if (p === '/' || p === '/index.html') return { path: '/', path_group: 'page' };
   if (p === '/stats' || p === '/changes' || p === '/calculator' || p === '/cards') return { path: p, path_group: 'page' };
   if (p === '/card') return { path: '/cards', path_group: 'page' };
+  // v17: the multi-page research site — each page keeps its own name in top_paths, as a page view
+  if (p === '/prices' || p === '/venues' || p === '/diem' || p === '/charts' || p === '/api-docs' || p === '/about') return { path: p, path_group: 'page' };
   const m = /^\/(?:m|model)\/([^/]+)$/.exec(p);
   if (m) {
     let slug = m[1];
@@ -71,7 +73,8 @@ export function normalizePath(pathname) {
   if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json') return { path: p, path_group: 'other' };
   // v13: the embeddable charts keep their own path name so top_paths shows them, counted in `other`
   // (the /api/usage payload fields are unchanged)
-  const chart = /^\/chart\/(gap|changes)\.svg$/.exec(p);
+  // (the extension is optional on the route, so /chart/gap counts as /chart/gap.svg too)
+  const chart = /^\/chart\/(gap|changes)(?:\.svg)?$/.exec(p);
   if (chart) return { path: `/chart/${chart[1]}.svg`, path_group: 'other' };
   if (p === '/feed.xml') return { path: '/feed.xml', path_group: 'feed' };
   if (p === '/llms.txt') return { path: '/llms.txt', path_group: 'llms' };

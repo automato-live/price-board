@@ -1,4 +1,56 @@
-# price-board v16 — live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v17 — a multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v17 — the multi-page research site
+
+The board is now a site, not one page. `worker/site.js` is the shared shell every HTML page renders
+inside: a sticky top nav with the active page marked (`aria-current="page"`), breadcrumbs back to
+`/`, the footer, and one stylesheet of design tokens (dark by default, `prefers-color-scheme: light`
+override, 390px-first, nothing scrolls sideways except a table inside its own `.scroll` box). No
+external asset anywhere: no font, no stylesheet, no script — inline SVG text only.
+
+Six new server-rendered pages, wired in `worker/index.js`, each reading the same 10-minute board
+cache and storing the day's snapshot like every other page (so a visit is a page view):
+
+| Route | What it is |
+| --- | --- |
+| `GET /prices` | The full model table: every priced model across Venice, OpenRouter, AntSeed and Surplus, USD per 1M tokens — cheapest venue, blend, gap, and per-venue input/output (Surplus reference and live spot ask, spot sellers). Free rows kept apart. Sortable columns, a filter (matched / has a gap / cheapest on <venue>), live search — and `?q=<text>` filters on the server with no JavaScript at all. |
+| `GET /venues` | One section per venue: what it listed, what it is cheapest on, its read time, and a failed-read state. A venue that did not answer says unavailable, never 0. |
+| `GET /diem` | DIEM supply, staked and share staked, counts only (Base `eth_call`), with the daily history line and table. Never a price. |
+| `GET /charts` | The embeddable gallery: both live SVG charts and the badges with copy-paste Markdown and HTML, plus a link to every stat card. |
+| `GET /api-docs` | Every JSON endpoint, the keyless MCP server, the embeds and the Atom feed on one page. |
+| `GET /about` | The methods page: sources, matching, the blend, the coverage rules (per-row presence + the 90% overlap gate) and what the board will never claim. |
+
+Also in v17:
+
+- **`/` is never a 404.** `public/index.html` is still the static asset and still wins when the
+  ASSETS binding serves it; with no asset (a local run, a build without one) the server-rendered
+  landing page from `worker/site-pages.js` answers instead — the headline index, the four key
+  stats, the day's brief and a link to every page.
+- **`/stats`, `/changes` and `/calculator` carry the same nav.** `/stats` and `/changes` already
+  render inside the shell; the calculator keeps its own app stylesheet and gets the nav bar from
+  `NAV_CSS` (same class names, same sticky bar) so it is part of the site too. `/stats` links to
+  the embed gallery at `/cards#embed`.
+- **`/changes` negotiates.** A browser, or a plain GET with no `Accept` header, gets the page; a
+  client that explicitly prefers `application/json` (`Accept` lists it above `text/html`, or alone)
+  gets the same JSON body `/api/changes` serves, from the same route. `?date=` is still a page query.
+- **Named everywhere.** The six pages are in `/sitemap.xml` (now 15 fixed urls plus one per model),
+  the 404 endpoint list, `/llms.txt`, the board's own header and API list, and the shell's nav.
+- **Counted honestly.** Each new page keeps its own path in `/api/usage`'s `top_paths` and counts
+  as a page view (never as `other`, never lost from the total).
+
+Every pre-v17 route is unchanged: `/`, `/stats`, `/api/*`, `/changes` JSON, `/model/<slug>` and
+`/m/<slug>`, `/mcp` (JSON-RPC + HTML install page + `/.well-known/mcp.json`), `/calculator`,
+`/chart/*.svg`, `/card/*`, `/badge*`, `/feed.xml`, `/llms.txt`, `/api/daily-brief`, `/api/usage`.
+`npm test` passes 76 worker tests (10 of them new for v17) among the full suite.
+`npm run verify` (`test/verify-routes.mjs`) boots the worker against the same stubs and prints one
+line per route — 87 checks: the six new pages in the shell with the 10-link nav, the active page
+marked and crumbs back to `/`, `/changes` negotiating HTML vs JSON, every pre-v17 endpoint, all
+11 cards, both charts, both badges, `/model/<slug>`, `/llms.txt`, `/sitemap.xml`, `/feed.xml`, the
+MCP initialize/tools-list and one call per tool, and a second pass with every upstream failing
+(no page 5xx). The fixtures it shares with `test/worker.test.mjs` live in `test/verify-fixtures.mjs`.
+
+Also in v17: the chart route takes the extension as optional (`/chart/gap`, `/chart/gap.svg` and
+`/chart/gap/` are the same SVG, and `/api/usage` counts all three as `/chart/gap.svg`).
 
 ## What's new in v16 — the coverage alarm on the daily diff, as two gates in series
 
@@ -1041,6 +1093,7 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   the v6 daily index, movers, sitemap, and the index card rendering today's row instead of its
   empty state, and the v7 data-integrity regressions (a failing Surplus spot read with and without a last good read; the spot columns migrated on a pre-v7 table; the v6 fallback on a table that cannot be altered) (56), plus v8: /api/health.cron, scheduled() writing the day snapshot + index row and recording cron_runs, a failed run recorded ok:0, /changes and ?date=, the no-change and unavailable cases, and the spot_ok regression, plus v9: the per-row freshness fields on /api/prices and /api/stats, the matched split counts, and a stale Surplus spot read flagging its row with its age (never hidden, never a bare "stale") (58), plus v10/v11/v12 (60), the v13 chart routes, `daily_changes` and `/cards#embed` (66), and v14: the install page, the server card + alias, the manifest, and per-tool/method/client attribution (66).
 - `test/page.test.mjs` — the page's inline JS against a DOM shim, incl. failure states, and v9: the matched card showing the split when the read carries it (12).
+- `test/verify-fixtures.mjs` + `test/verify-routes.mjs` — the stubs (upstream payloads, in-memory D1, `stubFetch`) shared by `test/worker.test.mjs` and the `npm run verify` route check; `verify-routes.mjs` is a diagnostic, not part of `npm test`: it calls every route and prints one line each (87 checks: v17 pages in the shell with the nav, active page and crumbs, `/changes` HTML vs JSON, every API endpoint, all 11 cards, both charts, badges, model pages, feeds, MCP initialize/tools-list/per-tool calls, plus a pass with every upstream failing and no page 5xx).
 - `test/mcp.test.mjs` — v11 the MCP endpoint end to end through the worker: initialize (negotiated version, serverInfo, capabilities {tools:{}}), notifications/initialized 202 with no body, tools/list (5 tools, JSON Schema inputSchema), tools/call for each tool (get_model_price incl. slug/name/id resolution and an unknown model as isError:true "no model found", cheapest_models n/max_price/modality, price_changes with today/yesterday/no-changes/un-stored-day/bad date, price_index, diem counts-only + a failed DIEM read as unavailable null), an unknown tool, -32601 unknown method, -32602 bad params, -32700 bad JSON, -32600 empty batch, a batch answering ids in order with notifications dropped, GET /mcp JSON and HTML, OPTIONS CORS, and the links from the board header, /stats nav, llms.txt, sitemap and the 404 list; plus /model/<slug> with its daily history table (17); v14: `mcpCallNames`/`mcpMethodCounts`/`mcpClientName`/`exampleExcerpt`, the install page (configs, curl, tool args, real example outputs, escaped and balanced), JSON still served for every other Accept, a failed read shown as unavailable, the server card + alias, the manifest matching `server.json`, and the links from llms.txt, /api/health.mcp, the 404 list, sitemap and the board page (25).
 - `test/usage.test.mjs` — v12 `/api/usage`: the pure helpers (14-day window, path grouping with card and badge apart and unknown paths collapsing, referer host only, UA class, the summary's recorded/totals/embed rules) and the worker through a fake D1: a request counted into `request_log` after the response via `ctx.waitUntil` (one upserted row, hits accumulate), card/badge hits with the referer host kept and its path not, MCP tool calls per name, a failed DB write never changing a response or a status code, a failed read as 503 unavailable (no days array), the 10-minute cache and `?fresh=1`, OPTIONS not counted, and the links from llms.txt, the 404 list and the board API list (13); v14: `mcp_methods` and `mcp_clients` in the summary, attribution rows never counted as requests, per-tool/method/client rows written by the worker (batch included, bad names as `invalid`, a probe method as `other`, a client name reduced to a safe label), and a failed write leaving the MCP response intact (19).
 - `test/brief.test.mjs` — v15 (26) the daily brief: the direction logic (0.45 → 0.225
@@ -1072,8 +1125,9 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   from `/api/usage` with attribution rows never counted as requests. `npm run smoke`.
 
 ```
-npm test        # lib + stats + draw + worker + page + calculator + mcp + usage + chart
+npm test        # lib + stats + draw + worker + page + calculator + mcp + usage + chart + brief
 npm run smoke   # every route end to end (SVG and PNG cards, zlib decode)
+npm run verify  # one line per route: v17 shell/nav/active, /changes HTML vs JSON, every endpoint, MCP
 npm run card -- gaps public/card.png   # offline PNG card from tools/fixture.json
 ```
 

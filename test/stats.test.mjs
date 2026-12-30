@@ -776,12 +776,16 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
   }
   assert.ok(xml.includes('<loc>https://board.example/api/daily-brief</loc>'), 'the daily brief is listed (v15)');
-  assert.equal((xml.match(/<loc>/g) || []).length, 12, 'duplicate slugs listed once; the MCP server card and the daily brief are listed too');
-  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 12, 'every url lastmod today');
+  assert.equal((xml.match(/<loc>/g) || []).length, 18, 'duplicate slugs listed once; the MCP server card, the daily brief and the six v17 pages are listed too');
+  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 18, 'every url lastmod today');
+  // v17: the multi-page research site
+  for (const loc of ['https://board.example/prices', 'https://board.example/venues', 'https://board.example/diem', 'https://board.example/charts', 'https://board.example/api-docs', 'https://board.example/about']) {
+    assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
+  }
   assert.ok(!xml.includes('https://board.example//'), 'no double slash');
   // no slugs: still home, stats, changes, calculator and llms.txt
   const bare = sitemapXml({ origin: 'https://board.example', day: '2026-12-28', slugs: [] });
-  assert.equal((bare.match(/<loc>/g) || []).length, 9, 'home, /stats, /changes, /calculator, /api/daily-brief, /cards, /mcp, the server card and /llms.txt');
+  assert.equal((bare.match(/<loc>/g) || []).length, 15, 'the nine pre-v17 pages plus the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about)');
   // default day is today's UTC date
   const today = new Date().toISOString().slice(0, 10);
   assert.ok(sitemapXml({ origin: 'https://board.example' }).includes(`<lastmod>${today}</lastmod>`));

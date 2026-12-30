@@ -351,10 +351,28 @@ await test('worker: the chart routes are named in llms.txt, the 404 endpoint lis
   assert.ok(body.endpoints.includes('/cards'));
 });
 
+await test('worker: /chart/gap and /chart/changes (no .svg, optional slash) are the same SVG', async () => {
+  const worker = await freshWorker();
+  const env = { DB: chartD1() };
+  for (const [path, kind] of [['/chart/gap', 'gap'], ['/chart/gap/', 'gap'], ['/chart/changes', 'changes'], ['/chart/changes/', 'changes']]) {
+    const { res, text } = await get(worker, env, path);
+    assert.equal(res.status, 200, `${path} answers 200`);
+    assert.equal(res.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+    assert.ok(text.includes('<svg'), `${path} is an SVG`);
+    assert.ok(kind === 'gap' ? !text.includes('changes per day') : true, 'the gap path never draws the changes chart');
+  }
+  // an unknown chart name is still a 404, never a chart
+  const nf = await get(worker, env, '/chart/other.svg');
+  assert.equal(nf.res.status, 404);
+});
+
 await test('usage: a chart request keeps its own path name (counted in other), so top_paths shows it', async () => {
   const { normalizePath } = await import('../worker/usage.js');
   assert.deepEqual(normalizePath('/chart/gap.svg'), { path: '/chart/gap.svg', path_group: 'other' });
   assert.deepEqual(normalizePath('/chart/changes.svg'), { path: '/chart/changes.svg', path_group: 'other' });
+  // the extension is optional on the route, so an extensionless hit counts as the same chart
+  assert.deepEqual(normalizePath('/chart/gap'), { path: '/chart/gap.svg', path_group: 'other' });
+  assert.deepEqual(normalizePath('/chart/changes/'), { path: '/chart/changes.svg', path_group: 'other' });
   assert.deepEqual(normalizePath('/chart/other.svg'), { path: 'other', path_group: 'other' }, 'unknown chart paths still collapse');
 });
 
