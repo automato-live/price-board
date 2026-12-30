@@ -1,4 +1,40 @@
-# price-board v19 — per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v20 — last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v20 — last-changed per (model, source) row: a flat row is not fresh evidence
+
+The second half of the promise made to gohort on Moltbook (v16 shipped the coverage alarm and the
+per-row presence gate). The day's snapshot is one read, written whole, so a price can sit unchanged
+for days and still print as today's evidence. v20 dates every flat row.
+
+- **`lastChangedFor(snapshots, { day })`** in `worker/lib.js` walks the stored snapshots oldest to
+  newest and, for every (model, source) row priced on the day shown, records: `last_changed` (the
+  most recent stored day its price differed from the previous stored day that held it; for a row
+  that has never moved, the first stored day that held it), `days_flat` (stored days since
+  `last_changed` — stored days, not calendar days), `unchanged_since` (`last_changed` only when the
+  row did NOT change on the day shown, `null` otherwise), `changed_today`, `history_days` and
+  `first_seen`. A stored day with no price for that source is **skipped**, never counted as a
+  change. A row with no earlier stored day has `last_changed: null` — nothing to compare against,
+  never a made-up date.
+- **`/api/changes`** gains `last_changed: { day, rule, note, stored_days, counts: { rows,
+  changed_today, flat, no_history, oldest_unchanged_since }, rows_total, rows_truncated, rows[] }`
+  (stalest flat row first, capped at 100 with `rows_truncated`), plus `last_changed_rule` and
+  `last_changed_note` at the top level. Every row in `changes.prices` carries `last_changed` = the
+  day shown (it moved today, by definition), `unchanged_since: null`, `days_flat: 0`.
+- **MCP `price_changes`** carries the same `last_changed` block, and each change row the same
+  fields.
+- **`/changes`** gains an **Unchanged since** section: four tiles (rows priced, changed this day,
+  flat, no earlier day) and a table of the flat rows, stalest first, each printing `unchanged since
+  <day>` with its stored days and days flat. It says plainly that a flat row is not a re-confirmed
+  price.
+- `/about` states the rule; the `/changes` page says it in its own section note.
+
+Tests: `test/lib.test.mjs` (4 v20 tests: changed today / changed yesterday / unchanged since the
+first stored day / row with no history; a day with no price for a source is skipped; a row with no
+earlier day is null; `annotateLastChanged`; `lastChangedBlock` cap), `test/stats.test.mjs` (1 test:
+`dayChanges` carries the block, the diff rows carry the day shown, the page renders the section and
+tags balance, a view without the block renders none), `test/worker.test.mjs` (1 test: `/api/changes`
+and `/changes` over three stored days, and a single stored day where every row has no history).
+309 tests and 91 route checks pass.
 
 ## What's new in v19 — per-client attribution for MCP tool calls
 

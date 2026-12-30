@@ -55,7 +55,7 @@ export const MCP_TOOLS = [
   {
     name: 'price_changes',
     description:
-      "One UTC day's price changes across every stored day snapshot: each changed price with slug, model name, source, field (input/output), the old and new USD per 1M, the % change and the direction (up/down), plus models added or removed, DIEM counts and the per-source compared/unavailable status. Every listed change is a row present in BOTH stored days (per-row presence), so its old and new price sit on the same row. Optional date (YYYY-MM-DD) picks a stored day; default is today against the previous stored day. Coverage alarm (two gates in series): `coverage` {coverage, overlap, smaller_day, threshold 0.9, alarm, dropped, added, rule, naming_rule, label} and `gates` {per_row: always, aggregate, state} — below 90% of the smaller day matched on both days the day total (`counts`, `changes_count`) and the gap are null, never 0, and gaps.suppressed is true, while the row-backed changes stay listed. A day with nothing changed says \"no changes\"; a day with no stored snapshot says unavailable, with the days that are stored — never a fake zero.",
+      "One UTC day's price changes across every stored day snapshot: each changed price with slug, model name, source, field (input/output), the old and new USD per 1M, the % change and the direction (up/down), plus models added or removed, DIEM counts and the per-source compared/unavailable status. Every listed change is a row present in BOTH stored days (per-row presence), so its old and new price sit on the same row. Optional date (YYYY-MM-DD) picks a stored day; default is today against the previous stored day. Coverage alarm (two gates in series): `coverage` {coverage, overlap, smaller_day, threshold 0.9, alarm, dropped, added, rule, naming_rule, label} and `gates` {per_row: always, aggregate, state} — below 90% of the smaller day matched on both days the day total (`counts`, `changes_count`) and the gap are null, never 0, and gaps.suppressed is true, while the row-backed changes stay listed. A day with nothing changed says \"no changes\"; a day with no stored snapshot says unavailable, with the days that are stored — never a fake zero. Last-changed per (model, source) row: `last_changed` {day, rule, note, stored_days, counts: {rows, changed_today, flat, no_history, oldest_unchanged_since}, rows_total, rows_truncated, rows[]} from every stored snapshot — each row has last_changed (the most recent stored day its price differed from the previous stored day that held it; the first stored day for a row that never moved; null for a row with no earlier stored day), days_flat, unchanged_since (set only on a flat row: the row did NOT change on the day shown), changed_today and history_days. Each row in `changes` moved on the day shown, so its last_changed is that day and unchanged_since is null.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -502,6 +502,15 @@ export function exampleExcerpt(tool, payload) {
       changes: (p.changes ?? []).slice(0, 2),
       by_source: bySource,
       added: (p.added ?? []).slice(0, 4),
+      // v20: last-changed per (model, source) row (flat rows print unchanged since <day>)
+      last_changed: p.last_changed ? {
+        day: p.last_changed.day ?? null,
+        rule: p.last_changed.rule ?? null,
+        counts: p.last_changed.counts ?? null,
+        rows_total: p.last_changed.rows_total ?? null,
+        rows_truncated: p.last_changed.rows_truncated === true,
+        rows: (p.last_changed.rows ?? []).slice(0, 3),
+      } : null,
       stored_days: (p.stored_days ?? []).slice(-4),
     };
   }

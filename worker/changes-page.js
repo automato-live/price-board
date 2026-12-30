@@ -81,6 +81,30 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
     ? `<div class="scroll"><table id="changes-table"><thead><tr><th>#</th><th class="left">Model</th><th class="left">Source</th><th class="left">Field</th><th>Old $/1M</th><th>New $/1M</th><th>Change</th><th>%</th><th class="left">Direction</th></tr></thead><tbody>${list.map((m, i) => `<tr><td>${i + 1}</td><td class="left"><a href="/m/${encodeURIComponent(m.slug)}">${xesc(m.name ?? m.slug)}</a></td><td class="left">${xesc(SOURCE_LABEL[m.source] ?? m.source ?? '—')}${m.spot ? ' <span class="pill warn">spot</span>' : ''}</td><td class="left">${xesc(m.field ?? '—')}</td><td>${xesc(p1m(m.from))}</td><td>${xesc(p1m(m.to))}</td><td>${xesc(signedP1m(m.delta_usd))}</td><td>${xesc(pctTxt(m.pct))}</td><td class="left"><span class="pill ${m.move === 'rose' ? 'warn' : 'a'}">${xesc(m.move)}</span></td></tr>`).join('')}</tbody></table></div>`
     : `<p class="muted" id="no-changes">${xesc(v.note ?? 'no changes')}</p>`;
 
+  // v20: last-changed per (model, source) row. A flat row (the same price on this day as on the
+  // previous stored day) is NOT fresh evidence: it prints "unchanged since <day>" with how many
+  // stored days it has held that price. Stalest first, capped at 60 rows on the page.
+  const lc = v.last_changed ?? null;
+  const lcRows = Array.isArray(lc?.rows) ? lc.rows : [];
+  const lcFlat = lcRows.filter((r) => r.unchanged_since);
+  const lcChanged = lcRows.filter((r) => r.changed_today);
+  const lcNoHist = lcRows.filter((r) => r.last_changed === null);
+  const lcCap = 60;
+  const unchangedSection = lc ? `<section class="panel" id="unchanged">
+  <h2>Unchanged since <span class="pill">${xesc(lcFlat.length)} flat row${lcFlat.length === 1 ? '' : 's'}</span></h2>
+  <p class="tiny muted">${xesc(lc.rule ?? 'a flat row prints unchanged since the day its price last changed')}. ${xesc(lc.note ?? '')}</p>
+  <div class="tiles">
+    ${tile('Rows priced', String(lc.counts?.rows ?? 0), 'model x source on ' + (lc.day ?? day ?? 'this day'))}
+    ${tile('Changed this day', String(lc.counts?.changed_today ?? 0), 'differs from the previous stored day')}
+    ${tile('Flat', String(lc.counts?.flat ?? 0), 'same price as the previous stored day')}
+    ${tile('No earlier day', String(lc.counts?.no_history ?? 0), 'nothing to compare against')}
+  </div>
+  ${lcFlat.length
+    ? `<div class="scroll"><table id="unchanged-table"><thead><tr><th class="left">Model</th><th class="left">Source</th><th>In $/1M</th><th>Out $/1M</th><th class="left">Unchanged since</th><th>Stored days</th><th>Days flat</th></tr></thead><tbody>${lcFlat.slice(0, lcCap).map((r) => `<tr><td class="left"><a href="/m/${encodeURIComponent(r.slug)}">${xesc(r.slug)}</a></td><td class="left">${xesc(SOURCE_LABEL[r.source] ?? r.source ?? '—')}${r.source === 'surplus' ? ' <span class="pill warn">spot</span>' : ''}</td><td>${xesc(p1m(r.input))}</td><td>${xesc(p1m(r.output))}</td><td class="left"><span class="pill">unchanged since ${xesc(r.unchanged_since)}</span></td><td>${xesc(String(r.history_days ?? '—'))}</td><td>${xesc(String(r.days_flat ?? '—'))}</td></tr>`).join('')}</tbody></table></div>${lcFlat.length > lcCap ? `<p class="tiny muted">Showing the ${lcCap} stalest of ${xesc(String(lcFlat.length))} flat rows; the full list is in <a href="/api/changes" class="mono">/api/changes</a> under <span class="mono">last_changed.rows</span>.</p>` : ''}`
+    : '<p class="muted" id="no-flat">No flat row: every model x source price priced on this day differs from the previous stored day.</p>'}
+  <p class="tiny muted">Changed this day: ${xesc(String(lcChanged.length))} row${lcChanged.length === 1 ? '' : 's'} (listed in the table above). No earlier stored day to compare: ${xesc(String(lcNoHist.length))} row${lcNoHist.length === 1 ? '' : 's'}, so no last-changed date is claimed for them. A flat row is not a re-confirmed price: the day is one read, written whole.</p>
+</section>` : '';
+
   const added = (v.added ?? []).length
     ? `<h3>Listed for the first time (${v.added.length})</h3><ul class="tiny">${v.added.slice(0, 40).map((a) => `<li>${xesc(a)}</li>`).join('')}</ul>`
     : '';
@@ -164,6 +188,8 @@ export function changesPageHtml({ origin = '', fetchedAt = null, day = null, day
   ${removed}
   <p class="tiny muted">Old and new are USD per 1M tokens. Direction is "rose" or "cut". Each model name links to its page at <span class="mono">/m/&lt;slug&gt;</span>. A failed read is "—" or "unavailable", never 0.</p>
 </section>
+
+${unchangedSection}
 
 <section class="panel" id="what">
   <h2>What this is and isn't</h2>

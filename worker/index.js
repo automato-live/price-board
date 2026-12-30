@@ -44,6 +44,7 @@ import {
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
   annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
   diffCoverage, suppressGaps, coverageLabel, coverageGapReason, COVERAGE_RULE, COVERAGE_THRESHOLD,
+  lastChangedFor, annotateLastChanged, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE,
 } from './lib.js';
 import {
   MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
@@ -1430,7 +1431,14 @@ async function dayDiff(env, board) {
   const earlier = snaps.filter((s) => s.day < day);
   const prev = earlier.length ? earlier[earlier.length - 1] : null;
   const curSnap = today ?? makeSnapshot(board, day);
-  return { day, snaps, today, prev, diff: diffSnapshots(prev, curSnap) };
+  const diff = diffSnapshots(prev, curSnap);
+  // v20: last-changed per (model, source) row from every stored day up to today (the live cur
+  // snapshot stands in for today when today has not been stored yet), so a flat row can say since
+  // when and each price change row carries the last_changed of the row it came from
+  const history = [...earlier, curSnap];
+  const lc = lastChangedFor(history, { day });
+  annotateLastChanged(diff.prices, lc, day);
+  return { day, snaps, today, prev, diff, lc };
 }
 
 /** One day's full change list for /changes: that day's stored snapshot against the previous stored
@@ -1449,7 +1457,10 @@ async function changesFor(env, board, date) {
   if (!cur) return { day: wanted, days, view: null, requested: date ?? null, today };
   const earlier = snaps.filter((s) => s.day < wanted);
   const prev = earlier.length ? earlier[earlier.length - 1] : null;
-  const view = dayChanges({ day: wanted, prev, cur, rows: board.rows });
+  // v20: the last-changed walk needs every stored day up to the day shown (the live cur snapshot
+  // stands in for today when today has not been stored yet), so a flat row can say since when
+  const history = [...earlier, cur];
+  const view = dayChanges({ day: wanted, prev, cur, rows: board.rows, snaps: history });
   if (wanted === today && !snaps.some((s) => s.day === today)) view.note = 'today has no stored snapshot yet: this is the live read against the previous stored day';
   return { day: wanted, days, view, requested: date ?? null, today };
 }
@@ -1753,6 +1764,11 @@ async function mcpToolPriceChanges(args, env, board) {
     slug: c.slug, name: c.name, source: c.source, field: c.field,
     from: c.from, to: c.to, delta_usd: c.delta_usd, pct: c.pct, dir: c.dir,
     move: c.move, spot: c.spot === true, url: c.url,
+    // v20: a row listed in `changes` moved on the day shown, so last_changed is that day
+    last_changed: c.last_changed ?? view.day ?? null,
+    unchanged_since: null,
+    days_flat: c.days_flat ?? 0,
+    history_days: c.history_days ?? null,
   }));
   return {
     ok: {
@@ -1766,6 +1782,11 @@ async function mcpToolPriceChanges(args, env, board) {
       gates: view.gates ?? null,
       low_coverage: view.low_coverage === true,
       gap: view.gap ?? null,
+      // v20: last_changed per (model, source) row from the stored snapshots: unchanged_since is set
+      // on a flat row (same price as the previous stored day), null on a row that moved
+      last_changed: view.last_changed ?? null,
+      last_changed_rule: view.last_changed_rule ?? null,
+      last_changed_note: view.last_changed_note ?? null,
       // v16: the day total is an aggregate — null (never 0) on a low-coverage day; each row in
       // `changes` is a model present in both stored days, so the rows stay listed
       changes_count: view.counts?.changes ?? (view.gates?.aggregate === false ? null : changes.length),
@@ -2044,12 +2065,15 @@ async function handleApi(req, env, url, boardIn) {
     });
   }
   if (p === '/api/changes') {
-    const { day, snaps, today, prev, diff } = await dayDiff(env, board);
+    const { day, snaps, today, prev, diff, lc } = await dayDiff(env, board);
     // v16: the coverage alarm — the same object /api/daily-brief carries (diffCoverage on the same
     // two snapshot days). Below 90% of the smaller day matched on both days: alarm true, the gap is
     // suppressed (null, never 0), and no gap is reported.
     const coverage = diff.coverage ?? null;
-    const view = dayChanges({ day, prev, cur: today ?? makeSnapshot(board, day), rows: board.rows });
+    const curSnap = today ?? makeSnapshot(board, day);
+    // v20: the last-changed walk needs every stored day up to today (the live cur snapshot stands
+    // in for today when today has not been stored yet), so a flat row can say since when
+    const view = dayChanges({ day, prev, cur: curSnap, rows: board.rows, snaps: [...snaps.filter((s) => s.day < day), curSnap] });
     return json({
       fetched_at,
       source: { now: SOURCES, snapshots: 'D1 table snapshots' },
@@ -2062,6 +2086,11 @@ async function handleApi(req, env, url, boardIn) {
       low_coverage: coverage?.alarm === true,
       counts: view.counts,
       gap: view.gap,
+      // v20: last_changed per (model, source) row: the most recent stored day its price changed,
+      // days_flat, and unchanged_since for a flat row (stalest first, capped at 100 rows)
+      last_changed: view.last_changed ?? null,
+      last_changed_rule: view.last_changed_rule ?? null,
+      last_changed_note: view.last_changed_note ?? null,
       changes: diff,
     });
   }

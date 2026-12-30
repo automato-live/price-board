@@ -9,7 +9,9 @@ import {
   buildRows, cheapestList, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
   modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel, round, surplusLowestAsk, surplusSpotEntry,
   modelPriceSummary,
+  lastChangedFor, annotateLastChanged, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE,
 } from '../worker/lib.js';
+import { lastChangedBlock } from '../worker/stats.js';
 
 let passed = 0;
 const test = (name, fn) => {
@@ -824,6 +826,148 @@ test('llmsTxt describes the board, all endpoints, units, the blend and source at
   assert.ok(t.includes('Surplus Intelligence'), 'Surplus attribution');
   assert.ok(t.includes('never 0'), 'states the null rule');
   assert.ok(t.includes('https://app-price-board.example/m/<slug>'));
+});
+
+// ── v20: last-changed per (model, source) row ──
+const lcSnap = (day, rows) => ({ day, fetched_at: `${day}T00:05:00.000Z`, rows });
+const lcRow = (k, s, v = null, o = null, a = null, x = null) => ({ k, s, v, o, a, x, f: 0 });
+
+test('v20 lastChangedFor: changed today, changed yesterday, unchanged since the first stored day, no history', () => {
+  const d28 = lcSnap('2026-12-28', [
+    lcRow('flat', 'm-flat', [1, 2]),          // never moves
+    lcRow('yday', 'm-yday', [3, 4]),          // moves on 12-29, then flat
+    lcRow('today', 'm-today', [5, 6]),        // moves on 12-30 (the day shown)
+  ]);
+  const d29 = lcSnap('2026-12-29', [
+    lcRow('flat', 'm-flat', [1, 2]),
+    lcRow('yday', 'm-yday', [3.5, 4]),
+    lcRow('today', 'm-today', [5, 6]),
+  ]);
+  const d30 = lcSnap('2026-12-30', [
+    lcRow('flat', 'm-flat', [1, 2]),
+    lcRow('yday', 'm-yday', [3.5, 4]),
+    lcRow('today', 'm-today', [5.5, 6]),
+    lcRow('new', 'm-new', [9, 9]),            // only ever in this one stored day: no history
+  ]);
+  const out = lastChangedFor([d30, d28, d29], { day: '2026-12-30' }); // order given is not sorted
+  const by = (s) => out.rows.find((r) => r.slug === s);
+  // unchanged since the first stored day that held it: last_changed is that day, days_flat = days after it
+  assert.equal(by('m-flat').last_changed, '2026-12-28');
+  assert.equal(by('m-flat').unchanged_since, '2026-12-28');
+  assert.equal(by('m-flat').days_flat, 2);
+  assert.equal(by('m-flat').history_days, 3);
+  assert.equal(by('m-flat').changed_today, false);
+  // changed yesterday: last_changed is the day it moved, and it is flat again today
+  assert.equal(by('m-yday').last_changed, '2026-12-29');
+  assert.equal(by('m-yday').unchanged_since, '2026-12-29');
+  assert.equal(by('m-yday').days_flat, 1);
+  assert.equal(by('m-yday').changed_today, false);
+  // changed today: last_changed is today, unchanged_since is null (it is not flat), days_flat 0
+  assert.equal(by('m-today').last_changed, '2026-12-30');
+  assert.equal(by('m-today').unchanged_since, null);
+  assert.equal(by('m-today').changed_today, true);
+  assert.equal(by('m-today').days_flat, 0);
+  // a row with no earlier stored day has no history: last_changed null, never a made-up date
+  assert.equal(by('m-new').last_changed, null);
+  assert.equal(by('m-new').unchanged_since, null);
+  assert.equal(by('m-new').changed_today, false);
+  assert.equal(by('m-new').history_days, 1);
+  assert.equal(by('m-new').days_flat, 0);
+  assert.equal(by('m-new').first_seen, '2026-12-30');
+  // counts and ordering (stalest flat row first)
+  assert.deepEqual(out.counts, { rows: 4, changed_today: 1, flat: 2, no_history: 1, oldest_unchanged_since: '2026-12-28' });
+  // stalest flat row first; rows with no unchanged_since (changed today, no history) follow by slug
+  assert.deepEqual(out.rows.map((r) => r.slug), ['m-flat', 'm-yday', 'm-new', 'm-today']);
+  assert.equal(out.day, '2026-12-30');
+  assert.deepEqual(out.stored_days, ['2026-12-28', '2026-12-29', '2026-12-30']);
+  assert.ok(out.rule.includes('unchanged since'), out.rule);
+  // labels: a flat row says "unchanged since <day> (N stored days)", a changed row says nothing
+  assert.equal(unchangedSinceLabel(by('m-flat')), 'unchanged since 2026-12-28 (3 stored days)');
+  assert.equal(unchangedSinceLabel(by('m-today')), null);
+  assert.equal(unchangedSinceLabel(by('m-new')), null);
+  assert.equal(unchangedSinceLabel(null), null);
+});
+
+test('v20 lastChangedFor: a stored day with no price for a source is skipped, never counted as a change', () => {
+  const d28 = lcSnap('2026-12-28', [lcRow('a', 'm-a', [1, 2], [3, 4])]);
+  const d29 = lcSnap('2026-12-29', [lcRow('a', 'm-a', [1, 2], null)]); // openrouter not read this day
+  const d30 = lcSnap('2026-12-30', [lcRow('a', 'm-a', [1, 2], [3, 4])]);
+  const out = lastChangedFor([d28, d29, d30], { day: '2026-12-30' });
+  const or = out.rows.find((r) => r.slug === 'm-a' && r.source === 'openrouter');
+  assert.equal(or.last_changed, '2026-12-28', 'the day openrouter was absent is not a change');
+  assert.equal(or.unchanged_since, '2026-12-28');
+  assert.equal(or.history_days, 2, 'only the two days that actually held the row');
+  assert.equal(or.days_flat, 1, 'one stored day after it (12-30), not two');
+  const v = out.rows.find((r) => r.source === 'venice');
+  assert.equal(v.last_changed, '2026-12-28');
+  assert.equal(v.days_flat, 2);
+  // a source that appears for the first time today has no history, never a date
+  const d31 = lcSnap('2026-12-31', [lcRow('a', 'm-a', [1, 2], [3, 4], [0.5, 1])]);
+  const out2 = lastChangedFor([d28, d29, d30, d31], { day: '2026-12-31' });
+  const ant = out2.rows.find((r) => r.source === 'antseed');
+  assert.equal(ant.last_changed, null);
+  assert.equal(ant.history_days, 1);
+  // a single stored day: nothing to compare against, every row has no history
+  const one = lastChangedFor([d28], { day: '2026-12-28' });
+  assert.equal(one.rows.every((r) => r.last_changed === null && r.unchanged_since === null), true);
+  assert.equal(one.counts.no_history, 2);
+  assert.equal(one.counts.flat, 0);
+  // a later stored day than the one shown is never used
+  const cut = lastChangedFor([d28, d29, d30], { day: '2026-12-29' });
+  assert.equal(cut.day, '2026-12-29');
+  assert.deepEqual(cut.stored_days, ['2026-12-28', '2026-12-29']);
+  assert.equal(cut.rows.find((r) => r.slug === 'm-a' && r.source === 'openrouter'), undefined, 'openrouter was not priced on 12-29: the row is absent, not a made-up date');
+  assert.equal(cut.rows.find((r) => r.slug === 'm-a' && r.source === 'venice').last_changed, '2026-12-28', 'on 12-29 venice has one earlier day and has not moved');
+  assert.equal(cut.rows.find((r) => r.slug === 'm-a' && r.source === 'venice').unchanged_since, '2026-12-28');
+  // no snapshots at all is honest: no rows, no counts invented
+  const none = lastChangedFor([], { day: '2026-12-30' });
+  assert.deepEqual(none.rows, []);
+  assert.equal(none.counts.rows, 0);
+  assert.equal(none.counts.oldest_unchanged_since, null);
+  assert.equal(lastChangedFor(null).rows.length, 0);
+});
+
+test('v20 annotateLastChanged: a diff price row is a row that moved on the day shown', () => {
+  const lc = {
+    day: '2026-12-30',
+    rows: [
+      { slug: 'm-a', source: 'venice', last_changed: '2026-12-28', unchanged_since: '2026-12-28', days_flat: 2, history_days: 3 },
+      { slug: 'm-b', source: 'venice', last_changed: '2026-12-30', unchanged_since: null, days_flat: 0, history_days: 3 },
+    ],
+  };
+  const prices = [
+    { slug: 'm-a', source: 'venice', field: 'input', from: 1, to: 1.5 },
+    { slug: 'm-b', source: 'venice', field: 'input', from: 2, to: 3 },
+    { slug: 'm-c', source: 'openrouter', field: 'output', from: 4, to: 5 }, // not in the last-changed rows
+  ];
+  annotateLastChanged(prices, lc, '2026-12-30');
+  assert.equal(prices[0].last_changed, '2026-12-30', 'it is in this diff, so its price moved today');
+  assert.equal(prices[0].unchanged_since, null);
+  assert.equal(prices[0].days_flat, 0);
+  assert.equal(prices[0].history_days, 3, 'the row history is kept');
+  assert.equal(prices[1].last_changed, '2026-12-30');
+  assert.equal(prices[2].last_changed, '2026-12-30', 'no last-changed entry: the day shown, never a guess');
+  assert.equal(prices[2].days_flat, 0);
+  assert.equal(prices[2].history_days, null);
+  assert.deepEqual(annotateLastChanged(null, lc, '2026-12-30'), null);
+});
+
+test('v20 lastChangedBlock: rows carry an unchanged_label and the list is capped with a truncation flag', () => {
+  const lc = lastChangedFor([
+    lcSnap('2026-12-28', [lcRow('a', 'm-a', [1, 2]), lcRow('b', 'm-b', [1, 2])]),
+    lcSnap('2026-12-29', [lcRow('a', 'm-a', [1, 2]), lcRow('b', 'm-b', [1, 2])]),
+  ], { day: '2026-12-29' });
+  const full = lastChangedBlock(lc);
+  assert.equal(full.rows_total, 2);
+  assert.equal(full.rows_truncated, false);
+  assert.equal(full.rows[0].unchanged_label, 'unchanged since 2026-12-28 (2 stored days)');
+  assert.equal(full.rule, LAST_CHANGED_RULE);
+  assert.equal(full.note, LAST_CHANGED_NOTE);
+  const capped = lastChangedBlock(lc, { limit: 1 });
+  assert.equal(capped.rows.length, 1);
+  assert.equal(capped.rows_total, 2);
+  assert.equal(capped.rows_truncated, true);
+  assert.equal(lastChangedBlock(null), null);
 });
 
 console.log(`\n${passed} tests passed${process.exitCode ? ' (with failures)' : ''}`);

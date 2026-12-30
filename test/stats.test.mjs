@@ -1109,6 +1109,74 @@ test('v8 changesPageHtml: date header, counts, rows with old -> new and directio
   }
 });
 
+test('v20 dayChanges: last_changed per (model, source) row from the stored snapshots, and the page prints unchanged since', () => {
+  // three stored days: m-flat never moves, m-yday moved yesterday, m-today moves today, m-new is new
+  const s28 = snap('2026-12-28', [
+    r('flat', 'm-flat', [1, 2], null, null, null),
+    r('ychg', 'm-yday', [3, 4], null, null, null),
+    r('tchg', 'm-today', [5, 6], null, null, null),
+  ]);
+  const s29 = snap('2026-12-29', [
+    r('flat', 'm-flat', [1, 2], null, null, null),
+    r('ychg', 'm-yday', [3.5, 4], null, null, null),
+    r('tchg', 'm-today', [5, 6], null, null, null),
+  ]);
+  const s30 = snap('2026-12-30', [
+    r('flat', 'm-flat', [1, 2], null, null, null),
+    r('ychg', 'm-yday', [3.5, 4], null, null, null),
+    r('tchg', 'm-today', [5.5, 6], null, null, null),
+    r('new', 'm-new', [9, 9], null, null, null),
+  ]);
+  const v = dayChanges({ day: '2026-12-30', prev: s29, cur: s30, rows: [], snaps: [s28, s29, s30] });
+  const lc = v.last_changed;
+  assert.ok(lc, 'dayChanges carries a last_changed block');
+  assert.equal(lc.day, '2026-12-30');
+  assert.ok(lc.rule.includes('unchanged since'));
+  assert.equal(lc.note, v.last_changed_note, 'the note rides at the top level too');
+  const by = (s) => lc.rows.find((r) => r.slug === s);
+  assert.equal(by('m-flat').last_changed, '2026-12-28');
+  assert.equal(by('m-flat').unchanged_since, '2026-12-28');
+  assert.equal(by('m-flat').days_flat, 2);
+  assert.equal(by('m-flat').unchanged_label, 'unchanged since 2026-12-28 (3 stored days)');
+  assert.equal(by('m-yday').last_changed, '2026-12-29');
+  assert.equal(by('m-yday').unchanged_since, '2026-12-29');
+  assert.equal(by('m-today').last_changed, '2026-12-30');
+  assert.equal(by('m-today').unchanged_since, null);
+  assert.equal(by('m-today').changed_today, true);
+  assert.equal(by('m-new').last_changed, null, 'no history: never a made-up date');
+  assert.deepEqual(lc.counts, { rows: 4, changed_today: 1, flat: 2, no_history: 1, oldest_unchanged_since: '2026-12-28' });
+  // a row in `changes` moved today: its last_changed is the day shown and unchanged_since is null
+  assert.equal(v.changes.length, 1);
+  assert.equal(v.changes[0].slug, 'm-today');
+  assert.equal(v.changes[0].last_changed, '2026-12-30');
+  assert.equal(v.changes[0].unchanged_since, null);
+  assert.equal(v.changes[0].days_flat, 0);
+  // without `snaps`, dayChanges falls back to the two days it was given (no crash, shorter history)
+  const two = dayChanges({ day: '2026-12-30', prev: s29, cur: s30, rows: [] });
+  assert.equal(two.last_changed.rows.find((r) => r.slug === 'm-flat').last_changed, '2026-12-29', 'with two days, the earliest is 12-29');
+  assert.equal(two.last_changed.rows.find((r) => r.slug === 'm-new').last_changed, null);
+  // no snapshot at all: no last_changed block, never a made-up date
+  const none = dayChanges({ day: '2026-12-30', prev: null, cur: null, rows: [] });
+  assert.equal(none.last_changed, null);
+  // the page renders the flat rows as "unchanged since <day>" and says a flat row is not fresh evidence
+  const html = changesPageHtml({ origin: 'https://board.example', fetchedAt: s30.fetched_at, day: '2026-12-30', days: ['2026-12-30', '2026-12-29', '2026-12-28'], view: v });
+  assert.ok(html.includes('id="unchanged"'), 'the unchanged-since section is on the page');
+  assert.ok(html.includes('id="unchanged-table"'));
+  assert.ok(html.includes('unchanged since 2026-12-28'), 'the stalest flat row prints its last changed day');
+  assert.ok(html.includes('unchanged since 2026-12-29'));
+  assert.ok(html.includes('not a re-confirmed price'), 'the page says a flat row is not fresh evidence');
+  assert.ok(!/NaN|undefined/.test(html), 'no NaN or undefined on the page');
+  for (const t of ['div', 'section', 'table', 'thead', 'tbody', 'tr', 'td', 'th', 'p', 'h1', 'h2', 'h3', 'ul', 'li', 'span', 'header', 'footer']) {
+    const open = (html.match(new RegExp('<' + t + '[ >]', 'g')) || []).length;
+    const close = (html.match(new RegExp('</' + t + '>', 'g')) || []).length;
+    assert.equal(open, close, `v20 /changes ${t} tags balance`);
+  }
+  // a view without last_changed (an older payload) renders no unchanged section at all
+  const plain = changesPageHtml({ origin: 'https://board.example', fetchedAt: s30.fetched_at, day: '2026-12-30', days: ['2026-12-30'], view: { ...v, last_changed: null } });
+  assert.ok(!plain.includes('id="unchanged"'));
+  assert.ok(!/NaN|undefined/.test(plain));
+});
+
 // ── v9: the matched count split three ways, per-row freshness in stats, and the /stats matched list ──
 
 test('v9 matchedFreshness: matched_total = matched_all_fresh + matched_with_stale_flagged; a stale row is never all-fresh', () => {

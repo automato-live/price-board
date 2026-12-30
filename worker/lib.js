@@ -1247,6 +1247,133 @@ export function historyFor(snapshots, slugOrKey) {
   return { slug: found?.rows.find((r) => r.k === key || r.s === wanted)?.s ?? wanted, days };
 }
 
+// ── v20: last-changed per (model, source) row (the stale-value hole gohort named) ──
+// A flat row (same price on the day shown as on the previous stored day) is NOT evidence the price
+// was re-confirmed today: the day file is written whole from one read, so a price can sit unchanged
+// for days. For every (model, source) row priced on the day shown, walk the stored snapshots oldest
+// to newest and record:
+//   last_changed      the most recent stored day this (model, source) price differed from the
+//                     previous stored day that held it; for a row that has never changed since the
+//                     first stored day that held it, that first stored day; null for a row with no
+//                     history (the day shown is the only stored day holding it — nothing to compare)
+//   days_flat         how many stored days after last_changed held the same value (0 on the day it
+//                     changed, and 0 for a row with no history) — stored days, not calendar days
+//   unchanged_since   last_changed when the row did NOT change on the day shown (a flat row), null
+//                     when it changed on the day shown (or has no history)
+//   changed_today     true only when the value on the day shown differs from the previous stored
+//                     day that held the row
+//   history_days      how many stored days held this (model, source) price, including the day shown
+// A day whose snapshot has no price for a source is skipped, never treated as a change: the
+// comparison is against the last stored day that actually held the row.
+export const LAST_CHANGED_RULE = 'last_changed is the most recent stored day a (model, source) price differed from the previous stored day that held it; a flat row prints unchanged since that day, never as fresh evidence';
+export const LAST_CHANGED_NOTE = 'computed from the stored daily snapshots (oldest first); a stored day with no price for that source is skipped, never counted as a change; days_flat counts stored days, not calendar days; a row with no earlier stored day has last_changed null (nothing to compare against)';
+
+const SOURCE_PAIR_KEY = [['venice', 'v'], ['openrouter', 'o'], ['antseed', 'a'], ['surplus', 'x']];
+const samePair = (a, b) => Boolean(a && b) && a.input === b.input && a.output === b.output;
+
+/** Per (model, source) last-changed for the day shown, from the stored snapshots (oldest first).
+ *  `snapshots` should include the day shown (a live cur snapshot counts as that day). Returns
+ *  { day, rule, note, stored_days, counts, rows } — rows sorted stalest first (oldest unchanged_since,
+ *  then changed rows, then rows with no history), then slug, then source. */
+export function lastChangedFor(snapshots, { day = null } = {}) {
+  const snaps = (snapshots ?? [])
+    .filter((s) => s && typeof s.day === 'string' && s.day)
+    .slice()
+    .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+  const target = day ?? (snaps.length ? snaps[snaps.length - 1].day : null);
+  const state = new Map(); // `${k}|${source}` -> { k, slug, source, value, first_day, changed_on, days_flat, history_days }
+  const atTarget = new Map();
+  for (const snap of snaps) {
+    if (target && snap.day > target) break;
+    for (const r of snap.rows ?? []) {
+      const k = r?.k ?? r?.s;
+      if (!k) continue;
+      for (const [source, pk] of SOURCE_PAIR_KEY) {
+        const pair = pairOf(r[pk]);
+        if (!pair) continue;
+        const key = `${k}|${source}`;
+        const prev = state.get(key);
+        let st;
+        if (!prev) {
+          st = { k, slug: r.s ?? k, source, value: pair, first_day: snap.day, changed_on: null, days_flat: 0, history_days: 1 };
+        } else if (samePair(prev.value, pair)) {
+          st = { ...prev, value: pair, days_flat: prev.days_flat + 1, history_days: prev.history_days + 1, slug: r.s ?? prev.slug };
+        } else {
+          st = { k, slug: r.s ?? prev.slug, source, value: pair, first_day: prev.first_day, changed_on: snap.day, days_flat: 0, history_days: prev.history_days + 1 };
+        }
+        state.set(key, st);
+        if (snap.day === target) atTarget.set(key, st);
+      }
+    }
+  }
+  const rows = [];
+  for (const st of atTarget.values()) {
+    const changed_today = st.changed_on === target;
+    const hasHistory = st.history_days >= 2;
+    const last_changed = hasHistory ? (st.changed_on ?? st.first_day) : null;
+    rows.push({
+      slug: st.slug,
+      k: st.k,
+      source: st.source,
+      input: st.value.input,
+      output: st.value.output,
+      last_changed,
+      days_flat: hasHistory ? st.days_flat : 0,
+      unchanged_since: hasHistory && !changed_today ? last_changed : null,
+      changed_today,
+      history_days: st.history_days,
+      first_seen: st.first_day,
+    });
+  }
+  const staleness = (r) => (r.unchanged_since === null ? '9999-99-99' : r.unchanged_since);
+  rows.sort((a, b) => staleness(a).localeCompare(staleness(b)) || String(a.slug).localeCompare(String(b.slug)) || String(a.source).localeCompare(String(b.source)));
+  const flat = rows.filter((r) => r.unchanged_since !== null);
+  const counts = {
+    rows: rows.length,
+    changed_today: rows.filter((r) => r.changed_today).length,
+    flat: flat.length,
+    no_history: rows.filter((r) => r.last_changed === null).length,
+    oldest_unchanged_since: flat.length ? flat.map((r) => r.unchanged_since).sort()[0] : null,
+  };
+  return {
+    day: target,
+    rule: LAST_CHANGED_RULE,
+    note: LAST_CHANGED_NOTE,
+    stored_days: snaps.filter((s) => !target || s.day <= target).map((s) => s.day),
+    counts,
+    rows,
+  };
+}
+
+/** Annotate a diff's price rows (one per model x source x field) with the last-changed facts of the
+ *  (model, source) row they came from: `last_changed` (the day the price last moved — the day shown
+ *  for a row that is in this diff), `unchanged_since: null` (it moved today, by definition),
+ *  `days_flat` and `history_days`. Returns the same array. Never invents a date: a row with no
+ *  history (the day shown is the only stored day) keeps last_changed null. */
+export function annotateLastChanged(prices, lc, day = null) {
+  const at = day ?? lc?.day ?? null;
+  const byRow = new Map();
+  for (const r of lc?.rows ?? []) byRow.set(`${r.slug}|${r.source}`, r);
+  for (const p of prices ?? []) {
+    if (!p || !p.slug) continue;
+    const hit = byRow.get(`${p.slug}|${p.source}`);
+    // a row in the diff moved on the day shown, so last_changed is that day (never a date it did not move)
+    p.last_changed = at ?? (hit ? hit.last_changed : null);
+    p.unchanged_since = null;
+    p.days_flat = 0;
+    p.history_days = hit ? hit.history_days : null;
+  }
+  return prices;
+}
+
+/** "unchanged since 2026-12-28 (3 stored days)" — the honest line for a flat row, never "fresh". */
+export function unchangedSinceLabel(row) {
+  if (!row || row.unchanged_since === null || row.unchanged_since === undefined) return null;
+  const n = Number(row.history_days ?? 0);
+  const days = n >= 2 ? ` (${n} stored days)` : '';
+  return `unchanged since ${row.unchanged_since}${days}`;
+}
+
 /** Resolve a loose query (compact key, venice id, openrouter id) to a board row. */
 export function findRow(rows, slug) {
   const q = String(slug ?? '').trim().toLowerCase();
@@ -1591,7 +1718,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/ — the board (HTML, mobile-first)
 - ${base}/api/prices — every row: venice, openrouter, antseed, surplus (reference, lowest, spot ask), cheapest, priciest, gap_pct, vs_openrouter; every matched priced row also carries its per-row freshness (matched_at, matched_at_by_source, oldest_source, oldest_source_read_at, oldest_source_age_at_match, oldest_source_age_at_match_hours, stale_sources, stale_sources_detail, matched_all_fresh, freshness_label), and the payload carries matched_at, read_at_by_source, stale_by_source and counts.matched_total / counts.matched_all_fresh / counts.matched_with_stale_flagged
 - ${base}/api/model?slug=<slug> — one model (Venice id, OpenRouter id or slug) + its history
-- ${base}/api/changes — what changed vs the last stored UTC day snapshot (prices, added, removed, diem, antseed) plus \`coverage\` {coverage, overlap, smaller_day, threshold: 0.9, alarm, dropped, added, rule, naming_rule, label} (v16: the coverage alarm — overlap / smaller_day, null when either day is missing or empty, never 0; alarm true below 0.90), \`gates\` {per_row: "always", aggregate: bool, state: "shown" | "low_coverage" | "not_measurable", threshold, rule, naming_rule}, \`low_coverage\`, \`counts\` (the day total: null, never 0, when the aggregate is gated off) and \`gap\` {models_with_gap, median_gap_pct, widest, suppressed, alarm, reason}
+- ${base}/api/changes — what changed vs the last stored UTC day snapshot (prices, added, removed, diem, antseed) plus \`coverage\` {coverage, overlap, smaller_day, threshold: 0.9, alarm, dropped, added, rule, naming_rule, label} (v16: the coverage alarm — overlap / smaller_day, null when either day is missing or empty, never 0; alarm true below 0.90), \`gates\` {per_row: "always", aggregate: bool, state: "shown" | "low_coverage" | "not_measurable", threshold, rule, naming_rule}, \`low_coverage\`, \`counts\` (the day total: null, never 0, when the aggregate is gated off), \`gap\` {models_with_gap, median_gap_pct, widest, suppressed, alarm, reason} and (v20) \`last_changed\` {day, rule, note, stored_days, counts: {rows, changed_today, flat, no_history, oldest_unchanged_since}, rows_total, rows_truncated, rows[]} — one row per (model, source) priced on the day: last_changed (the most recent stored day its price differed from the previous stored day that held it; the first stored day for a row that never moved; null for a row with no earlier stored day), days_flat, unchanged_since (set only on a flat row), changed_today, history_days, unchanged_label ("unchanged since YYYY-MM-DD (N stored days)"), stalest flat row first, capped at 100 rows; every row in changes.prices carries last_changed = the day shown with unchanged_since null
 - ${base}/api/alerts — the same diff as JSON, for alerts
 - ${base}/api/cheapest?n=20 — matched, priced models ranked by cheapest blended price
 - ${base}/api/history?slug=<slug> — price per source per UTC day from snapshots
@@ -1622,7 +1749,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/api-docs — v17: every JSON endpoint, the keyless MCP server, the embeds and the Atom feed on one page
 - ${base}/about — v17: the methods page — sources, matching, the blend, the coverage rules (per-row presence + the 90% overlap gate) and what the board will never claim
 - ${base}/stats — server-rendered inference-statistics page (no client script): today's snapshot, the daily price index with a history chart and an index-vs-yesterday delta line, biggest movers since yesterday, inline SVG gap histogram, source wins, AntSeed on-chain concentration and top-seller bars, DIEM supply/staked with a staked-over-time line from daily snapshots, Surplus spot discounts, a "what this is and isn't" note and copy-paste badge snippets
-- ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none. v16: a coverage line ("Coverage: 97% (143 of 147 models matched, 4 dropped)"), the rule ("gap is shown only when at least 90% of the smaller day's models are matched on both days") and the naming rule ("a model is named only when its row is present in both stored days"); below 90% a low-coverage banner says the day total and the gap are not reported (both null, never 0) while every row-backed change stays listed, and an unmeasurable coverage says so instead of printing 0% or 100%. v17: rendered inside the site shell (sticky nav, breadcrumbs, footer); a client that explicitly prefers application/json (Accept lists application/json above text/html) gets the same JSON body as /api/changes from the same route, while a browser or a plain GET with no Accept header gets the page.
+- ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none. v16: a coverage line ("Coverage: 97% (143 of 147 models matched, 4 dropped)"), the rule ("gap is shown only when at least 90% of the smaller day's models are matched on both days") and the naming rule ("a model is named only when its row is present in both stored days"); below 90% a low-coverage banner says the day total and the gap are not reported (both null, never 0) while every row-backed change stays listed, and an unmeasurable coverage says so instead of printing 0% or 100%. v17: rendered inside the site shell (sticky nav, breadcrumbs, footer); a client that explicitly prefers application/json (Accept lists application/json above text/html) gets the same JSON body as /api/changes from the same route, while a browser or a plain GET with no Accept header gets the page. v20: an "Unchanged since" section lists the flat (model, source) rows — a price the same on this day as on the previous stored day — stalest first, each printing "unchanged since <day>" with its stored days and days flat, plus four tiles (rows priced, changed this day, flat, no earlier day). A flat row is not a re-confirmed price: the day is one read, written whole.
 - ${base}/calculator — interactive workload cost calculator: pick a model, enter input and output tokens per day (millions), get the monthly bill (30 days) on every venue that prices it (Venice, OpenRouter, AntSeed, Surplus reference and live spot), sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload. Or build a stack of several models (each with its own tokens per day) and see the 30-day bill per venue across the whole stack, which venue is cheapest for the whole stack and the % difference vs the priciest — a venue that does not price one of the stack's models is marked partial, that model is skipped for it and named, never counted as $0. Shareable URL params: ?model=<slug>&in=2&out=0.3 and ?stack=slug:in:out,slug:in:out (tokens in millions per day); reads the same-origin /api/prices, no hand-typed prices, unavailable never 0
 - ${base}/mcp — an MCP (Model Context Protocol) endpoint for AI agents, JSON-RPC 2.0 over Streamable HTTP with JSON responses only (no SSE). POST one JSON-RPC message or a batch array; GET returns the endpoint description as JSON, or the HTML install page when the client asks for text/html (copy-paste config for Claude Desktop / Claude Code, Cursor / VS Code / Windsurf, a raw curl initialize + tools/call with a real result, and every tool's arguments and one example output). Keyless, free, read-only, CORS *. Server card: ${base}/.well-known/mcp.json (alias ${base}/.well-known/mcp/server-card.json), registry manifest in the repo at server.json (io.github.automato-live/price-board). Methods: initialize (returns protocolVersion 2025-06-18 — the client's own version if this server speaks it — serverInfo {name:"inference-price-board", version}, capabilities {tools:{}}), notifications/initialized (HTTP 202, no body), ping, tools/list, tools/call. Tools (tools/list carries each JSON Schema inputSchema):
   - get_model_price {model} (alias slug) — one model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) input/output/blended prices, cheapest, priciest, % gap, prompt-cache price, per-row freshness (each source read time, oldest source + age, stale sources). v18: \`cheapest\` compares posted list prices (plus the Surplus trusted spot ask) and carries a \`note\` saying so; \`cheapest_including_spot\` is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins, blend = 0.75 x input + 0.25 x output, and a note that the spot ask is live and may not be fillable at that size; it equals \`cheapest\` with spot: false when the posted-price cheapest still wins. The same answer also carries \`answer\`: one plain-text sentence naming the posted-price cheapest and, when the Surplus live spot best ask is cheaper, the surplus-spot blend with its input/output and the note that the ask may not be fillable at that size. The Surplus \`spot\` block carries the seller counts under their upstream names — \`sellers_this_model\` (num_sellers: sellers on this model), \`seller_count\`, \`healthy_seller_count\` (counted per provider, so it can be higher than sellers_this_model; never a subset of it) — with \`counts_note\`, and \`depth\` {total_cap, discounted_liquidity_usd, discounted_liquidity_offer_count, uncapped_discounted_offer_count} passed through from /api/markets with a note that it is not a fillable quote (no per-offer remaining size is published by that endpoint). A slug, name, Venice id or OpenRouter id resolves; an unknown model says "not found", never a zero

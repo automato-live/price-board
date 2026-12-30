@@ -1309,4 +1309,51 @@ await test('v19 fix: an initialize makes its session row durable BEFORE it answe
   assert.deepEqual(Object.fromEntries(rows.map((r) => [r.ua_class, r.hits])), { 'durable-client': 1 }, 'the first call after initialize is attributed, never unattributed');
 });
 
+await test('v20: price_changes carries the last_changed block (flat rows print unchanged since <day>)', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const today = new Date().toISOString().slice(0, 10);
+  const yday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const dby = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+  const row = (k, s, v) => ({ k, s, v, o: null, a: null, x: null, f: 0 });
+  const snapOf = (d, rows) => ({ day: d, fetched_at: `${d}T00:05:00.000Z`, rows });
+  db.rows.set(dby, { day: dby, json: JSON.stringify(snapOf(dby, [row('flat', 'm-flat', [1, 2]), row('tchg', 'm-today', [5, 6])])), created_at: 'x' });
+  db.rows.set(yday, { day: yday, json: JSON.stringify(snapOf(yday, [row('flat', 'm-flat', [1, 2]), row('tchg', 'm-today', [5, 6])])), created_at: 'x' });
+  db.rows.set(today, { day: today, json: JSON.stringify(snapOf(today, [row('flat', 'm-flat', [1, 2]), row('tchg', 'm-today', [5.5, 6])])), created_at: 'x' });
+  const { result, payload } = await callTool(worker, env, 'price_changes', {});
+  assert.equal(result.isError, undefined);
+  const lc = payload.last_changed;
+  assert.ok(lc, 'last_changed rides on the MCP tool result');
+  assert.equal(lc.day, today);
+  assert.ok(lc.rule.includes('unchanged since'));
+  assert.deepEqual(lc.counts, { rows: 2, changed_today: 1, flat: 1, no_history: 0, oldest_unchanged_since: dby });
+  assert.equal(lc.rows_total, 2);
+  assert.equal(lc.rows_truncated, false);
+  assert.equal(lc.rows[0].slug, 'm-flat', 'the stalest flat row is first');
+  assert.equal(lc.rows[0].last_changed, dby);
+  assert.equal(lc.rows[0].unchanged_since, dby);
+  assert.equal(lc.rows[0].days_flat, 2);
+  assert.equal(lc.rows[0].history_days, 3);
+  assert.equal(lc.rows[1].slug, 'm-today');
+  assert.equal(lc.rows[1].last_changed, today);
+  assert.equal(lc.rows[1].unchanged_since, null);
+  // each change row moved today, so it carries last_changed = today and no unchanged_since
+  for (const c of payload.changes) {
+    assert.equal(c.last_changed, today, `${c.slug} last_changed is the day shown`);
+    assert.equal(c.unchanged_since, null);
+    assert.equal(c.days_flat, 0);
+  }
+  // the tool description states the rule, and the excerpt shows the block without the whole row list
+  const list = await postH(worker, env, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
+  const tool = (list.json?.result?.tools ?? []).find((t) => t.name === 'price_changes');
+  assert.ok(/unchanged_since/.test(tool.description) && /last_changed/.test(tool.description), 'the description states the last-changed rule');
+  const { exampleExcerpt } = await import('../worker/mcp.js');
+  const ex = exampleExcerpt('price_changes', payload);
+  assert.ok(ex.last_changed, 'the excerpt keeps the last_changed block');
+  assert.ok(ex.last_changed.rows.length <= 3, 'the excerpt caps the row list');
+  assert.equal(ex.last_changed.counts.flat, 1);
+});
+
 console.log(`\n${passed} mcp tests passed${process.exitCode ? ' (with failures)' : ''}`);

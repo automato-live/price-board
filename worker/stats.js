@@ -4,10 +4,32 @@
 // served at /api/stats and the page. Pure functions, no network, no env.
 // Missing or failed reads are null (rendered as "—" or "unavailable"), never 0.
 
-import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots, ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE } from './lib.js';
+import { round, num, blend, paidRows, cheapestList, freeRows, BLEND_BASIS, diffSnapshots, ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE, lastChangedFor, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE } from './lib.js';
 import { snapshotGaps } from './brief.js';
 
-export { ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE };
+export { ageSeconds, formatAge, staleAgeLabel, diffCoverage, suppressGaps, coverageGapReason, coverageGates, gateAggregate, COVERAGE_RULE, COVERAGE_NAMING_RULE, lastChangedFor, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE };
+
+/** How many last-changed rows the /api/changes and /changes page carry (stalest first). */
+export const LAST_CHANGED_ROWS = 100;
+
+/** The last-changed block as the API and the page carry it: the rule, the counts, and the rows
+ *  (stalest first: flat rows with the oldest unchanged_since first, then changed rows, then rows
+ *  with no earlier stored day), capped at `limit` with the total and a truncation flag. */
+export function lastChangedBlock(lc, { limit = LAST_CHANGED_ROWS } = {}) {
+  if (!lc) return null;
+  const all = Array.isArray(lc.rows) ? lc.rows : [];
+  const rows = all.slice(0, limit).map((r) => ({ ...r, unchanged_label: unchangedSinceLabel(r) }));
+  return {
+    day: lc.day,
+    rule: lc.rule,
+    note: lc.note,
+    stored_days: lc.stored_days,
+    counts: lc.counts,
+    rows_total: all.length,
+    rows_truncated: all.length > rows.length,
+    rows,
+  };
+}
 
 /** The headline matched count, split three ways (v9): matched_total (every matched priced row),
  *  matched_all_fresh (no source read used in the match is stale-flagged) and matched_with_stale_flagged
@@ -932,9 +954,25 @@ export const CHANGE_SOURCES = ['venice', 'openrouter', 'antseed', 'surplus'];
  *  A source that was not read on both days is `compared:false` with its change count null — the
  *  page prints "unavailable", never 0 changes. A compared source with no change is a real 0
  *  ("no changes"). Returns { day, against_day, changes, counts, by_source, added, removed, note }. */
-export function dayChanges({ day = null, prev = null, cur = null, rows = [] } = {}) {
+export function dayChanges({ day = null, prev = null, cur = null, rows = [], snaps = null, lastChangedLimit = LAST_CHANGED_ROWS } = {}) {
   const diff = cur ? diffSnapshots(prev, cur) : { prices: [], added: [], removed: [], against_day: null };
   const changes = priceChanges(diff, rows);
+  // v20: last-changed per (model, source) row, from the stored snapshots (oldest first). A flat row
+  // (same price on the day shown as the previous stored day) is not fresh evidence: it prints
+  // "unchanged since <day>" with how many stored days it has held that value.
+  const history = Array.isArray(snaps) && snaps.length
+    ? snaps
+    : [prev, cur].filter((s) => s && s.day);
+  const lc = history.length ? lastChangedFor(history, { day: day ?? cur?.day ?? null }) : null;
+  const lcByRow = new Map();
+  for (const r of lc?.rows ?? []) lcByRow.set(`${r.slug}|${r.source}`, r);
+  for (const c of changes) {
+    const hit = lcByRow.get(`${c.slug}|${c.source}`);
+    c.last_changed = hit ? hit.last_changed : null;
+    c.unchanged_since = null; // a row listed in `changes` changed on the day shown, by definition
+    c.days_flat = hit ? hit.days_flat : 0;
+    c.history_days = hit ? hit.history_days : null;
+  }
   const curPres = sourcePresence(cur);
   const prevPres = sourcePresence(prev);
   // v16: the coverage alarm — the same object /api/daily-brief carries (both read diffCoverage on
@@ -1022,6 +1060,10 @@ export function dayChanges({ day = null, prev = null, cur = null, rows = [] } = 
     antseed: diff.antseed ?? null,
     surplus: diff.surplus ?? null,
     compared: Boolean(prev),
+    // v20: last_changed / unchanged_since per (model, source) row, stalest first, capped
+    last_changed: lastChangedBlock(lc, { limit: lastChangedLimit }),
+    last_changed_rule: LAST_CHANGED_RULE,
+    last_changed_note: LAST_CHANGED_NOTE,
     note,
   };
 }

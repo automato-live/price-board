@@ -2319,4 +2319,86 @@ await test('v17: every new page still answers 200 when every upstream read fails
   }
 });
 
+await test('v20: /api/changes and /changes carry last_changed per (model, source) row over three stored days', async () => {
+  stubFetch();
+  const worker = await freshWorker();
+  const db = fakeD1();
+  const env = { DB: db };
+  const day = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  const today = day(0);
+  const yday = day(1);
+  const dby = day(2);
+  const row = (k, s, v) => ({ k, s, v, o: null, a: null, x: null, f: 0 });
+  const snapOf = (d, rows) => ({ day: d, fetched_at: `${d}T00:05:00.000Z`, rows, surplus: { markets: 1, reference_models: 1, spot_ok: true, spot_matched: 0 } });
+  db.rows.set(dby, { day: dby, json: JSON.stringify(snapOf(dby, [row('flat', 'm-flat', [1, 2]), row('ychg', 'm-yday', [3, 4]), row('tchg', 'm-today', [5, 6])])), created_at: 'x' });
+  db.rows.set(yday, { day: yday, json: JSON.stringify(snapOf(yday, [row('flat', 'm-flat', [1, 2]), row('ychg', 'm-yday', [3.5, 4]), row('tchg', 'm-today', [5, 6])])), created_at: 'x' });
+  db.rows.set(today, { day: today, json: JSON.stringify(snapOf(today, [row('flat', 'm-flat', [1, 2]), row('ychg', 'm-yday', [3.5, 4]), row('tchg', 'm-today', [5.5, 6]), row('new', 'm-new', [9, 9])])), created_at: 'x' });
+  const { res, body } = await call(worker, env, '/api/changes');
+  assert.equal(res.status, 200);
+  assert.equal(body.against_day, yday);
+  // v20: the last-changed block, stalest flat row first
+  const lc = body.last_changed;
+  assert.ok(lc, 'last_changed block on /api/changes');
+  assert.equal(lc.day, today);
+  assert.ok(lc.rule.includes('unchanged since'), 'the rule rides on the payload');
+  assert.deepEqual(lc.stored_days, [dby, yday, today]);
+  assert.equal(lc.rows_total, 4);
+  assert.equal(lc.rows_truncated, false);
+  const by = (s) => lc.rows.find((r) => r.slug === s);
+  // unchanged since the first stored day: last_changed is that day, 2 stored days flat since
+  assert.equal(by('m-flat').last_changed, dby);
+  assert.equal(by('m-flat').unchanged_since, dby);
+  assert.equal(by('m-flat').days_flat, 2);
+  assert.equal(by('m-flat').history_days, 3);
+  assert.equal(by('m-flat').unchanged_label, `unchanged since ${dby} (3 stored days)`);
+  // changed yesterday, flat again today
+  assert.equal(by('m-yday').last_changed, yday);
+  assert.equal(by('m-yday').unchanged_since, yday);
+  assert.equal(by('m-yday').days_flat, 1);
+  // changed today: last_changed today, unchanged_since null, and it is a row in the diff
+  assert.equal(by('m-today').last_changed, today);
+  assert.equal(by('m-today').unchanged_since, null);
+  assert.equal(by('m-today').changed_today, true);
+  assert.equal(by('m-today').days_flat, 0);
+  // a model that only exists today has no history: null, never a made-up date
+  assert.equal(by('m-new').last_changed, null);
+  assert.equal(by('m-new').unchanged_since, null);
+  assert.equal(by('m-new').changed_today, false);
+  assert.deepEqual(lc.counts, { rows: 4, changed_today: 1, flat: 2, no_history: 1, oldest_unchanged_since: dby });
+  assert.deepEqual(lc.rows.map((r) => r.slug), ['m-flat', 'm-yday', 'm-new', 'm-today'], 'stalest first');
+  // every diff price row moved today, so it carries last_changed = today and no unchanged_since
+  assert.ok(body.changes.prices.length >= 1, 'the diff has price moves');
+  for (const p of body.changes.prices) {
+    assert.equal(p.last_changed, today, `${p.slug} ${p.source} last_changed is today`);
+    assert.equal(p.unchanged_since, null, 'a change is never "unchanged since"');
+    assert.equal(p.days_flat, 0);
+  }
+  // the /changes page prints the flat rows as unchanged since <day>, never as fresh evidence
+  const page = await call(worker, env, '/changes');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.text.includes('id="unchanged"'), 'the unchanged-since section is on the page');
+  assert.ok(page.text.includes(`unchanged since ${dby}`), 'a flat row prints unchanged since its last changed day');
+  assert.ok(page.text.includes(`unchanged since ${yday}`), 'and one for the row that moved yesterday');
+  assert.ok(page.text.includes('id="unchanged-table"'));
+  assert.ok(page.text.includes('Not a re-confirmed price') || page.text.includes('not a re-confirmed price'), 'the page says a flat row is not a re-confirmed price');
+  assert.ok(!/NaN|undefined/.test(page.text), 'no NaN or undefined on /changes');
+  // the stored-day view for an earlier day uses only the days up to it
+  const older = await call(worker, env, `/changes?date=${yday}`);
+  assert.equal(older.res.status, 200);
+  assert.ok(older.text.includes(`unchanged since ${dby}`), 'on the earlier day m-flat is flat since its first stored day');
+  // /api/changes carries the same last_changed block shape on a single stored day: every row has no history
+  const db2 = fakeD1();
+  const env2 = { DB: db2 };
+  const w2 = await freshWorker();
+  const first = await call(w2, env2, '/api/changes');
+  assert.equal(first.res.status, 200);
+  // one stored day only: the block is present, but every row has no history (last_changed null,
+  // never a made-up date) and nothing is flat
+  assert.ok(first.body.last_changed, 'the block is present even on the first day');
+  assert.equal(first.body.last_changed.counts.flat, 0);
+  assert.equal(first.body.last_changed.counts.changed_today, 0);
+  assert.equal(first.body.last_changed.rows.every((r) => r.last_changed === null && r.unchanged_since === null), true, 'no earlier day: no last-changed date is claimed');
+  assert.equal(first.body.last_changed.counts.rows, first.body.last_changed.counts.no_history);
+});
+
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

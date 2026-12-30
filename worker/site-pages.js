@@ -200,7 +200,7 @@ export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
     ['GET /api/model?slug=&lt;slug&gt;', 'One model with its per-venue prices and its history by stored day.'],
     ['GET /api/history?slug=&lt;slug&gt;', 'Price per venue by UTC day, from the stored snapshots.'],
     ['GET /api/watchlist?slugs=a,b,c', 'The board rows for a slug list.'],
-    ['GET /api/changes', 'What changed vs the last stored UTC day snapshot, with the coverage gates (<span class="mono">gates</span>).'],
+    ['GET /api/changes', 'What changed vs the last stored UTC day snapshot, with the coverage gates (<span class="mono">gates</span>) and <span class="mono">last_changed</span> — per (model, source) row: the day its price last moved, <span class="mono">days_flat</span>, and <span class="mono">unchanged_since</span> for a flat row, so a price that has not moved is never read as today\'s evidence.'],
     ['GET /api/daily-brief', 'The self-writing daily brief from the two latest stored snapshots: headline, text, top movers, gaps, coverage and the <span class="mono">post</span> block. 5-minute cache; <span class="mono">?fresh=1</span> bypasses it; 503 <span class="mono">unavailable:true</span> with fewer than two stored days.'],
     ['GET /api/alerts', 'The same diff as JSON, shaped for alerts.'],
     ['GET /api/movers?n=12', 'Biggest movers since yesterday: the largest price change per 1M tokens.'],
@@ -300,6 +300,7 @@ export function aboutPageHtml({ fetchedAt = null, origin = '' } = {}) {
 <li><b>Gate 2 — overlap share, 90% of the smaller day.</b> The share gates only the aggregate: the day's total change count, the by-venue split, the dominant-venue claim and the gap. At 90% or above they show with the dropped-row count beside them. Below 90% the day is <b>low coverage</b>: those counts are not reported (<span class="mono">null</span>, never 0) and the gap is suppressed; the page keeps every row-backed change listed and says the day total is not reported.</li>
 <li><b>Unmeasurable coverage</b> (a day missing or with no rows) is <span class="mono">null</span> — never 0%, never a 100% claim — and gates the aggregate off.</li>
 <li><b>Direction words are checked.</b> <span class="mono">checkTextAgainstBrief</span> refuses any text whose direction word or price the stored diff does not support; the daily post's text is only posted when that check passes.</li>
+<li><b>A flat row is not fresh evidence.</b> The day's snapshot is one read, written whole, so a price can sit unchanged for days. For every (model, source) row priced on the day shown, <span class="mono">last_changed</span> is the most recent stored day its price differed from the previous stored day that held it; <span class="mono">days_flat</span> counts the stored days since, and a flat row prints <b>unchanged since &lt;day&gt;</b> on <a href="/changes">/changes</a> and carries <span class="mono">unchanged_since</span> in <span class="mono">last_changed.rows</span> on <a href="/api/changes" class="mono">/api/changes</a>. A stored day with no price for that source is skipped, never counted as a change, and a row with no earlier stored day has <span class="mono">last_changed: null</span> — nothing to compare against.</li>
 </ul>
 </section>
 <section class="panel" id="honesty">
