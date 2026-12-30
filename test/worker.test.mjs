@@ -288,7 +288,7 @@ await test('the tools export answers for a model slug and throws on unknown or b
   await assert.rejects(() => mod.tools.model_price({ slug: 42 }, env), /slug is required/);
 });
 
-await test('the board page is served from ASSETS at / and /api/* never goes to assets', async () => {
+await test('v17: / is rendered by the worker (never ASSETS), and /api/* never goes to assets', async () => {
   stubFetch();
   const worker = await freshWorker();
   let assetHits = 0;
@@ -298,10 +298,17 @@ await test('the board page is served from ASSETS at / and /api/* never goes to a
   };
   const page = await call(worker, env, '/');
   assert.equal(page.res.status, 200);
-  assert.ok(page.text.includes('board'));
-  assert.equal(assetHits, 1);
+  assert.ok(page.text.includes('<h1>What AI inference costs, <em>on every venue.</em></h1>'), 'the landing page, not a static asset');
+  assert.ok(!page.text.includes('<html>board</html>'), 'the static asset is not served');
+  assert.equal(assetHits, 0, 'GET / does not consult ASSETS');
   await call(worker, env, '/api/prices');
-  assert.equal(assetHits, 1, 'api calls do not touch assets');
+  assert.equal(assetHits, 0, 'api calls do not touch assets');
+  // a non-route still falls through to ASSETS, then to the 404 JSON
+  const nf = await call(worker, env, '/no-such-route-xyz');
+  assert.equal(assetHits, 1, 'a non-route asks ASSETS');
+  assert.equal(nf.res.status, 200, 'the bound asset answers when it has the file');
+  const nf404 = await call(worker, { DB: fakeD1() }, '/no-such-route-xyz');
+  assert.equal(nf404.res.status, 404, 'no asset bound: the 404 JSON answers');
 });
 
 await test('no database bound: the board still answers, snapshot says why', async () => {
@@ -1758,13 +1765,10 @@ await test('v10: /calculator is linked from the board header, /stats, /changes, 
   stubFetch();
   const worker = await freshWorker();
   const env = { DB: fakeD1() };
-  // the board page itself is the static asset (public/index.html), served through the ASSETS binding
-  const { readFileSync } = await import('node:fs');
-  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-  const envAssets = { DB: fakeD1(), ASSETS: { fetch: async () => new Response(boardHtml, { status: 200, headers: { 'content-type': 'text/html' } }) } };
-  const index = await call(worker, envAssets, '/');
-  assert.ok(index.text.includes('href="/calculator"'), 'the board header links to /calculator');
-  assert.ok(index.text.includes('GET /calculator'), 'the board API list names /calculator');
+  // the landing page is server-rendered now (no static public/index.html): GET / is the v17 shell
+  const index = await call(worker, env, '/');
+  assert.ok(index.text.includes('href="/calculator"'), 'the landing page nav links to /calculator');
+  assert.ok(index.text.includes('class="linkcard" href="/calculator"'), 'the landing page lists /calculator in its page grid');
   const stats = await call(worker, env, '/stats');
   assert.ok(stats.text.includes('href="/calculator"'), '/stats links to /calculator');
   const changes = await call(worker, env, '/changes');
@@ -1932,11 +1936,10 @@ await test('v13: /cards#embed lists the badges and both charts with markdown + h
   assert.ok(statsPage.text.includes('/cards#embed'), '/stats links to the embed gallery');
   const nf = await call(worker, env, '/api/nope');
   assert.ok(nf.body.endpoints.includes('/chart/gap.svg?days=14') && nf.body.endpoints.includes('/chart/changes.svg?days=14'));
-  const { readFileSync } = await import('node:fs');
-  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-  assert.ok(boardHtml.includes('href="/cards#embed"'), 'the board header links to the embed gallery');
-  assert.ok(boardHtml.includes('GET /chart/gap.svg?days=14') && boardHtml.includes('GET /chart/changes.svg?days=14'), 'the board API list names both charts');
-  assert.ok(boardHtml.includes('GET /cards'), 'the board API list still names /cards');
+  const landing = await call(worker, env, '/');
+  assert.ok(landing.text.includes('href="/cards"'), 'the landing page links the cards gallery');
+  assert.ok(landing.text.includes('/chart/gap.svg?days=14') && landing.text.includes('/chart/changes.svg?days=14'), 'the landing page names both charts');
+  assert.ok(landing.text.includes('href="/chart/gap.svg?days=14"') && landing.text.includes('href="/chart/changes.svg?days=14"'), 'the landing page links both charts');
 });
 
 await test('v13: the charts do not change /mcp, /calculator or /api/usage', async () => {
@@ -2182,24 +2185,28 @@ await test('v17: / is the server-rendered landing page when no asset is bound, i
   assert.ok(res.headers.get('content-type').includes('text/html'));
   assert.ok(text.startsWith('<!doctype html>'));
   assert.ok(text.includes('What AI inference costs'), 'the landing headline');
-  for (const href of ['/', '/prices', '/venues', '/diem', '/changes', '/stats', '/calculator', '/charts', '/api-docs', '/about']) {
+  for (const href of ['/', '/prices', '/venues', '/diem', '/changes', '/stats', '/calculator', '/charts', '/api-docs', '/about', '/api/daily-brief']) {
     assert.ok(text.includes(`href="${href}"`), `the landing nav links ${href}`);
   }
   assert.ok(text.includes('href="/" aria-current="page"'), 'the landing page marks Overview active');
   assert.ok(text.includes('id="brief"') && text.includes('id="index-panel"'), 'the brief and the index panel render');
   assert.ok(text.includes('class="linkcard" href="/prices"'), 'the page links every section');
+  assert.ok(text.includes('class="linkcard" href="/api/daily-brief"'), 'the page links the daily brief');
+  assert.ok(text.includes('<title>Inference price board — Venice vs OpenRouter vs AntSeed vs Surplus</title>'), 'the landing title');
+  assert.ok(text.includes('<h1>What AI inference costs, <em>on every venue.</em></h1>'), 'the landing h1');
+  assert.ok(!text.includes('on-chain.</em>') && !text.includes('id="api-list"'), 'not the removed static dashboard');
   assert.ok(!/NaN|undefined/.test(text));
-  // a bound ASSETS still wins: the static page is served unchanged
+  // a bound ASSETS is never asked for /: the worker always renders the landing page itself
   let hits = 0;
   const withAssets = { DB: fakeD1(), ASSETS: { fetch: async () => { hits++; return new Response('<html>static board</html>', { status: 200, headers: { 'content-type': 'text/html' } }); } } };
   const viaAsset = await call(worker, withAssets, '/');
-  assert.equal(hits, 1, 'the asset was asked for');
-  assert.ok(viaAsset.text.includes('static board'), 'the static page wins when it exists');
-  // an ASSETS that 404s falls back to the server-rendered landing page rather than a 404
-  const missingAsset = { DB: fakeD1(), ASSETS: { fetch: async () => new Response('nope', { status: 404 }) } };
-  const fallback = await call(worker, missingAsset, '/');
-  assert.equal(fallback.res.status, 200, 'a 404 asset falls back to the landing page');
-  assert.ok(fallback.text.includes('What AI inference costs'));
+  assert.equal(hits, 0, 'ASSETS is not consulted for /');
+  assert.ok(viaAsset.text.includes('What AI inference costs') && viaAsset.text.includes('aria-current="page"'), 'the landing page renders even with an ASSETS binding');
+  // /index.html is the same landing page
+  const viaIndex = await call(worker, withAssets, '/index.html');
+  assert.equal(viaIndex.res.status, 200, '/index.html answers 200');
+  assert.ok(viaIndex.text.includes('<h1>What AI inference costs, <em>on every venue.</em></h1>'), '/index.html is the landing page too');
+  assert.equal(hits, 0, 'ASSETS is not consulted for /index.html either');
 });
 
 await test('v17: every new page still answers 200 when every upstream read fails — unavailable, never 0 or a 500', async () => {

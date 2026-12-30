@@ -6,7 +6,7 @@
 // and serves the board, per-model pages, an Atom feed, a sitemap and a JSON API for agents.
 //
 // Routes:
-//   GET /                          the board (public/index.html)
+//   GET /                          the server-rendered landing page (worker/site-pages.js)
 //   GET /m/<slug>                  one model, server-rendered, with an inline SVG history chart
 //   GET /stats                     server-rendered inference statistics page: daily price index
 //                                  + history chart + index vs yesterday, biggest movers, inline SVG charts
@@ -2501,15 +2501,11 @@ async function routeRequest(request, env, ctx) {
         return html(modelPageHtml(row, history.days, { fetchedAt: board.fetched_at, blendBasis: BLEND_BASIS, against: prev?.day ?? null, day, origin: url.origin }));
       }
 
-      // v17: the landing page. public/index.html is the static asset (served through the ASSETS
-      // binding when one is bound); when it is not — a local run, a build without assets — the
-      // server-rendered landing page from worker/site-pages.js answers instead, so / is never a
-      // 404. Both render inside the same shell and the same read.
+      // v17: the landing page is always the server-rendered page from worker/site-pages.js, inside
+      // the shared shell (the 10-link nav, the brief, the key numbers and the links to every page).
+      // There is no static index.html: the old single-page dashboard in public/ was removed so the
+      // worker answers / (and /index.html) itself, whether or not an ASSETS binding is present.
       if (p === '/' || p === '/index.html') {
-        if (env?.ASSETS) {
-          const assetRes = await env.ASSETS.fetch(request);
-          if (assetRes.status !== 404) return assetRes;
-        }
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
         const { stats, index } = await statsFor(env, board);

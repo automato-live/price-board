@@ -117,6 +117,7 @@ ${tile('Gaps', br.gaps && br.gaps.models_with_gap !== null && br.gaps.models_wit
     { href: '/charts', title: 'Charts & badges', text: 'Embeddable, self-updating SVGs for your README: the daily gap chart, the changes chart, badges, with copy-paste snippets.' },
     { href: '/api-docs', title: 'API & MCP', text: 'Every JSON endpoint, the keyless MCP server for AI agents, badges, the Atom feed and the CSV.' },
     { href: '/about', title: 'About & methods', text: 'Sources, matching, the blend, the coverage rules and what the board will never claim.' },
+    { href: '/api/daily-brief', title: 'Daily brief', text: 'The self-writing brief of the day computed from the two stored snapshots — the row-backed moves, the counts, the coverage alarm — as JSON, with a card at /card/brief.svg.' },
   ];
   const linkGrid = `<div class="linkgrid" id="links">${links.map((l) => `<a class="linkcard" href="${esc(l.href)}"><b>${esc(l.title)}</b><span>${esc(l.text)}</span></a>`).join('')}</div>`;
 

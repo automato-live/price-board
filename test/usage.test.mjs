@@ -554,9 +554,8 @@ await test('worker: /api/usage is named in llms.txt, the 404 endpoint list and t
   assert.ok(llms.text.includes('request_log'), 'llms.txt says where the counts come from');
   const nf = await call(worker, env, '/api/nope');
   assert.ok(nf.body.endpoints.includes('/api/usage'), 'the 404 endpoint list names /api/usage');
-  const { readFileSync } = await import('node:fs');
-  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-  assert.ok(boardHtml.includes('/api/usage'), 'the board API list names /api/usage');
+  const landing = await call(worker, env, '/');
+  assert.ok(landing.text.includes('/api/usage'), 'the landing page names /api/usage');
 });
 
 // ── Part 3: v14 — per-tool attribution, JSON-RPC methods and client names ──

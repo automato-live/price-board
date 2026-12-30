@@ -1295,6 +1295,9 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
 }
 
 const page = await call('/');
-console.log(`index: ${page.res.status} (assets not bound in this sandbox: served by ASSETS in Cloudflare)`);
+assert.ok(page.text.includes('<h1>What AI inference costs, <em>on every venue.</em></h1>'), 'GET / is the v17 server-rendered landing page');
+assert.ok(page.text.includes('class="navbar"') && page.text.includes('href="/" aria-current="page"'), 'the landing page is in the shared shell with Overview active');
+assert.ok(!page.text.includes('on-chain.</em>') && !page.text.includes('id="api-list"'), 'the old static dashboard is gone');
+console.log(`index: ${page.res.status} server-rendered landing page in the shared shell (no static index.html; ASSETS is never consulted for /)`);
 console.log(fails ? `\n${fails} route(s) failed` : '\nall routes answered');
 process.exitCode = fails ? 1 : 0;

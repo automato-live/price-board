@@ -63,6 +63,43 @@ await check('v17 page /changes (browser)', '/changes', { headers: { accept: 'tex
 await check('v17 page /prices?q=glm', '/prices?q=glm', { html: true, nav: true, active: 'Prices' });
 await check('v17 landing / (no asset bound)', '/', { html: true, nav: true, active: 'Overview' });
 
+// ---------------- v17: GET / is the server-rendered landing page in the shared shell, NOT the old dashboard ----------------
+{
+  const LANDING_TITLE = '<title>Inference price board — Venice vs OpenRouter vs AntSeed vs Surplus</title>';
+  const LANDING_H1 = '<h1>What AI inference costs, <em>on every venue.</em></h1>';
+  const LINKS = ['/prices', '/venues', '/diem', '/changes', '/stats', '/calculator', '/charts', '/api-docs', '/about', '/api/daily-brief'];
+  const OLD = ['What AI inference costs, <em>on-chain.</em>', 'id="api-list"', 'id="tbody"', 'id="cheap-list"', 'id="model-panel"', 'id="table"'];
+  const r = await get('/');
+  const t = r.text;
+  const missingNav = ['Prices', 'Venues', 'DIEM', 'Changes', 'Stats', 'Calculator', 'Charts', 'API', 'About'].filter((n) => !new RegExp(`>\\s*${n}\\s*<`).test(t));
+  const missingLinks = LINKS.filter((h) => !t.includes(`href="${h}"`));
+  const oldLeft = OLD.filter((o) => t.includes(o));
+  const okLanding = r.status === 200 && r.ct.includes('text/html') && t.includes(LANDING_TITLE) && t.includes(LANDING_H1)
+    && t.includes('class="navbar"') && t.includes('href="/" aria-current="page"') && missingNav.length === 0 && missingLinks.length === 0
+    && oldLeft.length === 0 && !/NaN|undefined/.test(t);
+  push({
+    label: 'v17 landing / = shell + nav, not old dashboard', path: '/', status: r.status, ct: r.ct.split(';')[0], ok: okLanding,
+    notes: [
+      t.includes(LANDING_TITLE) ? 'title:ok' : 'title:MISSING',
+      t.includes(LANDING_H1) ? 'h1:ok' : 'h1:MISSING',
+      missingNav.length ? 'NAV MISSING: ' + missingNav.join(',') : 'nav:10',
+      missingLinks.length ? 'LINKS MISSING: ' + missingLinks.join(',') : 'links:all+daily-brief',
+      oldLeft.length ? 'OLD DASHBOARD LEFT: ' + oldLeft.join(',') : 'old-dashboard:gone',
+    ].join(' '),
+  });
+  // the same page for /index.html, and a bound ASSETS binding is never consulted for /
+  const idx = await get('/index.html');
+  let hits = 0;
+  const withAssets = { DB: env.DB, ASSETS: { fetch: async () => { hits++; return new Response('<html>static board</html>', { status: 200, headers: { 'content-type': 'text/html' } }); } } };
+  const viaAssets = await worker.fetch(new Request('https://app-runway.example/'), withAssets, ctx);
+  const viaAssetsText = await viaAssets.text();
+  const okAssets = idx.status === 200 && idx.text.includes(LANDING_H1) && viaAssets.status === 200 && hits === 0 && viaAssetsText.includes(LANDING_H1) && !viaAssetsText.includes('static board');
+  push({
+    label: '/index.html + ASSETS binding ignored for /', path: '/', status: `${idx.status}/${viaAssets.status}`, ct: 'text/html', ok: okAssets,
+    notes: okAssets ? 'both render the landing page; ASSETS.fetch hits 0' : `index:${idx.status} assetsHits:${hits} landing:${viaAssetsText.includes(LANDING_H1)}`,
+  });
+}
+
 // /changes negotiation: HTML for a browser, JSON for an explicit Accept: application/json, HTML for a plain GET
 {
   const html = await get('/changes', { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' });

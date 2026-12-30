@@ -635,11 +635,11 @@ await test('v11: /mcp is linked from the board header, /stats nav, llms.txt, sit
   stubFetch();
   const worker = await freshWorker();
   const env = { DB: fakeD1() };
-  const { readFileSync } = await import('node:fs');
-  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-  assert.ok(boardHtml.includes('href="/mcp"'), 'the board header links to /mcp');
-  assert.ok(boardHtml.includes('MCP for agents'), 'the header link says MCP for agents');
-  assert.ok(boardHtml.includes('POST /mcp'), 'the board API list names POST /mcp');
+  const landing = await get(worker, env, '/');
+  const boardHtml = landing.text;
+  assert.ok(boardHtml.includes('href="/mcp"'), 'the landing footer links to /mcp');
+  assert.ok(boardHtml.includes('MCP for agents'), 'the link says MCP for agents');
+  assert.ok(boardHtml.includes('POST /mcp'), 'the landing page names POST /mcp');
   const stats = await get(worker, env, '/stats');
   assert.ok(stats.text.includes('href="/mcp"'), '/stats nav links to /mcp');
   assert.ok(stats.text.includes('MCP for agents'), '/stats nav says MCP for agents');
@@ -917,10 +917,9 @@ await test('v14: the install page, the server card and the manifest are named in
   assert.ok(nf.json.endpoints.includes('/.well-known/mcp/server-card.json'), 'and its alias');
   const sm = await get(worker, env, '/sitemap.xml');
   assert.ok(sm.text.includes('<loc>https://app-price-board.example/.well-known/mcp.json</loc>'), 'sitemap lists the server card');
-  const { readFileSync } = await import('node:fs');
-  const boardHtml = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
-  assert.ok(boardHtml.includes('/.well-known/mcp.json'), 'the board API list names the server card');
-  assert.ok(boardHtml.includes('install page'), 'the board API list says /mcp is the install page');
+  const landing = await get(worker, env, '/');
+  assert.ok(landing.text.includes('/.well-known/mcp.json'), 'the landing page names the server card');
+  assert.ok(landing.text.includes('install page'), 'the landing page says /mcp is the install page');
 });
 
 console.log(`\n${passed} mcp tests passed${process.exitCode ? ' (with failures)' : ''}`);

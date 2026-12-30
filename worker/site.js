@@ -1,8 +1,7 @@
 // worker/site.js — v17: the shared design system and the page shell for the price board's
-// multi-page research site. Every HTML page (server-rendered AND the static public/index.html
-// landing page, which inlines the same tokens by hand) uses these tokens: colours, type scale,
-// cards, pills, tables, the sticky top nav with the active page marked, breadcrumbs and the footer.
-// No external asset: no font, no stylesheet, no script.
+// multi-page research site. Every HTML page (including the landing page at /) is server-rendered
+// inside this shell: colours, type scale, cards, pills, tables, the sticky top nav with the active
+// page marked, breadcrumbs and the footer. No external asset: no font, no stylesheet, no script.
 
 export const SITE_NAME = 'inference price board';
 export const SITE_TAGLINE = 'What AI inference costs, on every venue.';
