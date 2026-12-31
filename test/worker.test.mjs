@@ -2156,6 +2156,16 @@ await test('v23: DeepInfra is a fifth venue — /api/prices, /venues, /prices, /
   assert.equal(carbon.deepinfra.input, 4, '0.0004 cents/token = $4 per 1M in');
   assert.equal(carbon.deepinfra.output, 20);
   assert.equal(carbon.deepinfra.blend, 8);
+  // v23 fix: rate_per_input_token_cached is a RATE MULTIPLIER on the input price (0.2 on a $4 input
+  // = $0.8 per 1M cached), never cents per token (the first cut published "cache": 2000 here and
+  // 5000 live on deepseek-v3-2 and google-gemma-4-31b-it)
+  assert.equal(carbon.deepinfra.cache, 0.8, 'DeepInfra cached input = input x rate (4 x 0.2 = $0.8), not 2000');
+  assert.ok(carbon.deepinfra.cache <= carbon.deepinfra.input, 'a cached token is never dearer than a fresh one');
+  for (const r of pj.rows) {
+    if (r?.deepinfra && r.deepinfra.cache !== null && r.deepinfra.cache !== undefined) {
+      assert.ok(r.deepinfra.cache > 0 && r.deepinfra.cache <= r.deepinfra.input, `${r.slug}: deepinfra.cache ${r.deepinfra.cache} is a share of its input ${r.deepinfra.input}`);
+    }
+  }
   assert.ok(carbon.cheapest.note.includes('DeepInfra'), 'the cheapest note names DeepInfra among the posted list prices');
   assert.equal(pj.deepinfra.ok, true);
   assert.equal(pj.deepinfra.models_priced, 3);
@@ -2216,6 +2226,7 @@ await test('v23: DeepInfra is a fifth venue — /api/prices, /venues, /prices, /
   const gm = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
   const gp = JSON.parse(JSON.parse(gm.text).result.content[0].text);
   assert.equal(gp.model.deepinfra.input, 4, 'MCP get_model_price carries the deepinfra block');
+  assert.equal(gp.model.deepinfra.cache, 0.8, 'MCP get_model_price publishes the cached input as a share of input (0.8), never a raw rate x 10000 (5000)');
   assert.ok(gp.sources.deepinfra, 'MCP get_model_price sources name deepinfra');
   const tl = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   assert.ok(tl.text.includes('DeepInfra'), 'tools/list descriptions mention DeepInfra');
@@ -2572,6 +2583,82 @@ await test('v20: /api/changes and /changes carry last_changed per (model, source
   assert.equal(first.body.last_changed.counts.changed_today, 0);
   assert.equal(first.body.last_changed.rows.every((r) => r.last_changed === null && r.unchanged_since === null), true, 'no earlier day: no last-changed date is claimed');
   assert.equal(first.body.last_changed.counts.rows, first.body.last_changed.counts.no_history);
+});
+
+await test('v24: DeepInfra cached input = input x rate on every surface; a null/0/absurd rate is null, never a raw rate', async () => {
+  // rate_per_input_token_cached is a RATE MULTIPLIER on the input price (0.2 = 20% of input).
+  // v23 published the raw value (cache: 5000 for deepseek-v3-2 at $0.26 in / rate 0.2). v24:
+  // cached USD per 1M = cents x 10000 x rate, null when the rate is null, 0 or above 1.
+  const DI = [
+    // the live case: deepseek-v3-2, $0.26/M in, rate 0.2 -> $0.052 cached
+    { model_name: 'deepseek-ai/DeepSeek-V3.2', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.000038, rate_per_input_token_cached: 0.2 }, max_tokens: 160000, private: 0 },
+    // gemini-4-carbon: $4/M in, rate 0.2 -> $0.80 cached
+    { model_name: 'google/gemini-4-carbon', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: 0.2 }, max_tokens: 1000000, private: 0 },
+    // a raw value (not a rate) above 1 is absurd: null, never a price above the input price
+    { model_name: 'z-ai/glm-5.3', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000175, cents_per_output_token: 0.00055, rate_per_input_token_cached: 300 }, max_tokens: 128000, private: 0 },
+    // a 0 rate and a null rate are both "not listed": null, never 0
+    { model_name: 'openai/gpt-6-astra', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.001, cents_per_output_token: 0.005, rate_per_input_token_cached: 0 }, max_tokens: 128000, private: 0 },
+    { model_name: 'venice-uncensored-1-2', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0002, rate_per_input_token_cached: null }, max_tokens: 32000, private: 0 },
+  ];
+  // the Venice list gains deepseek-v3-2 (the live case: $0.26/M in, rate 0.2 -> $0.052 cached)
+  const V = { data: [...VENICE.data, { id: 'deepseek-v3-2', type: 'text', model_spec: { name: 'DeepSeek V3.2', pricing: { input: { usd: 0.26 }, output: { usd: 0.38 }, cache_input: { usd: 0.13 } } } }] };
+  stubFetch({ venice: V, deepinfra: DI });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const pr = await call(worker, env, '/api/prices');
+  assert.equal(pr.res.status, 200);
+  const pj = pr.body;
+  const bySlug = Object.fromEntries(pj.rows.map((r) => [r.slug, r]));
+  assert.equal(bySlug['deepseek-v3-2'].deepinfra.input, 0.26);
+  assert.equal(bySlug['deepseek-v3-2'].deepinfra.cache, 0.052, 'deepseek-v3-2: 0.26 x 0.2 = $0.052 cached, never 5000');
+  assert.equal(bySlug['gemini-4-carbon'].deepinfra.cache, 0.8, 'gemini-4-carbon: 4 x 0.2 = $0.80 cached');
+  assert.equal(bySlug['z-ai-glm-5-3'].deepinfra.cache, null, 'a rate of 300 is absurd: null, never a price above input');
+  assert.equal(bySlug['z-ai-glm-5-3'].deepinfra.input, 1.75, 'the input price is still read on an absurd rate');
+  assert.equal(bySlug['openai-gpt-6-astra'].deepinfra.cache, null, 'a 0 rate is null, never 0');
+  assert.equal(bySlug['venice-uncensored-1-2'].deepinfra.cache, null, 'a null rate is null');
+  for (const r of pj.rows) {
+    const d = r?.deepinfra;
+    if (!d) continue;
+    assert.ok(d.cache === null || (d.cache > 0 && d.cache <= d.input), `${r.slug}: deepinfra.cache ${d.cache} is a share of its input ${d.input} or null`);
+  }
+  // the source note says the rate is a multiplier and that > 1 is null
+  assert.ok(/RATE MULTIPLIER/.test(pj.source.deepinfra.note), 'source note says rate multiplier');
+  assert.ok(/above 1/.test(pj.source.deepinfra.note), 'source note says a rate above 1 is null');
+  assert.ok(!/capped at the input/.test(pj.source.deepinfra.note), 'the old capped wording is gone');
+  // /api/model and the model page show the same cached price
+  const md = await call(worker, env, '/api/model?slug=deepseek-v3-2');
+  assert.equal(md.body.model.deepinfra.cache, 0.052, '/api/model carries the corrected cache');
+  assert.ok(!/5000/.test(md.text), '/api/model never shows 5000 as a cache price');
+  const page = await call(worker, env, '/model/deepseek-v3-2');
+  assert.equal(page.res.status, 200);
+  assert.ok(page.text.includes('cached input $0.052'), '/model/deepseek-v3-2 prints cached input $0.052 on the DeepInfra row');
+  assert.ok(!/cached input \$5000/.test(page.text), 'no raw rate is printed as a price');
+  // a model whose DeepInfra cache is null prints no cached-input note (never a 0)
+  const page2 = await call(worker, env, '/model/z-ai-glm-5-3');
+  assert.ok(!/cached input/.test(page2.text), '/model/glm-5-3 prints no cached input when the rate is absurd');
+  // MCP get_model_price
+  const mcpPost = (body) => worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) }), env, { waitUntil: (p) => { try { Promise.resolve(p).catch(() => {}); } catch { /* ignore */ } } });
+  const gm = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'deepseek-v3-2' } } });
+  const gp = JSON.parse(JSON.parse(await gm.text()).result.content[0].text);
+  assert.equal(gp.model.deepinfra.cache, 0.052, 'MCP get_model_price: deepseek-v3-2 cache = 0.052');
+  assert.ok(!/5000/.test(JSON.stringify(gp)), 'MCP get_model_price never shows 5000');
+  // cheapest_models carries the same corrected cache for gemini-4-carbon
+  const cm = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cheapest_models', arguments: {} } });
+  const cp = JSON.parse(JSON.parse(await cm.text()).result.content[0].text);
+  const gem = (cp.models ?? []).find((m) => m.slug === 'gemini-4-carbon');
+  if (gem && gem.deepinfra) assert.equal(gem.deepinfra.cache, 0.8, 'MCP cheapest_models: gemini-4-carbon cache = 0.8');
+  // CSV: the deepinfra_cache column is the corrected value, never the raw rate
+  const csv = await call(worker, env, '/api/prices.csv');
+  assert.equal(csv.res.status, 200);
+  const lines = csv.text.trim().split('\n');
+  const head = lines[0].split(',');
+  const ci = head.indexOf('deepinfra_cache');
+  assert.ok(ci >= 0, 'the CSV has a deepinfra_cache column');
+  const rowFor = (slug) => lines.find((l) => l.startsWith(slug + ','));
+  const dsv = rowFor('deepseek-v3-2').split(',');
+  assert.equal(Number(dsv[ci]), 0.052, 'CSV deepinfra_cache for deepseek-v3-2 is 0.052');
+  const glm = rowFor('z-ai-glm-5-3').split(',');
+  assert.equal(glm[ci], '', 'CSV deepinfra_cache for an absurd rate is empty, never 5000 or 0');
 });
 
 console.log(`\n${passed} worker tests passed${process.exitCode ? ' (with failures)' : ''}`);

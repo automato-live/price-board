@@ -10,6 +10,7 @@ import {
   modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel, round, surplusLowestAsk, surplusSpotEntry,
   modelPriceSummary,
   lastChangedFor, annotateLastChanged, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE,
+  deepinfraCacheUsd,
 } from '../worker/lib.js';
 import { lastChangedBlock } from '../worker/stats.js';
 
@@ -142,7 +143,7 @@ const DEEPINFRA_JSON = [
   { model_name: 'meta-llama/Llama-4-Secret-Private', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0001, cents_per_output_token: 0.0002, rate_per_input_token_cached: null }, max_tokens: 8192, private: 1 },
   { model_name: 'BAAI/bge-base-en-v1.5', type: 'embeddings', tags: ['embeddings'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0 }, max_tokens: 512, private: 0 },
   { model_name: 'Qwen/Qwen3-Null-Out', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0000834, cents_per_output_token: null, rate_per_input_token_cached: null }, max_tokens: 32768, private: 0 },
-  { model_name: 'Qwen/Qwen2.5-7B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0.00001 }, max_tokens: 32768, private: 0, deprecated: 1763168602, replaced_by: 'Qwen/Qwen3-30B-A3B' },
+  { model_name: 'Qwen/Qwen2.5-7B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0.2 }, max_tokens: 32768, private: 0, deprecated: 1763168602, replaced_by: 'Qwen/Qwen3-30B-A3B' },
   { model_name: 'black-forest-labs/FLUX-1-schnell', type: 'image-generation', tags: ['image'], pricing: { type: 'image', cents_per_input_token: 0.01, cents_per_output_token: 0 }, private: 0 },
   { model_name: 'google/gemini-4-carbon', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: null }, max_tokens: 1000000, private: 0 },
 ];
@@ -167,7 +168,9 @@ test('parseDeepInfra: cents per token x 10000 -> USD per 1M; keeps public text-g
   assert.equal(old.slug, 'qwen2-5-7b-instruct', 'dots to dashes like every other id');
   assert.equal(old.input, 0.5, '0.00005 cents/token = $0.5 per 1M');
   assert.equal(old.output, 1, '0.0001 cents/token = $1 per 1M');
-  assert.equal(old.cache, 0.1, 'rate_per_input_token_cached 0.00001 cents = $0.1 per 1M');
+  // rate_per_input_token_cached is a RATE MULTIPLIER on the input price (0.2 = 20% of input),
+  // NOT cents per token: 0.5 x 0.2 = $0.1 per 1M (the old buggy code would have said 0.2 x 10000 = 2000)
+  assert.equal(old.cache, 0.1, 'rate 0.2 on a $0.5 input = $0.1 per 1M cached (20% of input)');
   assert.equal(byId['meta-llama/Llama-4-Secret-Private'], undefined, 'private:1 is not in the public price list');
   assert.equal(byId['BAAI/bge-base-en-v1.5'], undefined, 'an embeddings row is not a text-generation row');
   assert.equal(byId['Qwen/Qwen3-Null-Out'], undefined, 'a null cents_per_output_token is skipped, never 0');
@@ -191,6 +194,69 @@ test('parseDeepInfra: cents per token x 10000 -> USD per 1M; keeps public text-g
   assert.equal(e['x/string-cents'].input, 0.834, '0.0000834 cents/token = $0.834 per 1M');
   assert.equal(e['x/no-pricing-type'], undefined, 'pricing.type must be "tokens"');
   assert.equal(e['x/private-flag-missing'], undefined, 'private must be 0');
+});
+
+// v23 fix: rate_per_input_token_cached is a RATE MULTIPLIER on the input price (0.2 = 20% of input),
+// NOT cents per token. The old code did rate x 10000 and published "cache": 5000 for a 0.2 rate
+// (seen live on deepseek-v3-2 and google-gemma-4-31b-it). cached USD per 1M = cents x 10000 x rate.
+test('parseDeepInfra cached input price: rate_per_input_token_cached is a multiplier, never cents per token', () => {
+  // the exact live case: deepseek-v3-2, input $0.26/1M (0.000026 cents/token), rate 0.2 -> $0.052/1M
+  const live = parseDeepInfra([
+    { model_name: 'deepseek-ai/DeepSeek-V3.2', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.00042, rate_per_input_token_cached: 0.2 }, private: 0 },
+    // GLM-4.6 from the live list: 0.00005 cents/token = $0.50/1M, rate 0.2 -> $0.10/1M cached
+    { model_name: 'zai-org/GLM-4.6', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0002, rate_per_input_token_cached: 0.2 }, private: 0 },
+    // google-gemma-4-31b-it was the other row that showed 5000 live
+    { model_name: 'google/gemma-4-31b-it', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000004, cents_per_output_token: 0.000008, rate_per_input_token_cached: 0.25 }, private: 0 },
+  ]);
+  const byId = Object.fromEntries(live.map((m) => [m.id, m]));
+  const ds = byId['deepseek-ai/DeepSeek-V3.2'];
+  assert.equal(ds.input, 0.26, 'input 0.000026 cents/token = $0.26 per 1M');
+  assert.equal(ds.cache, 0.052, 'rate 0.2 on a $0.26 input = $0.052 per 1M cached (20% of input), not 5000');
+  assert.ok(ds.cache < ds.input, 'a cached token never costs more than a fresh one');
+  const glm = byId['zai-org/GLM-4.6'];
+  assert.equal(glm.input, 0.5);
+  assert.equal(glm.cache, 0.1, 'GLM-4.6: $0.50 x 0.2 = $0.10 per 1M cached');
+  const gemma = byId['google/gemma-4-31b-it'];
+  assert.equal(gemma.input, 0.04);
+  assert.equal(gemma.cache, 0.01, 'gemma-4-31b-it: $0.04 x 0.25 = $0.01 per 1M cached, not 2500');
+  // a null, 0, negative or non-finite rate is "no cached price listed": null, never 0 and never 5000
+  const edge = parseDeepInfra([
+    { model_name: 'x/null-rate', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.0001, rate_per_input_token_cached: null }, private: 0 },
+    { model_name: 'x/no-rate-field', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.0001 }, private: 0 },
+    { model_name: 'x/zero-rate', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0 }, private: 0 },
+    { model_name: 'x/neg-rate', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.0001, rate_per_input_token_cached: -0.2 }, private: 0 },
+    { model_name: 'x/string-rate', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.0001, rate_per_input_token_cached: '0.2' }, private: 0 },
+    { model_name: 'x/junk-rate', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.0001, rate_per_input_token_cached: 'n/a' }, private: 0 },
+    // an absurd rate above 1 (or a raw value misread as a rate) is not a cached price: null, never a price above input
+    { model_name: 'x/rate-above-1', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.0001, rate_per_input_token_cached: 2 }, private: 0 },
+    // a $0 input has no cached price to state (never 0)
+    { model_name: 'x/zero-input-rate', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0.2 }, private: 0 },
+  ]);
+  const e = Object.fromEntries(edge.map((m) => [m.id, m]));
+  assert.equal(e['x/null-rate'].cache, null, 'a null rate stays null, never 0');
+  assert.equal(e['x/no-rate-field'].cache, null, 'a missing rate stays null');
+  assert.equal(e['x/zero-rate'].cache, null, 'a 0 rate is not a price: null');
+  assert.equal(e['x/neg-rate'].cache, null, 'a negative rate is not a price: null');
+  assert.equal(e['x/string-rate'].cache, 0.052, 'a numeric string rate is read as a number');
+  assert.equal(e['x/junk-rate'].cache, null, 'a non-numeric rate is null, never NaN');
+  assert.equal(e['x/rate-above-1'].cache, null, 'a rate above 1 is absurd: null, never a price above input');
+  assert.equal(e['x/rate-above-1'].input, 0.26, 'the input price itself is still read');
+  assert.equal(e['x/zero-input-rate'].cache, null, 'a $0 input has no cached price: null, never 0');
+  // deepinfraCacheUsd directly: the conversion helper
+  assert.equal(deepinfraCacheUsd(0.000026, 0.2), 0.052);
+  assert.equal(deepinfraCacheUsd(0.000026, null), null);
+  assert.equal(deepinfraCacheUsd(0.000026, 0), null);
+  assert.equal(deepinfraCacheUsd(0.000026, 10000), null, 'an absurd rate is null, never a cache price above input');
+  assert.equal(deepinfraCacheUsd(0.000026, 1), 0.26, 'a rate of exactly 1 means cached = input (the boundary is kept)');
+  assert.equal(deepinfraCacheUsd(0.000026, 1.01), null, 'a rate just above 1 is null');
+  assert.equal(deepinfraCacheUsd(0, 0.2), null);
+  assert.equal(deepinfraCacheUsd(null, 0.2), null);
+  // no DeepInfra cache price can ever be absurdly large in the board rows either
+  const rows = buildRows(parseVenice({ data: [{ id: 'deepseek-v3-2', type: 'text', model_spec: { name: 'DeepSeek V3.2', pricing: { input: { usd: 0.26 }, output: { usd: 4.2 } } } }] }), [], new Map(), null,
+    parseDeepInfra([{ model_name: 'deepseek-ai/DeepSeek-V3.2', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.00042, rate_per_input_token_cached: 0.2 }, private: 0 }]));
+  const r = rows.find((x) => x.slug === 'deepseek-v3-2');
+  assert.equal(r.deepinfra.cache, 0.052, 'the board row carries the corrected DeepInfra cached price');
+  assert.ok(r.deepinfra.cache <= r.deepinfra.input, 'row cache is never above row input');
 });
 
 test('parseAntSeed keeps trusted live listings, cheapest PAID offer per model, free kept apart', () => {

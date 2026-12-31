@@ -83,7 +83,7 @@ const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
   openrouter: { url: URLS.openrouter, note: 'pricing.{prompt,completion} per token x 1e6, read from the public list' },
   antseed: { url: URLS.antseedPrices, note: 'antseedstats.com/api/v1/prices?trusted=true (CC BY 4.0, antseedstats.com); trusted sellers only, cheapest paid listing per model; free ($0) listings kept apart' },
-  deepinfra: { url: URLS.deepinfra, note: 'DeepInfra public model list (JSON array). pricing.cents_per_input_token and cents_per_output_token are CENTS per token, so USD per 1M tokens = cents x 10000. Kept only: type "text-generation", pricing.type "tokens", private 0, a finite input price and an output price above 0; rate_per_input_token_cached (when above 0) is the cached-input price. Private models, embeddings and non-token prices are skipped, never 0.' },
+  deepinfra: { url: URLS.deepinfra, note: 'DeepInfra public model list (JSON array). pricing.cents_per_input_token and cents_per_output_token are CENTS per token, so USD per 1M tokens = cents x 10000. Kept only: type "text-generation", pricing.type "tokens", private 0, a finite input price and an output price above 0; rate_per_input_token_cached is a RATE MULTIPLIER on the input price (0.2 = 20% of input), so cached USD per 1M = cents x 10000 x rate (null when the rate is null, 0 or above 1, never 0; a cached price is never above the input price). Private models, embeddings and non-token prices are skipped, never 0.' },
   surplus: {
     prices: URLS.surplusPrices,
     markets: URLS.surplusMarkets,
@@ -522,7 +522,7 @@ async function getBoard(env, { fresh = false } = {}) {
       models_priced: diOk ? (diRes.models_priced ?? 0) : null,
       models_matched: diOk ? matchedDi : null,
       note: diOk
-        ? 'DeepInfra public model list: text-generation, public (private 0), token pricing only; USD per 1M tokens = cents per token x 10000'
+        ? 'DeepInfra public model list: text-generation, public (private 0), token pricing only; USD per 1M tokens = cents per token x 10000; cached USD per 1M = cents x 10000 x rate_per_input_token_cached (a rate multiplier on the input price, 0.2 = 20% of input; null when the rate is null, 0 or above 1, never 0)'
         : 'api.deepinfra.com did not answer; the DeepInfra column is empty, not zero',
     };
     const read_at_by_source = {
@@ -2337,7 +2337,7 @@ async function handleApi(req, env, url, boardIn) {
       source: SOURCES.deepinfra,
       deepinfra: board.deepinfra ?? { ok: false, error: 'no DeepInfra read on this board' },
       ok: board.deepinfra?.ok === true,
-      note: 'USD per 1M tokens = cents per token x 10000; a failed read is unavailable (ok:false), never 0 models',
+      note: 'USD per 1M tokens = cents per token x 10000; cached USD per 1M = cents x 10000 x rate_per_input_token_cached (a multiplier on the input price; null when the rate is null, 0 or above 1); a failed read is unavailable (ok:false), never 0 models',
     });
   }
   if (p === '/api/surplus') {

@@ -319,12 +319,18 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const pr = await get('/api/prices');
   const pb = parse(pr.text);
   const carbon = (pb?.rows ?? []).find((r) => r.slug === 'gemini-4-carbon');
+  // v23 fix: rate_per_input_token_cached is a rate MULTIPLIER on the input price (0.2 on a $4 input
+  // = $0.8 per 1M cached), never cents per token (the old code published "cache": 2000 here, 5000 live)
   const okPr = pr.status === 200 && pb?.counts?.deepinfra_priced === 3 && pb?.counts?.matched_deepinfra === 1
     && !!pb?.source?.deepinfra && pb.source.deepinfra.url === 'https://api.deepinfra.com/models/list'
     && !!carbon?.deepinfra && carbon.deepinfra.input === 4 && carbon.deepinfra.output === 20 && carbon.deepinfra.blend === 8
+    && carbon.deepinfra.cache === 0.8 && carbon.deepinfra.cache <= carbon.deepinfra.input
     && String(carbon?.cheapest?.note ?? '').includes('DeepInfra')
     && pb?.deepinfra?.ok === true && pb?.deepinfra?.models_priced === 3;
-  push({ label: 'v23 /api/prices DeepInfra block, counts, source', path: '/api/prices', status: pr.status, ct: 'application/json', ok: okPr, notes: okPr ? 'deepinfra_priced 3 · matched 1 · gemini 4/20 blend 8 · source listed' : `counts=${JSON.stringify(pb?.counts)} carbon.deepinfra=${JSON.stringify(carbon?.deepinfra)} deepinfra=${JSON.stringify(pb?.deepinfra)}` });
+  push({ label: 'v23 /api/prices DeepInfra block, counts, source', path: '/api/prices', status: pr.status, ct: 'application/json', ok: okPr, notes: okPr ? 'deepinfra_priced 3 · matched 1 · gemini 4/20 blend 8 · cache 0.8 · source listed' : `counts=${JSON.stringify(pb?.counts)} carbon.deepinfra=${JSON.stringify(carbon?.deepinfra)} deepinfra=${JSON.stringify(pb?.deepinfra)}` });
+  // v23 fix: no DeepInfra cached price anywhere on the board may be above its own input price (or absurd)
+  const badCache = (pb?.rows ?? []).filter((r) => r?.deepinfra && r.deepinfra.cache !== null && r.deepinfra.cache !== undefined && !(r.deepinfra.cache > 0 && r.deepinfra.cache <= r.deepinfra.input));
+  push({ label: 'v23 DeepInfra cached price is a share of input, never above it', path: '/api/prices', status: pr.status, ct: 'application/json', ok: badCache.length === 0, notes: badCache.length ? `rows with a bad cache: ${badCache.map((r) => `${r.slug} ${JSON.stringify(r.deepinfra)}`).join(', ')}` : 'every deepinfra.cache is 0 < cache <= input (gemini 0.8 of 4)' });
   const vn = await get('/venues', { accept: 'text/html' });
   const okV = vn.status === 200 && vn.text.includes('id="deepinfra"') && vn.text.includes('Cheapest on DeepInfra') && vn.text.includes('api.deepinfra.com/models/list') && vn.text.includes('cents_per_input_token') && !/NaN|undefined/.test(vn.text);
   push({ label: 'v23 /venues has a DeepInfra section', path: '/venues', status: vn.status, ct: 'text/html', ok: okV, notes: okV ? 'section + cheapest table + units note' : 'MISSING DeepInfra section or NaN/undefined on the page' });
@@ -349,8 +355,9 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const gm = await postMcp({ jsonrpc: '2.0', id: 41, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
   let gp = null;
   try { gp = JSON.parse(JSON.parse(gm.text).result.content[0].text); } catch { gp = null; }
-  const okG = gm.status === 200 && gp?.model?.deepinfra?.input === 4 && gp?.model?.deepinfra?.output === 20 && !!gp?.sources?.deepinfra && typeof gp?.answer === 'string';
-  push({ label: 'v23 MCP get_model_price includes deepinfra', path: '/mcp', status: gm.status, ct: 'json', ok: okG, notes: okG ? `deepinfra ${gp.model.deepinfra.input}/${gp.model.deepinfra.output} · answer: ${String(gp.answer).slice(0, 80)}` : `deepinfra=${JSON.stringify(gp?.model?.deepinfra)} answer=${String(gp?.answer ?? '').slice(0, 60)}` });
+  const okG = gm.status === 200 && gp?.model?.deepinfra?.input === 4 && gp?.model?.deepinfra?.output === 20
+    && gp?.model?.deepinfra?.cache === 0.8 && !!gp?.sources?.deepinfra && typeof gp?.answer === 'string';
+  push({ label: 'v23 MCP get_model_price includes deepinfra', path: '/mcp', status: gm.status, ct: 'json', ok: okG, notes: okG ? `deepinfra ${gp.model.deepinfra.input}/${gp.model.deepinfra.output} · cache ${gp.model.deepinfra.cache} · answer: ${String(gp.answer).slice(0, 80)}` : `deepinfra=${JSON.stringify(gp?.model?.deepinfra)} answer=${String(gp?.answer ?? '').slice(0, 60)}` });
   const cm = await postMcp({ jsonrpc: '2.0', id: 43, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 10 } } });
   let cp = null;
   try { cp = JSON.parse(JSON.parse(cm.text).result.content[0].text); } catch { cp = null; }
@@ -482,6 +489,80 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const prg = await g4('/prices', { accept: 'text/html' });
   const okPrg = prg.status === 200 && prg.text.includes('deepinfra') && prg.text.includes('empty, not zero') && !/NaN|undefined/.test(prg.text);
   push({ label: 'v23 failed DeepInfra: /prices banner names it', path: '/prices', status: prg.status, ct: 'text/html', ok: okPrg, notes: okPrg ? 'error banner names deepinfra, "empty, not zero"' : 'MISSING deepinfra error banner on /prices' });
+  stubFetch();
+}
+
+// ---------------- v24: the DeepInfra cached-input fix (rate is a multiplier; null/0/absurd -> null) ----------------
+{
+  const parse = (t) => { try { return JSON.parse(t); } catch { return null; } };
+  // a DeepInfra list with: a 0.2 rate on $4 input (-> $0.80 cached), a raw 300 value (absurd -> null),
+  // a 0 rate (-> null), and the live case deepseek-v3-2 $0.26 input rate 0.2 (-> $0.052 cached)
+  const DI24 = [
+    { model_name: 'google/gemini-4-carbon', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: 0.2 }, max_tokens: 1000000, private: 0 },
+    { model_name: 'z-ai/glm-5.3', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000175, cents_per_output_token: 0.00055, rate_per_input_token_cached: 300 }, max_tokens: 128000, private: 0 },
+    { model_name: 'openai/gpt-6-astra', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.001, cents_per_output_token: 0.005, rate_per_input_token_cached: 0 }, max_tokens: 128000, private: 0 },
+    { model_name: 'deepseek-ai/DeepSeek-V3.2', type: 'text-generation', pricing: { type: 'tokens', cents_per_input_token: 0.000026, cents_per_output_token: 0.000038, rate_per_input_token_cached: 0.2 }, max_tokens: 160000, private: 0 },
+  ];
+  const V24 = { data: [...VENICE.data, { id: 'deepseek-v3-2', type: 'text', model_spec: { name: 'DeepSeek V3.2', pricing: { input: { usd: 0.26 }, output: { usd: 0.38 }, cache_input: { usd: 0.13 } } } }] };
+  stubFetch({ venice: V24, deepinfra: DI24 });
+  const w = (await import('../worker/index.js?verify=v24-deepinfra-cache')).default;
+  const env5 = { DB: fakeD1() };
+  const g5 = async (path, headers = {}) => {
+    const res = await w.fetch(new Request('https://app-runway.example' + path, { headers }), env5, ctx);
+    return { status: res.status, ct: res.headers.get('content-type') ?? '', text: await res.text() };
+  };
+  const pr = await g5('/api/prices');
+  const pj = parse(pr.text);
+  const row = (slug) => (pj?.rows ?? []).find((r) => r.slug === slug);
+  const ds = row('deepseek-v3-2');
+  const gem = row('gemini-4-carbon');
+  const glm = row('z-ai-glm-5-3');
+  const astra = row('openai-gpt-6-astra');
+  const okP = pr.status === 200
+    && ds?.deepinfra?.input === 0.26 && ds?.deepinfra?.cache === 0.052
+    && gem?.deepinfra?.cache === 0.8
+    && glm?.deepinfra?.cache === null && glm?.deepinfra?.input === 1.75
+    && astra?.deepinfra?.cache === null
+    && /RATE MULTIPLIER/.test(String(pj?.source?.deepinfra?.note ?? ''))
+    && /above 1/.test(String(pj?.source?.deepinfra?.note ?? ''))
+    && (pj?.rows ?? []).every((r) => !r?.deepinfra || r.deepinfra.cache === null || (r.deepinfra.cache > 0 && r.deepinfra.cache <= r.deepinfra.input));
+  push({ label: 'v24 DeepInfra cache = input x rate (null if absurd)', path: '/api/prices', status: pr.status, ct: 'application/json', ok: okP, notes: okP ? 'deepseek-v3-2 0.052 · gemini 0.8 · glm (rate 300) null · astra (rate 0) null · note says multiplier' : `ds=${JSON.stringify(ds?.deepinfra)} gem=${JSON.stringify(gem?.deepinfra)} glm=${JSON.stringify(glm?.deepinfra)} astra=${JSON.stringify(astra?.deepinfra)}` });
+  const md = await g5('/api/model?slug=deepseek-v3-2');
+  const mj = parse(md.text);
+  const okM = md.status === 200 && mj?.model?.deepinfra?.cache === 0.052 && !/5000/.test(md.text);
+  push({ label: 'v24 /api/model cache 0.052, never 5000', path: '/api/model', status: md.status, ct: 'application/json', ok: okM, notes: okM ? 'model.deepinfra.cache 0.052' : `model.deepinfra=${JSON.stringify(mj?.model?.deepinfra)}` });
+  const pg = await g5('/model/deepseek-v3-2', { accept: 'text/html' });
+  const okPg = pg.status === 200 && pg.text.includes('cached input $0.052') && !pg.text.includes('cached input $5000') && !/NaN|undefined/.test(pg.text);
+  push({ label: 'v24 /model page prints cached input $0.052', path: '/model/deepseek-v3-2', status: pg.status, ct: 'text/html', ok: okPg, notes: okPg ? 'cached input $0.052 on the DeepInfra row' : 'MISSING cached input $0.052 on /model/deepseek-v3-2' });
+  const pg2 = await g5('/model/z-ai-glm-5-3', { accept: 'text/html' });
+  const okPg2 = pg2.status === 200 && !pg2.text.includes('cached input') && !/NaN|undefined/.test(pg2.text);
+  push({ label: 'v24 /model prints no cache for an absurd rate', path: '/model/z-ai-glm-5-3', status: pg2.status, ct: 'text/html', ok: okPg2, notes: okPg2 ? 'no cached input note (null, never a 0 or a raw rate)' : 'FOUND a cached input note on a null cache' });
+  // MCP get_model_price
+  const mcpRes = await w.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'deepseek-v3-2' } } }) }), env5, ctx);
+  const mcpText = await mcpRes.text();
+  let gp = null;
+  try { gp = JSON.parse(JSON.parse(mcpText).result.content[0].text); } catch { /* ignore */ }
+  const okMcp = mcpRes.status === 200 && gp?.model?.deepinfra?.cache === 0.052 && !/5000/.test(mcpText);
+  push({ label: 'v24 MCP get_model_price cache = input x rate', path: '/mcp', status: mcpRes.status, ct: 'json', ok: okMcp, notes: okMcp ? 'model.deepinfra.cache 0.052 (deepseek-v3-2)' : `deepinfra=${JSON.stringify(gp?.model?.deepinfra)}` });
+  // CSV
+  const csv = await g5('/api/prices.csv');
+  const lines = csv.text.trim().split('\n');
+  const head = lines[0].split(',');
+  const ci = head.indexOf('deepinfra_cache');
+  const rowFor = (slug) => (lines.find((l) => l.startsWith(slug + ',')) ?? '').split(',');
+  const okCsv = csv.status === 200 && ci >= 0 && Number(rowFor('deepseek-v3-2')[ci]) === 0.052 && rowFor('z-ai-glm-5-3')[ci] === '' && Number(rowFor('gemini-4-carbon')[ci]) === 0.8;
+  push({ label: 'v24 CSV deepinfra_cache corrected, empty on absurd', path: '/api/prices.csv', status: csv.status, ct: 'text/csv', ok: okCsv, notes: okCsv ? 'deepseek-v3-2 0.052 · gemini 0.8 · glm empty' : `head has deepinfra_cache=${ci >= 0} ds=${rowFor('deepseek-v3-2')[ci]} glm=${rowFor('z-ai-glm-5-3')[ci]}` });
+  // the venue page and the docs say the rate is a multiplier and null above 1
+  const vn = await g5('/venues', { accept: 'text/html' });
+  const okVn = vn.status === 200 && vn.text.includes('RATE MULTIPLIER') && vn.text.includes('above 1') && !/NaN|undefined/.test(vn.text);
+  push({ label: 'v24 /venues note says multiplier, null above 1', path: '/venues', status: vn.status, ct: 'text/html', ok: okVn, notes: okVn ? 'units note updated' : 'MISSING the updated DeepInfra note on /venues' });
+  const ab = await g5('/about', { accept: 'text/html' });
+  const okAb = ab.status === 200 && ab.text.includes('RATE MULTIPLIER') && ab.text.includes('above 1');
+  push({ label: 'v24 /about note says multiplier, null above 1', path: '/about', status: ab.status, ct: 'text/html', ok: okAb, notes: okAb ? 'source row updated' : 'MISSING the updated DeepInfra note on /about' });
+  const ap = await g5('/api/deepinfra');
+  const apj = parse(ap.text);
+  const okAp = ap.status === 200 && /above 1/.test(String(apj?.note ?? '')) && /multiplier/i.test(String(apj?.note ?? ''));
+  push({ label: 'v24 /api/deepinfra note says multiplier, null above 1', path: '/api/deepinfra', status: ap.status, ct: 'application/json', ok: okAp, notes: okAp ? 'note updated' : `note=${String(apj?.note ?? '').slice(0, 120)}` });
   stubFetch();
 }
 

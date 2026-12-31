@@ -61,10 +61,11 @@ export const DEEPINFRA = [
   { model_name: 'meta-llama/Llama-4-Secret-Private', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0001, cents_per_output_token: 0.0002, rate_per_input_token_cached: null }, max_tokens: 8192, private: 1 },
   { model_name: 'BAAI/bge-base-en-v1.5', type: 'embeddings', tags: ['embeddings'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0 }, max_tokens: 512, private: 0 },
   { model_name: 'Qwen/Qwen3-Null-Out', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0000834, cents_per_output_token: null, rate_per_input_token_cached: null }, max_tokens: 32768, private: 0 },
-  { model_name: 'Qwen/Qwen2.5-7B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0.00001 }, max_tokens: 32768, private: 0, deprecated: 1763168602, replaced_by: 'Qwen/Qwen3-30B-A3B' },
+  { model_name: 'Qwen/Qwen2.5-7B-Instruct', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.00005, cents_per_output_token: 0.0001, rate_per_input_token_cached: 0.2 }, max_tokens: 32768, private: 0, deprecated: 1763168602, replaced_by: 'Qwen/Qwen3-30B-A3B' },
   { model_name: 'black-forest-labs/FLUX-1-schnell', type: 'image-generation', tags: ['image'], pricing: { type: 'image', cents_per_input_token: 0.01, cents_per_output_token: 0 }, private: 0 },
   // a model the other venues also list, so the cross-venue match + cheapest can be checked
-  { model_name: 'google/gemini-4-carbon', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: null }, max_tokens: 1000000, private: 0 },
+  // rate_per_input_token_cached is a RATE MULTIPLIER on the input price: 0.2 on a $4 input = $0.8 cached
+  { model_name: 'google/gemini-4-carbon', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: 0.2 }, max_tokens: 1000000, private: 0 },
 ];
 export const ANTSEED_SUMMARY = {
   data: { active_users: { sellers: 108 }, windows: { '24h': { buyers: 444, settled_usd: '12323.80' }, '7d': { settled_usd: '156701.72' } }, lifetime: { settles: 1327158 } },

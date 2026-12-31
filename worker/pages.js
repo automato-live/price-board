@@ -313,7 +313,7 @@ ${winTable('openrouter')}
   const di = board.deepinfra ?? {};
   const diSec = `<section class="panel" id="deepinfra">
 <h2 style="margin-top:0">${pill('deepinfra')} DeepInfra</h2>
-<p class="sub">DeepInfra's public model list, <span class="mono">api.deepinfra.com/models/list</span>: <span class="mono">pricing.cents_per_input_token</span> and <span class="mono">cents_per_output_token</span> are in cents per token, so USD per 1M tokens = cents × 10000 (7e-6 → $0.07/M in). Kept only: <span class="mono">type: "text-generation"</span>, <span class="mono">pricing.type: "tokens"</span>, <span class="mono">private: 0</span>, and a finite input price with an output price above 0. Private models, embeddings and non-token prices are skipped, never 0.</p>
+<p class="sub">DeepInfra's public model list, <span class="mono">api.deepinfra.com/models/list</span>: <span class="mono">pricing.cents_per_input_token</span> and <span class="mono">cents_per_output_token</span> are in cents per token, so USD per 1M tokens = cents × 10000 (7e-6 → $0.07/M in). <span class="mono">rate_per_input_token_cached</span> is a RATE MULTIPLIER on the input price (0.2 = 20% of input), so the cached-input price in USD per 1M is cents × 10000 × rate (null when the rate is null, 0 or above 1, never 0; a cached price is never above the input price). Kept only: <span class="mono">type: "text-generation"</span>, <span class="mono">pricing.type: "tokens"</span>, <span class="mono">private: 0</span>, and a finite input price with an output price above 0. Private models, embeddings and non-token prices are skipped, never 0.</p>
 ${di.ok === false || errs.deepinfra ? `<p><span class="pill bad">unavailable</span> <span class="tiny muted">${esc(String(errs.deepinfra ?? di.error ?? 'api.deepinfra.com did not answer').slice(0, 140))} — the DeepInfra column is empty, not zero.</span></p>` : `<p class="tiny muted">Model list read at ${esc(when(di.fetched_at))} UTC.</p>`}
 <div class="tiles cols-3">
 ${tile('Priced models', di.ok === false || errs.deepinfra ? 'unavailable' : fmtNum(counts.deepinfra_priced), 'text-generation, public, priced per token')}
@@ -322,7 +322,7 @@ ${tile('Cheapest on', wins && wins.total ? fmtNum(wins.deepinfra ?? 0) : '—', 
 </div>
 <h3>Cheapest on DeepInfra</h3>
 ${winTable('deepinfra')}
-<p class="tiny muted">DeepInfra rows carry a <span class="mono">deepinfra</span> block on every row of <a href="/api/prices">/api/prices</a> (<span class="mono">deepinfra != null</span>) and the cached input price when <span class="mono">rate_per_input_token_cached</span> is listed.</p>
+<p class="tiny muted">DeepInfra rows carry a <span class="mono">deepinfra</span> block on every row of <a href="/api/prices">/api/prices</a> (<span class="mono">deepinfra != null</span>) and its <span class="mono">cache</span> price when <span class="mono">rate_per_input_token_cached</span> is listed above 0: the rate is a multiplier on the input price (0.2 = 20% of input), so the cached price is input × rate, never above the input price, and null (never 0) when the rate is null, 0 or above 1.</p>
 </section>`;
 
   const asSec = `<section class="panel" id="antseed">

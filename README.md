@@ -1,4 +1,38 @@
-# price-board v23 — DeepInfra is a fifth venue (its public list price per model: board rows, the daily snapshot as `d`, the day diff, /venues, /prices, /api/prices.csv, /api/stats, the MCP tools and the daily brief; a failed or empty read is unavailable — every count null, never 0), plus `spot_note`: the plain-words definition of a `spot: true` flag, carried on every JSON payload that can show one (the brief, `/api/changes`, `/api/movers`, `/api/prices`, `/api/model`, `/api/cheapest`, `/api/gaps`, `/api/alerts`, `/api/stats`, `/api/board`, `/api/watchlist`, the MCP `price_changes` / `get_model_price` / `cheapest_models` results, the brief card, the `/changes` page and the landing brief panel), plus the brief's `definitions` block; v20's last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v24 — DeepInfra cached-input fix: `rate_per_input_token_cached` is a RATE MULTIPLIER on the input price (0.2 = 20% of input), so cached input = input × rate, null when the rate is null, 0 or above 1 (never 0, never a price above input); v23's raw-rate prices (deepseek-v3-2 `cache: 5000`) are gone from the model page, /api/model, MCP get_model_price, /api/prices.csv and every table. Everything in v23 stands: DeepInfra is a fifth venue (its public list price per model: board rows, the daily snapshot as `d`, the day diff, /venues, /prices, /api/prices.csv, /api/stats, the MCP tools and the daily brief; a failed or empty read is unavailable — every count null, never 0), plus `spot_note`: the plain-words definition of a `spot: true` flag, carried on every JSON payload that can show one (the brief, `/api/changes`, `/api/movers`, `/api/prices`, `/api/model`, `/api/cheapest`, `/api/gaps`, `/api/alerts`, `/api/stats`, `/api/board`, `/api/watchlist`, the MCP `price_changes` / `get_model_price` / `cheapest_models` results, the brief card, the `/changes` page and the landing brief panel), plus the brief's `definitions` block; v20's last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+
+## What's new in v24 — the DeepInfra cached-input fix (a rate multiplier, not a price)
+
+DeepInfra's `pricing.rate_per_input_token_cached` is a **rate multiplier on the input price**, not a
+USD price: 0.2 means a cached input token costs 20% of the fresh input price (the live list carries
+0.2, 0.3, 0.5 on the models that list a rate). v23 stored the raw value, so `/api/model` for
+deepseek-v3-2 published `cache: 5000` where the input is $0.26. v24 fixes the parse and every
+surface that shows it.
+
+- **The rule (`deepinfraCacheUsd(cIn, rate)` in `worker/lib.js`)**: cached USD per 1M =
+  `cents_per_input_token × 10000 × rate`. **null** when the rate is null, missing, 0, negative,
+  non-finite or absurd (> 1 — a cached token is never dearer than a fresh one, and a raw value
+  misread as a rate never becomes a price), never 0, and never a price above the input price. A
+  $0 input has no cached price to state: null.
+- **What is fixed**: `/api/prices` (row `deepinfra.cache`), `/api/model` and `/model/<slug>`
+  ("cached input $0.052" on the DeepInfra row), MCP `get_model_price` (`model.deepinfra.cache`) and
+  `cheapest_models`, `/api/prices.csv` (`deepinfra_cache`), `/api/cheapest`, the board rows and
+  the snapshot/brief paths that carry a `deepinfra` block. Worked example, the live case:
+  deepseek-v3-2 input $0.26, rate 0.2 → cache $0.052; gemini-4-carbon input $4, rate 0.2 → $0.80.
+- **Source notes updated**: `/api/prices` `source.deepinfra.note`, `/api/deepinfra.note`,
+  `deepinfra.note` on the board payload, `/venues`, `/about`, `/api-docs`, `/llms.txt` and the
+  README all say "rate multiplier on the input price … null when the rate is null, 0 or above 1".
+- **No DeepInfra cached price above its input price** is a route check: every row's
+  `deepinfra.cache` is `0 < cache <= input` or null.
+
+Tests: `test/lib.test.mjs` (the multiplier cases: 0.2 → 20%, null / missing / 0 / negative / junk
+rate → null, rate 1 → input, rate > 1 → null, $0 input → null, the live deepseek-v3-2 case,
+`deepinfraCacheUsd` directly), `test/worker.test.mjs` (one v24 test: `/api/prices`, `/api/model`,
+`/model/<slug>` printing `cached input $0.052`, MCP `get_model_price` + `cheapest_models`, the CSV
+`deepinfra_cache` column, and the null cases for a 0, null and 300 rate) and `test/verify-routes.mjs`
+(9 v24 route checks: the corrected prices on `/api/prices`, `/api/model`, `/model/deepseek-v3-2`,
+`/model/z-ai-glm-5-3` with no cached note, MCP, CSV, and the updated notes on `/venues`, `/about`
+and `/api/deepinfra`). `npm test` (335 tests), `npm run verify` (130 checks), `npm run sim` (35 checks)
+and `npm run smoke` pass.
 
 ## What's new in v23 — DeepInfra as a fifth venue (public list price per model)
 
@@ -6,8 +40,16 @@ DeepInfra's public model list (`https://api.deepinfra.com/models/list`, a keyles
 read with the other sources and joined to the board on the same normalized model key.
 
 - **Units**: `pricing.cents_per_input_token` and `cents_per_output_token` are CENTS per token, so
-  USD per 1M tokens = cents × 10000 (7e-6 → $0.07/M in). `rate_per_input_token_cached` (when above
-  0) is the cached input price.
+  USD per 1M tokens = cents × 10000 (7e-6 → $0.07/M in). **`rate_per_input_token_cached` is a RATE
+  MULTIPLIER on the input price, not cents per token** (0.2 = 20% of input; verified on the live
+  list: GLM-4.6 `cents_per_input_token` 0.00005 → $0.50/M with rate 0.2 → $0.10/M cached, and
+  `rate_per_service_tier_flex` 0.8 is likewise a multiplier). So the cached-input price in USD per
+  1M is `cents_per_input_token × 10000 × rate` (`deepinfraCacheUsd()`), and **null** when the rate is
+  null, 0, negative, non-finite or absurd (> 1: a cached token is never dearer than a fresh one) —
+  never 0, never a price above the input price, and never a raw rate × 10000. (v23's first cut multiplied the rate by
+  10000 and published `"cache": 5000` for a 0.2 rate on deepseek-v3-2 and google-gemma-4-31b-it;
+  the live case is now a test: deepseek-v3-2 input $0.26, rate 0.2 → cache $0.052.) The model page
+  prints `cached input $X` on the DeepInfra row when the list carries one.
 - **Kept only**: `type: "text-generation"`, `pricing.type: "tokens"`, `private: 0`, a finite input
   price and an output price above 0. Private models, embeddings, image models and non-token prices
   are skipped — never priced as 0. A model DeepInfra lists that no other venue lists is not a board

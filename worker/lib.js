@@ -12,6 +12,8 @@
 //   DeepInfra  GET https://api.deepinfra.com/models/list  (JSON array; pricing is in CENTS per token)
 //              [].{model_name,type,pricing:{type,cents_per_input_token,cents_per_output_token,
 //              rate_per_input_token_cached},max_tokens,private}  -> USD per 1M tokens = cents x 10000
+//              (cached USD per 1M = cents x 10000 x rate_per_input_token_cached: the rate is a
+//              MULTIPLIER on the input price, 0.2 = 20% of input, never cents per token)
 //              (type "text-generation", pricing.type "tokens", private 0, finite in and out cents > 0 only)
 //   DIEM       Base ERC-20 0xF4d97F2da56e8c3098f3a8D538DB630A2606a024
 //              totalSupply() 0x18160ddd, totalStaked() 0x817b1cd2   (supply/staked counts only)
@@ -330,9 +332,28 @@ export function parseOpenRouter(json) {
  *      "rate_per_input_token_cached":null},"max_tokens":262144,"private":0,...}
  *  Prices are in CENTS per token, so USD per 1 million tokens = cents x 1e6 / 100 = cents x 10000
  *  (7e-6 -> $0.07/M in; 0.0000834 -> $0.834/M in).
+ *  rate_per_input_token_cached is a RATE MULTIPLIER on the input price, NOT cents per token
+ *  (0.2 = 20% of the input price; verified on the live list: GLM-4.6 cents_per_input_token
+ *  0.00005 -> $0.50/M with rate 0.2 -> $0.10/M cached; rate_per_service_tier_flex 0.8 is likewise
+ *  a multiplier). cached USD per 1M = cents_per_input_token x 10000 x rate. A null, 0, negative,
+ *  non-finite or absurd (> 1) rate means no cached price (null, never 0): a cached price is never
+ *  above the fresh input price, and a raw value misread as a rate never becomes a price.
  *  Kept only: type === "text-generation", pricing.type === "tokens", private === 0, and a finite
  *  cents_per_input_token with cents_per_output_token > 0. Private (private !== 0) rows, embeddings
  *  and other types, non-token pricing and a null or non-positive token price are skipped, never 0. */
+export function deepinfraCacheUsd(cIn, rateRaw) {
+  const cents = num(cIn);
+  const rate = num(rateRaw);
+  if (cents === null || !(cents > 0)) return null; // a $0 input has no cached price to state
+  if (rate === null || !(rate > 0)) return null; // null / 0 / negative / non-finite rate: not listed
+  if (!(rate <= 1)) return null; // an absurd rate (> 1, or a raw value misread as a rate): not a cached price
+  const inputUsd = cents * 10000;
+  const raw = inputUsd * rate;
+  if (!Number.isFinite(raw) || raw <= 0) return null;
+  const cache = round(raw, 6);
+  return cache !== null && cache > 0 ? cache : null;
+}
+
 export function parseDeepInfra(raw) {
   const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.data) ? raw.data : []);
   const out = [];
@@ -352,7 +373,7 @@ export function parseDeepInfra(raw) {
     const input = round(cIn * 10000, 6);
     const output = round(cOut * 10000, 6);
     const cCache = num(p.rate_per_input_token_cached);
-    const cache = cCache !== null && cCache > 0 ? round(cCache * 10000, 6) : null;
+    const cache = deepinfraCacheUsd(cIn, cCache);
     const { slug, variant } = normalizeId(id);
     if (!slug) continue;
     out.push({
@@ -1575,7 +1596,9 @@ export function modelPageHtml(row, history, { fetchedAt, blendBasis = BLEND_BASI
     srcRow('Venice', 'v', row.venice),
     srcRow('OpenRouter', 'o', row.openrouter),
     row.antseed && row.antseed.paid !== false ? srcRow('AntSeed', 'a', row.antseed, ` <span class="tiny muted">${xesc(row.antseed.seller)} · ${xesc(row.antseed.sellers)} seller${row.antseed.sellers === 1 ? '' : 's'}</span>`) : '',
-    row.deepinfra ? srcRow('DeepInfra', 'd', row.deepinfra, ' <span class="tiny muted">public list, USD per 1M</span>') : '',
+    // v23 fix: the DeepInfra cached-input price is a share of the input price (rate multiplier),
+    // shown on the model page only when the list carries one, never as a raw rate
+    row.deepinfra ? srcRow('DeepInfra', 'd', row.deepinfra, ` <span class="tiny muted">public list, USD per 1M${row.deepinfra.cache != null && Number.isFinite(row.deepinfra.cache) && row.deepinfra.cache > 0 && row.deepinfra.cache <= row.deepinfra.input ? ` · cached input ${xesc(pfmt(row.deepinfra.cache))}` : ''}</span>`) : '',
     s && s.reference ? srcRow('Surplus reference (Venice)', 's', s.reference, ' <span class="tiny muted">from /v1/prices</span>') : '',
     s && s.lowest ? srcRow(`Surplus lowest (${s.lowest.provider})`, 's', s.lowest) : '',
     s && s.spot ? srcRow('Surplus spot ask', 's', s.spot, ` <span class="tiny muted">${xesc(s.spot.sellers_this_model ?? '—')} sellers on this model${s.spot.live_discount_pct != null ? ` · live discount ${xesc(round(s.spot.live_discount_pct, 1))}%` : ''}</span>`) : '',
@@ -1854,7 +1877,7 @@ Ids are normalized: strip the vendor prefix (before the last '/'), lowercase, sp
 - Venice: https://api.venice.ai/api/v1/models (model_spec.pricing.{input,output,cache_input}.usd, already per 1M)
 - OpenRouter: https://openrouter.ai/api/v1/models (pricing.{prompt,completion,input_cache_read} per token x 1e6; input_cache_read is the cached-input price)
 - AntSeed: https://antseedstats.com/api/v1/prices?trusted=true (CC BY 4.0, antseedstats.com), /api/v1/network/summary (sellers, buyers, settled volume, settles, tokens; counts and volume only, no token price) and /api/v1/sellers (top sellers by settled revenue); trusted, live listings only, cheapest paid listing per model. A seller's revenue is what buyers paid it, not a count of outside buyers.
-- DeepInfra: https://api.deepinfra.com/models/list (JSON array; pricing is in CENTS per token, so USD per 1M tokens = cents x 10000). Kept only: type "text-generation", pricing.type "tokens", private 0, a finite cents_per_input_token and cents_per_output_token > 0; a private model, an embedding or other type, a non-token price and a null/non-positive token price are skipped, never 0. rate_per_input_token_cached (when > 0) is the cached-input price. Model id is model_name, matched on the same normalized key as every other venue.
+- DeepInfra: https://api.deepinfra.com/models/list (JSON array; pricing is in CENTS per token, so USD per 1M tokens = cents x 10000). Kept only: type "text-generation", pricing.type "tokens", private 0, a finite cents_per_input_token and cents_per_output_token > 0; a private model, an embedding or other type, a non-token price and a null/non-positive token price are skipped, never 0. rate_per_input_token_cached is a RATE MULTIPLIER on the input price, not cents per token (0.2 = 20% of input), so the cached-input price in USD per 1M = cents x 10000 x rate, null (never 0) when the rate is null, 0 or above 1 (a cached price is never above the input price). Model id is model_name, matched on the same normalized key as every other venue.
 - Surplus Intelligence: https://api.surplusintelligence.ai/v1/prices (reference matrix, USD/1M; provider "venice" is the reference price) and https://api.surplusintelligence.ai/api/markets (live spot best ask, micro-USD/1M)
 - DIEM: Base eth_call on 0xF4d97F2da56e8c3098f3a8D538DB630A2606a024, 0x18160ddd (totalSupply) and 0x817b1cd2 (totalStaked)
 
