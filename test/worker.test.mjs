@@ -1329,7 +1329,7 @@ await test('v6: /sitemap.xml lists home, /stats, /llms.txt and every /m/<slug>, 
     assert.ok(text.includes(`<loc>https://app-price-board.example/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
   }
   const locs = text.match(/<loc>([^<]+)<\/loc>/g) || [];
-  assert.equal(locs.length, 19 + slugs.length, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about), /leaderboard (v30), /index (v31), /finding (v33), /history (v38) and one entry per model row');
+  assert.equal(locs.length, 20 + slugs.length, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about), /leaderboard (v30), /index (v31), /finding (v33), /history (v38), /spread (v40) and one entry per model row');
   assert.ok(text.includes('<loc>https://app-price-board.example/.well-known/mcp.json</loc>'), 'sitemap lists the MCP server card');
   assert.equal(new Set(locs).size, locs.length, 'no duplicate loc');
   assert.equal((text.match(new RegExp(`<lastmod>${today}</lastmod>`, 'g')) || []).length, locs.length, 'every url lastmod today');
@@ -2057,7 +2057,7 @@ await test('v13: the charts do not change /mcp, /calculator or /api/usage', asyn
   // /mcp GET still describes the 5 tools
   const mcp = await call(worker, env, '/mcp');
   assert.equal(mcp.res.status, 200);
-  assert.equal(mcp.body.tools.length, 10);
+  assert.equal(mcp.body.tools.length, 11);
   // /calculator still answers 200 with its script
   const calc = await call(worker, env, '/calculator');
   assert.equal(calc.res.status, 200);

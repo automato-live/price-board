@@ -17,7 +17,7 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '39.0.0';
+export const BOARD_VERSION = '40.0.0';
 
 /** v29: the one-line description shared by the AI Catalog entry and the v1 server card. */
 export const BOARD_CATALOG_DESCRIPTION =
@@ -49,9 +49,10 @@ export const RPC_INTERNAL_ERROR = -32603;
 export const MCP_INSTRUCTIONS =
   'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
-/** The tools an MCP client sees at tools/list. 10 tools (v30 added venue_leaderboard, v31 added
+/** The tools an MCP client sees at tools/list. 11 tools (v30 added venue_leaderboard, v31 added
  *  inference_index, v33 added daily_finding, v35 added cost_to_run, v37 documents its tokens_in /
- *  tokens_out / days arguments, v38 added price_history), each with a JSON Schema inputSchema. */
+ *  tokens_out / days arguments, v38 added price_history, v40 added venue_spread), each with a JSON
+ *  Schema inputSchema. */
 export const MCP_TOOLS = [
   {
     name: 'get_model_price',
@@ -174,6 +175,23 @@ export const MCP_TOOLS = [
         days: { type: 'number', default: 30, description: 'the window in STORED day snapshots (default 30, clamped to 7..90)' },
       },
       required: ['model'],
+    },
+  },
+  {
+    name: 'venue_spread',
+    description:
+      "v40: the venue spread — for each pair of venues, across the models both quote in one STORED day snapshot (the same rows GET /api/prices?snapshot=<day> serves; no fresh upstream read, no snapshot write): which venue costs less model by model, by how much, and how that moved against the previous stored day. Arguments: pair or pairs (e.g. \"venice:openrouter\" or \"venice:openrouter,venice:surplus\"; default every pair of the scope's venues present on the snapshot), basis = input | output | blend (default blend = 3 x input + 1 x output), scope = posted_list (default: Venice, OpenRouter, DeepInfra, Surplus ONLY — AntSeed is one seller's ask, never a posted list price, so its pairs come back in ask_included labelled kind \"ask\") | with_asks (all five, AntSeed pairs labelled ask), snapshot = YYYY-MM-DD or read_at = ISO to pin a stored snapshot (default the latest stored day), min_venues = 1..50 (default 2: the fewest shared models a pair needs to be reported; a pair below it is listed in pairs_skipped with a reason). Per pair (canonical a:b): n_models (models both venues quote), cheaper_a, cheaper_b, ties (exact equal prices on the basis), cheaper_a_pct, cheaper_b_pct, ties_pct, median_gap_pct, mean_gap_pct, top_gaps (up to 5 named models with the largest |gap|: slug, model_url, a_usd_per_1m, b_usd_per_1m, gap_pct, cheaper, cheaper_venue), change_vs_previous_day {previous_day, previous_read_at, overlap_models, models_only_today, models_only_previous, current, previous, delta, reason?} — the both-days rule: only models compared for this pair on BOTH stored days count, so a venue or model recorded on one day only never shows as a change; null with a reason when there is no previous stored day or no overlap, never a fake 0. gap_pct = (b_price - a_price) / a_price * 100 on the chosen basis (positive = b costs more, so a is cheaper). Top level: params, basis {id, label, blend_rule, gap_definition}, scope, pricing_rule, snapshot {day, read_at, snapshot_url}, coverage {snapshot_day, read_at, stored_days, previous_stored_day, priced_rows_in_snapshot, free_rows_excluded, venues {<venue>: {models_in_snapshot, kind}}}, pairs[], pairs_skipped[], ask_included {scope, note, pairs[], pairs_skipped[], reason?}, headline_pair, headline (<280 chars, voice-safe), reason, source, note. A missing price is null, never $0; a bad argument, a day not stored or no stored snapshot is an honest tool error (400/404/503 on the HTTP route) — never zeros. Same JSON as GET /api/spread.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pair: { type: 'string', description: 'one venue pair to compare, e.g. "venice:openrouter" (venues: venice, openrouter, deepinfra, surplus, antseed)' },
+        pairs: { type: 'string', description: 'a comma list of venue pairs, e.g. "venice:openrouter,venice:surplus" (default every pair present on the snapshot; at most 10)' },
+        basis: { type: 'string', enum: ['input', 'output', 'blend'], default: 'blend', description: 'which price to compare: input, output, or blend = 3 x input + 1 x output (default)' },
+        scope: { type: 'string', enum: ['posted_list', 'with_asks'], default: 'posted_list', description: 'posted_list (default): posted list prices only, AntSeed in ask_included; with_asks: all five venues, AntSeed pairs labelled ask' },
+        snapshot: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'a stored UTC day YYYY-MM-DD to pin; default the latest stored day' },
+        read_at: { type: 'string', description: 'pin the stored snapshot by its ISO read time instead of its day' },
+        min_venues: { type: 'number', minimum: 1, maximum: 50, default: 2, description: 'the fewest shared models a venue pair needs to be reported (default 2)' },
+      },
     },
   },
 ];
@@ -909,6 +927,7 @@ const TOOL_ARGS_EXAMPLE = {
   daily_finding: {},
   cost_to_run: { model: 'gemini-4-carbon', calls_per_day: 100, cache_hit: 0.5, days: 30 },
   price_history: { model: 'gemini-4-carbon', days: 30 },
+  venue_spread: { pair: 'venice:openrouter', basis: 'blend', scope: 'posted_list' },
 };
 
 /** GET /mcp for a browser (Accept: text/html): the install page — how to put the board's prices

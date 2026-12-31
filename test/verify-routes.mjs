@@ -227,7 +227,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   push({ label: 'MCP POST initialize', path: '/mcp', status: init.status, ct: 'json', ok: init.status === 200 && initOk, notes: initOk ? 'serverInfo present' : 'NO serverInfo' });
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   let tools = []; try { tools = JSON.parse(list.text)?.result?.tools ?? []; } catch { /* noop */ }
-  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 10, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
+  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 11, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
   const argsFor = { inference_prices: { model: 'gemini-4-carbon' }, price_changes: {}, diem_stats: {}, list_models: {}, price_gap: {} };
   let id = 3;
   for (const t of tools) {
@@ -966,6 +966,49 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const dt39 = await docs39.text(); const lt39 = await llms39.text();
   const okD39 = docs39.status === 200 && dt39.includes('tie_added') && dt39.includes('rows_both_days') && dt39.includes('no_both_day_venue_cheapest_move') && llms39.status === 200 && lt39.includes('tie_added') && lt39.includes('rows_both_days') && lt39.includes('no_both_day_venue_cheapest_move');
   push({ label: 'v39 /api-docs + /llms.txt name the both-days rule, reasons and coverage', path: '/api-docs', status: docs39.status, ct: 'text/html', ok: okD39, notes: okD39 ? 'docs + llms.txt updated' : 'MISSING v39 docs' });
+}
+
+// ---------------- v40: the venue spread — pairs from the stored snapshot, AntSeed in ask_included ----------------
+{
+  const db40 = fakeD1();
+  const env40 = { DB: db40 };
+  const row40 = (slug, v = null, o = null, a = null, d = null, p = null) => ({ k: slug.replace(/[^a-z0-9]/g, ''), s: slug, v, o, a, d, p, x: null, f: 0 });
+  const snap40 = (day, rows) => ({ day, fetched_at: `${day}T05:00:00.000Z`, rows });
+  const prev40 = snap40('2026-12-30', [
+    row40('deepseek-v4-flash-0731', [0.14, 0.28], [0.14, 0.28], [0.12, 0.24]),
+    row40('gpt-4o-mini', [0.15, 0.6], [0.15, 0.6], [0.1, 0.4]),
+  ]);
+  const cur40 = snap40('2026-12-31', [
+    row40('deepseek-v4-flash-0731', [0.14, 0.28], [0.14, 0.28], [0.12, 0.24], [0.098, 0.39], [0.098, 0.48]),
+    row40('gpt-4o-mini', [0.15, 0.6], [0.15, 0.6], [0.1, 0.4], [0.2, 0.8], [0.13, 0.52]),
+  ]);
+  for (const sn of [prev40, cur40]) db40.rows.set(sn.day, { day: sn.day, json: JSON.stringify(sn), created_at: sn.fetched_at });
+  const res40 = await worker.fetch(new Request('https://app-runway.example/api/spread?basis=input'), env40, ctx);
+  let b40 = null; try { b40 = JSON.parse(await res40.text()); } catch { /* noop */ }
+  const p40 = (k) => (b40?.pairs ?? []).find((p) => p.pair === k);
+  const ok40 = res40.status === 200 && Array.isArray(b40?.pairs) && b40.pairs.length === 6 && b40.pairs.every((p) => !p.pair.includes('antseed'))
+    && p40('venice:openrouter')?.n_models === 2 && p40('venice:openrouter')?.ties === 2 && p40('venice:openrouter')?.median_gap_pct === 0
+    && p40('openrouter:deepinfra')?.cheaper_a === 1 && p40('openrouter:deepinfra')?.cheaper_b === 1 && p40('openrouter:deepinfra')?.median_gap_pct === 1.7
+    && p40('venice:surplus')?.change_vs_previous_day?.overlap_models === 0 && typeof p40('venice:surplus')?.change_vs_previous_day?.reason === 'string'
+    && b40?.coverage?.venues?.surplus?.models_in_snapshot === 2 && b40?.source?.fresh_read === false && typeof b40?.headline === 'string'
+    && !!b40?.ask_included && Array.isArray(b40.ask_included.pairs);
+  push({ label: 'v40 /api/spread: pairs from the stored snapshot, AntSeed out of pairs[], both-days change', path: '/api/spread?basis=input', status: res40.status, ct: 'application/json', ok: ok40, notes: ok40 ? `${b40.pairs.length} pairs; headline pair ${b40.headline_pair?.pair}` : 'MISSING v40 spread fields' });
+  const pg40 = await worker.fetch(new Request('https://app-runway.example/spread?basis=input'), env40, ctx);
+  const pgt40 = await pg40.text();
+  const okPg40 = pg40.status === 200 && pgt40.includes('id="spread-table"') && pgt40.includes('id="spread-chart"') && pgt40.includes('<svg') && pgt40.includes('id="spread-data"') && pgt40.includes('id="spread-asks"');
+  push({ label: 'v40 GET /spread (chart, pair table, top gaps, ask section, JSON blob)', path: '/spread', status: pg40.status, ct: (pg40.headers.get('content-type') || '-'), ok: okPg40, notes: okPg40 ? `${pgt40.length}b` : 'MISSING the spread page sections' });
+  const card40 = await worker.fetch(new Request('https://app-runway.example/card/venue-spread.svg?basis=input'), env40, ctx);
+  const cardt40 = await card40.text();
+  const okCard40 = card40.status === 200 && (card40.headers.get('content-type') || '').includes('image/svg+xml') && cardt40.includes('Venue spread');
+  push({ label: 'v40 /card/venue-spread.svg (the headline pair drawn in code)', path: '/card/venue-spread.svg', status: card40.status, ct: (card40.headers.get('content-type') || '-'), ok: okCard40, notes: okCard40 ? `${cardt40.length}b` : 'MISSING the venue-spread card' });
+  const m40 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'venue_spread', arguments: { basis: 'input' } } }) }), env40, ctx);
+  let okM40 = false; let n40 = '';
+  try { const t = JSON.parse(JSON.parse(await m40.text()).result.content[0].text); okM40 = Array.isArray(t?.pairs) && t.pairs.length === 6 && t?.snapshot?.day === '2026-12-31' && !!t?.ask_included; n40 = okM40 ? `${t.pairs.length} pairs, day ${t.snapshot.day}` : ''; } catch { okM40 = false; }
+  push({ label: 'v40 MCP venue_spread', path: '/mcp', status: m40.status, ct: 'json', ok: okM40, notes: okM40 ? n40 : 'MCP tool failed or missing v40 fields' });
+  const docs40 = await get('/api-docs');
+  const llms40 = await get('/llms.txt');
+  const okD40 = docs40.status === 200 && docs40.text.includes('/api/spread') && docs40.text.includes('venue_spread') && docs40.text.includes('ask_included') && llms40.status === 200 && llms40.text.includes('/api/spread') && llms40.text.includes('venue_spread') && llms40.text.includes('ask_included');
+  push({ label: 'v40 /api-docs + /llms.txt name /api/spread, /spread, venue_spread and ask_included', path: '/api-docs', status: docs40.status, ct: docs40.ct, ok: okD40, notes: okD40 ? 'docs + llms.txt updated' : 'MISSING v40 docs' });
 }
 
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------

@@ -1,4 +1,124 @@
-# price-board v39 — the both-days rule for /api/finding: appearing venues, growing ties and disappearing competitors are never a price change
+# price-board v40 — the venue spread: which of two venues costs less, model by model, from the stored snapshots
+
+## What's new in v40
+
+**`GET /api/spread`** answers the question a builder asks right after "which venue is cheapest most
+often" (v30/v34's leaderboard): **for this pair of venues, across the models both quote, which one
+costs less, by how much, and did that move since yesterday?** It is computed ONLY from the stored
+day snapshots (D1 table `snapshots` — the same rows `GET /api/prices?snapshot=<day>` serves), never
+a fresh upstream read and never a snapshot write, so a checker re-reads the pinned snapshot and gets
+the same numbers. The page is `/spread`, the card is `/card/venue-spread.svg` · `.png`, and the MCP
+tool is `venue_spread` (11 tools now).
+
+### Arguments
+
+| arg | default | meaning |
+|---|---|---|
+| `snapshot=YYYY-MM-DD` / `read_at=<ISO>` | latest stored day | pin a stored snapshot (same semantics as `/api/prices`); a day not stored is 404 with `available` |
+| `basis=input\|output\|blend` | `blend` | `blend = 3 x input + 1 x output`, USD per 1M tokens (documented in `SPREAD_BLEND_RULE`); `input` / `output` compare that side alone |
+| `scope=posted_list\|with_asks` | `posted_list` | `posted_list`: Venice, OpenRouter, DeepInfra, Surplus ONLY — AntSeed is one seller's ask, never a posted list price, so its pairs are in `ask_included`; `with_asks`: all five, AntSeed pairs labelled `ask` |
+| `min_venues=1..50` | `2` | the fewest **shared models** a venue pair needs to be reported; a pair below it goes to `pairs_skipped` with a reason, never zeros |
+| `pairs=venice:openrouter,venice:surplus` (`pair=` alias) | every unordered pair of the scope's venues present on the snapshot | up to 10 pairs; a pair that includes AntSeed is refused (400) in the `posted_list` scope |
+
+### The pricing rule (one place: `venuePrices()` in `worker/basket-index.js`)
+
+Posted list prices: Venice `v`, OpenRouter `o`, DeepInfra `d`, Surplus `p` (`surplus.lowest`,
+falling back to `surplus.reference`). AntSeed `a` is **one seller's ask** (`kind: "ask"`), never a
+posted list price. The Surplus **live spot ask** (`x`) is never used. A free row (`f === 1`) is
+never priced. A venue quotes a model on a snapshot when it carries a finite positive price for
+**both** input and output; a model either venue of a pair does not quote is **not compared** — a
+missing price is `null`, never `$0`.
+
+### Per pair (canonical `a:b` in board venue order)
+
+- `n_models` — models both venues quote on the snapshot
+- `cheaper_a`, `cheaper_b`, `ties` (+ `_pct`) — exact integer micro-dollar comparison, ties counted
+- `median_gap_pct`, `mean_gap_pct` — `gap_pct = (b_price - a_price) / a_price * 100` on the basis:
+  **positive = the second venue (b) costs more, so a is cheaper** (1 decimal)
+- `top_gaps` — up to 5 named models with the largest `|gap|`: `slug, model_url, a_usd_per_1m,
+  b_usd_per_1m, gap_pct, cheaper, cheaper_venue`
+- `change_vs_previous_day` — the previous stored day (the stored day before the pinned one) using
+  the **v39 both-days rule**: only models compared for this pair on **both** stored days count
+  (`overlap_models`, `models_only_today`, `models_only_previous`, `current`, `previous`, `delta`).
+  A venue or model recorded on one day only never shows as a change; no previous day or no overlap
+  is `null` with a `reason` string, never a fake 0.
+- `kind_a`, `kind_b`, `includes_ask`, `scope`
+
+Pairs are sorted by `n_models` desc, then `|median_gap_pct|` desc, then board order; `headline_pair`
+is the first. `headline` is a voice-safe string under 280 characters (e.g. "OpenRouter costs less
+than Venice on 2 of 3 shared models; 1 tied; median gap 20% (Venice costs more at the median)…").
+
+### The payload
+
+`params`, `basis {id, label, blend_rule, gap_definition}`, `scope {id, venues, posted_list_venues,
+ask_venues, kind_by_venue, note}`, `pricing_rule` (the leaderboard rule plus `spread_pairs`,
+`spread_gap`, `spread_blend`, `spread_scope`, `spread_min_venues`, `spread_both_days`,
+`spread_headline`), `snapshot {day, read_at, snapshot_url}`, `coverage {snapshot_day, read_at,
+stored_days, stored_days_list, previous_stored_day, priced_rows_in_snapshot, free_rows_excluded,
+venues {<venue>: {models_in_snapshot, kind}}}`, `pairs[]`, `pairs_skipped[]`, `ask_included {scope,
+note, pairs[], pairs_skipped[], reason?}`, `headline_pair`, `headline`, `reason`, `source
+{stored_data, fresh_read: false, stored_days_read}`, `note`.
+
+**`ask_included`** (present when `scope=posted_list`): the AntSeed pairs for the venues this read
+compared — each pair labelled `kind: "ask"` and `includes_ask: true`, never in `pairs[]` of the
+posted-list scope. `scope=with_asks` puts those pairs in `pairs[]` instead (`ask_included: null`).
+
+**Errors**: a bad argument is 400 `{"error"}`; a pinned day or `read_at` that is not stored is 404
+with `available` (the last 10 stored days); no stored snapshot (or a snapshot with no rows) is 503
+`{"error", unavailable: true}` — never a payload of zeros. When a snapshot has fewer than two
+venues quoting a model, `pairs: []`, `headline_pair: null` and a `reason`, never a fabricated pair.
+
+### Page: `/spread`
+
+Mobile-first (fits 390px), server-rendered, **no script and no fetch**: the headline, the plain-word
+summary and coverage, a code-drawn **inline SVG diverging bar chart** of the median gap per pair
+(each bar in the cheaper venue's colour), the pair table inside `.scroll` (shared models, cheaper
+counts, ties, median and mean gap, vs previous day), the headline pair's biggest named gaps, the
+AntSeed `ask_included` pairs flagged **ask**, a "How to read this" block, the endpoint and MCP docs,
+and the whole payload as a JSON blob (`#spread-data`). An error renders the `#unavailable` panel,
+never a table of zeros. Linked from the nav (`Spread`) and from `/api-docs` and `/leaderboard`.
+
+### Card: `/card/venue-spread.svg` · `.png`
+
+1200 × 630, drawn in code (same draw list → SVG and PNG, 10-minute cache; `/card/spread.png?slug=`
+is still the per-one-model spread card). The headline pair's number in one line — `<Venue> cheaper
+on N of M shared models` — with the second line (other side, ties, median gap) and the next three
+pairs. No stored snapshot is 503, never a card of zeros.
+
+### MCP: `venue_spread`
+
+`venue_spread {pair?, pairs?, basis?, scope?, snapshot?, read_at?, min_venues?}` on `POST /mcp`,
+listed in `/.well-known/mcp.json` and on the `/mcp` install page (now **11 tools**). Returns the
+same JSON as `GET /api/spread`; a bad argument, a day not stored or no stored snapshot is an honest
+tool error (`isError: true`), never zeros.
+
+### Files and tests
+
+- `worker/spread.js` (new): `parseSpreadArgs`, `resolveSpreadSnapshot`, `spreadModels`,
+  `spreadComparePair`, `spreadStatsFromCompared`, `spreadTopGaps`, `spreadChangeVsPrevious`,
+  `spreadStats`, `spreadHeadlineText`, `spreadChartSvg`, `spreadPageHtml`, the constants
+  (`SPREAD_BLEND_RULE`, `SPREAD_GAP_DEFINITION`, `SPREAD_SCOPE_NOTE`, `SPREAD_PRICING_RULE`,
+  `SPREAD_NOTE`).
+- `worker/cards.js`: `spreadCardDrawList`, `spreadCardSvg`, `spreadCardPng` (`/card/venue-spread`).
+- `worker/index.js`: `spreadPayload`, `spreadResponse`, `/api/spread`, `/spread`,
+  `/card/venue-spread.svg|png`, `mcpToolVenueSpread`, `MCP_RUNNERS.venue_spread`, the 404 endpoint
+  list, the MCP install page excerpt.
+- `worker/mcp.js`: the `venue_spread` tool definition and `TOOL_ARGS_EXAMPLE`, `BOARD_VERSION`
+  40.0.0. `worker/site.js`: the `Spread` nav item. `worker/lib.js`: `/spread` in the sitemap and
+  llms.txt (`/api/spread`, `/spread`, `/card/venue-spread.png`, `venue_spread`).
+  `worker/site-pages.js`: the landing page ("11 tools … venue_spread"), `/api-docs` rows for
+  `/api/spread`, `/spread` and the card.
+- `test/v40.test.mjs` (17 tests): argument parsing, snapshot resolution, the compared matrix
+  (missing price never 0, free row, spot ask never used), the pair numbers on `input` and `blend`
+  (counts, ties, median even/odd, mean, top gaps), AntSeed excluded from posted-list pairs and
+  labelled ask in `ask_included` / `with_asks`, `min_venues` skipping with a reason, the previous-day
+  both-days rule (a venue on one day only never creates a change; no previous day / no overlap is
+  null with a reason), the chart, the page, the card, the worker routes (no upstream call), the MCP
+  tool and the docs wiring.
+- `test/verify-routes.mjs`: a v40 block (API, page, card, MCP, docs). `test/smoke.mjs`,
+  `test/mcp.test.mjs`, `test/worker.test.mjs`, `test/stats.test.mjs` and the pinned version/tool
+  counts in the older tests were updated for 11 tools and 40.0.0.
+
 
 ## What's new in v39 (from Ines's second outside recount on New Eden #6425, 2026-12-31 ~22:1xZ)
 

@@ -1160,6 +1160,85 @@ export async function costCardPng(cost, opts = {}) {
   return { png, width: list.width, height: list.height, title: list.title, slug: opts.slug ?? cost?.model?.slug ?? null };
 }
 
+/** v40: the venue-spread finding card as a backend-neutral draw list (1200x630): the headline
+ *  pair's number in one line — "<Venue> costs less on N of M shared models, median X%" — with the
+ *  next pairs as compact rows. `spread` is the /api/spread payload (or null: an honest "no pair
+ *  to draw" card, never a made-up 0). Pure. */
+export function spreadCardDrawList(spread, { at = null, over = null } = {}) {
+  const stamp = at ?? spread?.coverage?.read_at ?? spread?.generated_at ?? null;
+  const scopeWord = spread?.params?.scope === 'with_asks' ? 'AntSeed ask included' : 'posted list prices';
+  const foot = `${MODEL_CARD_HOST} · ${modelCardDate(stamp)} · ${scopeWord}`;
+  const base = { accent: C.blue, at: null, over, foot };
+  const hp = spread?.headline_pair ?? null;
+  const basisWord = spread?.params?.basis === 'blend' ? 'blend 3 in + 1 out' : (spread?.params?.basis ?? 'blend');
+  const day = spread?.coverage?.snapshot_day ?? spread?.snapshot?.day ?? null;
+  if (!spread || !hp || !hp.n_models) {
+    return frame({
+      ...base,
+      title: 'Venue spread',
+      subtitle: `${basisWord} basis, ${scopeWord}${day ? `, stored snapshot ${day}` : ''}`,
+      body: [T(56, 300, spread?.reason ?? 'No venue pair to draw on this snapshot.', 30, { color: C.dim, maxW: W - 112 })],
+    });
+  }
+  const aWins = hp.cheaper_a >= hp.cheaper_b;
+  const win = aWins ? { venue: hp.a, label: hp.a_label, n: hp.cheaper_a } : { venue: hp.b, label: hp.b_label, n: hp.cheaper_b };
+  const other = aWins ? { label: hp.b_label, n: hp.cheaper_b } : { label: hp.a_label, n: hp.cheaper_a };
+  const col = SRC[win.venue] ?? C.blue;
+  const med = hp.median_gap_pct;
+  const medAbs = typeof med === 'number' ? Math.abs(med) : null;
+  const evenSplit = hp.cheaper_a === hp.cheaper_b;
+  const big = evenSplit
+    ? `${hp.a_label} and ${hp.b_label} split ${hp.n_models} shared models`
+    : `${win.label} cheaper on ${win.n} of ${hp.n_models} shared models`;
+  const subBits = [];
+  if (evenSplit) subBits.push(`${hp.cheaper_a} cheaper each`);
+  else if (other.n > 0) subBits.push(`${other.label} cheaper on ${other.n}`);
+  if (hp.ties) subBits.push(`${hp.ties} tied`);
+  if (medAbs !== null) subBits.push(`median gap ${medAbs}%`);
+  const sub = subBits.join(' · ');
+  const body = [];
+  body.push(R(44, 178, 1112, 124, col, { r: 16, opacity: 0.14, stroke: col, strokeWidth: 1 }));
+  body.push(T(70, 236, big, 36, { weight: 700, color: C.txt, maxW: 1060 }));
+  body.push(T(70, 272, sub, 21, { color: C.dim, maxW: 1060 }));
+  const rows = (Array.isArray(spread.pairs) ? spread.pairs : []).filter((p) => p && p.pair !== hp.pair).slice(0, 3);
+  rows.forEach((p, i) => {
+    const y = 356 + i * 62;
+    const pWinA = p.cheaper_a >= p.cheaper_b;
+    const pCol = SRC[pWinA ? p.a : p.b] ?? C.blue;
+    const pLine = p.cheaper_a === 0 && p.cheaper_b === 0
+      ? `same price on all ${p.n_models}`
+      : (pWinA
+        ? `${p.a_label} cheaper on ${p.cheaper_a} of ${p.n_models}`
+        : `${p.b_label} cheaper on ${p.cheaper_b} of ${p.n_models}`);
+    body.push(R(56, y - 26, 166, 8, pCol, { r: 4, opacity: 0.9 }));
+    body.push(T(236, y, `${p.a_label} vs ${p.b_label}`, 22, { weight: 600, color: C.dim, maxW: 300 }));
+    body.push(T(540, y, pLine, 22, { color: C.txt, maxW: 420 }));
+    body.push(T(1144, y, typeof p.median_gap_pct === 'number' ? `${p.median_gap_pct > 0 ? '+' : ''}${p.median_gap_pct}%` : '—', 24, { weight: 700, anchor: 'end', color: C.txt }));
+  });
+  if (!rows.length) body.push(T(70, 350, `Shared models: ${hp.n_models}${hp.ties ? ` · ${hp.ties} tied` : ''}`, 22, { color: C.dim, maxW: 1060 }));
+  body.push({ t: 'line', x1: 44, y1: 530, x2: 1156, y2: 530, color: C.line, width: 1 });
+  body.push(T(56, 566, `${basisWord} basis · ${hp.a_label} is a, ${hp.b_label} is b · gap = (b - a) / a, positive = b costs more`, 18, { color: C.dim2, maxW: 1088 }));
+  return frame({
+    ...base,
+    accent: col,
+    title: 'Venue spread',
+    subtitle: `${basisWord} basis · ${scopeWord}${day ? ` · stored snapshot ${day}` : ''}`,
+    body,
+  });
+}
+
+/** v40: the venue-spread card as a standalone SVG string (GET /card/venue-spread.svg). */
+export function spreadCardSvg(spread, opts = {}) {
+  return drawListToSvg(spreadCardDrawList(spread, opts));
+}
+
+/** v40: the venue-spread card as PNG bytes ({ png, width, height, title }). */
+export async function spreadCardPng(spread, opts = {}) {
+  const list = spreadCardDrawList(spread, opts);
+  const png = await pngFromDrawList(list, { compress: opts.compress });
+  return { png, width: list.width, height: list.height, title: list.title };
+}
+
 /** The gallery page listing every card with its preview (HTML, self-contained), plus the v13
  *  embeddable section: the badges and the two live SVG charts with copy-paste Markdown + HTML
  *  snippets that link back to the board (absolute URLs from `origin` when given). */
@@ -1205,6 +1284,7 @@ ${items}
 <p class="sub">Live SVGs that update by themselves: embed them in a README or a site with <span class="mono">&lt;img src&gt;</span> inside an <span class="mono">&lt;a href&gt;</span> that links back to the board. No key, no script, no external font — inline SVG text only. A window with no recorded day draws a grey “no data yet” panel, never a zero line. <span class="mono">?theme=dark</span> for dark pages; <span class="mono">?days=1..90</span> (default 14) for the window; <span class="mono">image/svg+xml</span>, 5-minute cache.</p>
 ${embeds}
 <div class="note">Also in JSON: <a href="/api/stats">/api/stats</a> (the same numbers), <a href="/api/board">/api/board</a>, and <a href="/llms.txt">/llms.txt</a> for agents. Names: ${CARD_NAMES.map((n) => `<span class="mono">${n}</span>`).join(', ')}.
+And v40's venue-spread card, the headline pair drawn by code from the stored snapshot: <span class="mono">/card/venue-spread.svg</span> · <span class="mono">/card/venue-spread.png</span> (optional <span class="mono">basis</span>, <span class="mono">scope</span>, <span class="mono">pairs</span>, <span class="mono">snapshot</span>), on the page <a href="/spread">/spread</a>.
 One model across the five venues, drawn by code for a finding post: <span class="mono">/card/model/&lt;slug&gt;.png</span> (1200 × 630 PNG) or <span class="mono">/card/model/&lt;slug&gt;.svg</span> — the posted list price in / out per 1M tokens, the posted-cheapest venue row highlighted, the Surplus live spot ask on its own line labelled <i>spot</i>, and “not listed” for a venue with no price, never $0. Every model page links its own card; <span class="mono">/api/model?slug=&lt;slug&gt;</span> carries <span class="mono">card_png_url</span>.</div>
 </body>
 </html>`;

@@ -44,6 +44,16 @@
 //                                  the cheapest venue last changed, spread now); days default 30,
 //                                  clamped 7..90; /history is the same as a mobile-first page with a
 //                                  code-drawn SVG chart; MCP tool price_history
+//   GET /api/spread?basis=&scope=&min_venues=&pairs=  v40: the venue spread — for each pair of
+//                                  venues, across the models both quote in one STORED day snapshot,
+//                                  which venue costs less model by model (n_models, cheaper_a,
+//                                  cheaper_b, ties, median_gap_pct, mean_gap_pct, top_gaps[]), the
+//                                  change against the previous stored day on the models compared on
+//                                  BOTH days, coverage; basis=input|output|blend (default blend =
+//                                  3 x input + 1 x output), scope=posted_list|with_asks (AntSeed is
+//                                  a seller ask: ask_included, never pairs[] of posted_list),
+//                                  snapshot/read_at pin a stored day; /spread is the page and
+//                                  /card/venue-spread.svg|png the card; MCP tool venue_spread
 //   GET /api/history?slug=<id>     price per source by day, from snapshots (legacy shape)
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
@@ -84,7 +94,7 @@ import {
   biggestGaps, sourceWins, diemTrend, antseedTrend, surplusTrend, historySparks, surplusStats, inferenceStats,
   priceIndex, mergePriceIndex, indexDelta, biggestMovers, dayChanges,
 } from './stats.js';
-import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml, modelCardPng, modelCardSvg, costCardPng, costCardSvg } from './cards.js';
+import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml, modelCardPng, modelCardSvg, costCardPng, costCardSvg, spreadCardPng, spreadCardSvg } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
 import {
   parseDays, parseTheme, gapSeries, changesSeries, gapChartSvg, changesChartSvg, unavailableChartSvg,
@@ -113,6 +123,9 @@ import { costEstimate, costPageData, costPageHtml, parseCostArgs, parseCostV37Ar
 // v38: the price history behind the daily finding — /api/history?model=&days=, /history, MCP
 // price_history. Computed from the stored day snapshots only; no fresh read, no snapshot write.
 import { historySeries, historyPageHtml, parseHistoryArgs, HISTORY_DAYS_DEFAULT, HISTORY_DAYS_MIN, HISTORY_DAYS_MAX, HISTORY_BASIS } from './history.js';
+// v40: the venue spread statistics — /api/spread, /spread, /card/venue-spread.svg|png, MCP
+// venue_spread. Computed from the stored day snapshots only; no fresh read, no snapshot write.
+import { spreadStats, spreadPageHtml, parseSpreadArgs } from './spread.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -1599,6 +1612,7 @@ async function mcpInstallPage(env, url) {
       daily_finding: await mcpToolDailyFinding({}, env, board),
       cost_to_run: await mcpToolCostToRun({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon', calls_per_day: 100, cache_hit: 0.5 }, env, board),
       price_history: await mcpToolPriceHistory({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon', days: HISTORY_DAYS_DEFAULT }, env, board),
+      venue_spread: await mcpToolVenueSpread({}, env, board),
     };
     examples = {};
     for (const name of MCP_TOOL_NAMES) {
@@ -2366,6 +2380,58 @@ async function historyResponse(env, url) {
   return json({ fetched_at, ...out.history }, 200, { 'cache-control': 'public, max-age=300' });
 }
 
+// ── v40: venue spread statistics (GET /api/spread, /spread, /card/venue-spread.svg|png, MCP
+// venue_spread) ──────────────────────────────────────────────────────────────────────────────────
+// For each pair of venues, across the models both quote in one STORED day snapshot: which venue is
+// cheaper model by model, the median/mean gap and the change against the previous stored day on the
+// models compared on BOTH days. Routed AHEAD of the /api/ catch-all: readSnapshotsStrict only — no
+// board read, no upstream source fetch and no snapshot write. Returns { spread } or
+// { error, status, extra? }.
+async function spreadPayload(env, args = {}, { origin = '', generatedAt = null } = {}) {
+  const snaps = await readSnapshotsStrict(env, 180);
+  if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+  return spreadStats(snaps, args, { origin, generatedAt });
+}
+
+/** The /api/spread arguments from a URL query string (snapshot, read_at, basis, scope, min_venues,
+ *  pairs, pair). */
+function spreadArgsFromUrl(url) {
+  return {
+    snapshot: url.searchParams.get('snapshot'),
+    read_at: url.searchParams.get('read_at'),
+    basis: url.searchParams.get('basis'),
+    scope: url.searchParams.get('scope'),
+    min_venues: url.searchParams.get('min_venues'),
+    pairs: url.searchParams.get('pairs') ?? url.searchParams.get('pair'),
+  };
+}
+
+/** v40: GET /api/spread — the venue spread statistics. A bad argument is 400 {"error"}, a pinned
+ *  day/read_at that is not stored is 404, no stored snapshot is 503 {"error"} — never zeros. */
+async function spreadResponse(env, url) {
+  const fetched_at = nowIso();
+  const out = await spreadPayload(env, spreadArgsFromUrl(url), { origin: url.origin, generatedAt: fetched_at });
+  if (out.error) {
+    return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+  }
+  return json({ fetched_at, ...out.spread }, 200, { 'cache-control': 'public, max-age=300' });
+}
+
+async function mcpToolVenueSpread(args, env, board) {
+  // v40: the same payload GET /api/spread serves, from the same stored snapshots. A bad arg, a
+  // pinned day that is not stored or no stored snapshot is an honest tool error, never zeros.
+  const out = await spreadPayload(env, {
+    snapshot: args?.snapshot ?? args?.day ?? null,
+    read_at: args?.read_at ?? null,
+    basis: args?.basis ?? null,
+    scope: args?.scope ?? null,
+    min_venues: args?.min_venues ?? null,
+    pairs: args?.pairs ?? args?.pair ?? null,
+  }, { origin: BOARD_CANONICAL_ORIGIN, generatedAt: nowIso() });
+  if (out.error) return { err: out.error, extra: { unavailable: true, ...(out.extra ?? {}) } };
+  return { ok: { fetched_at: board.fetched_at, ...out.spread } };
+}
+
 // ── v35: the agent cost estimator (GET /api/cost, /cost, /card/cost/<slug>.png, MCP cost_to_run) ──
 // Computed ONLY from the stored day snapshots (D1 table `snapshots`) — no upstream source read and
 // no snapshot write here: the estimate can only say what the stored day recorded.
@@ -2485,6 +2551,7 @@ const MCP_RUNNERS = {
   daily_finding: mcpToolDailyFinding,
   cost_to_run: mcpToolCostToRun,
   price_history: mcpToolPriceHistory,
+  venue_spread: mcpToolVenueSpread,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -2958,7 +3025,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -3228,6 +3295,44 @@ async function routeRequest(request, env, ctx) {
           },
         });
       }
+      // v40: the venue-spread finding card — /card/venue-spread.svg and .png: the headline pair's
+      // number ("<Venue> costs less on N of M shared models, median X%") drawn in code from the
+      // same stored-snapshot payload GET /api/spread serves (no fresh read, no image model).
+      const vsMatch = /^\/card\/venue-spread\.(svg|png)\/?$/i.exec(p);
+      if (vsMatch) {
+        const out = await spreadPayload(env, spreadArgsFromUrl(url), { origin: url.origin, generatedAt: nowIso() });
+        if (out.error) {
+          return json({ error: out.error, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+        }
+        const spread = out.spread;
+        const format = vsMatch[1].toLowerCase();
+        const opts = { at: spread.coverage?.read_at ?? spread.generated_at ?? null };
+        if (format === 'png') {
+          const memKey = `venue-spread:${url.search}:${opts.at ?? ''}`;
+          const hit = pngMem.get(memKey);
+          let pngBytes = hit && Date.now() - hit.at < CACHE_MS ? hit.bytes : null;
+          if (!pngBytes) {
+            const outPng = await spreadCardPng(spread, opts);
+            pngBytes = outPng.png;
+            pngMem.set(memKey, { at: Date.now(), bytes: pngBytes });
+            if (pngMem.size > PNG_MEM_MAX) pngMem.delete(pngMem.keys().next().value);
+          }
+          return new Response(pngBytes, {
+            headers: {
+              'content-type': 'image/png',
+              'cache-control': 'public, max-age=600',
+              'access-control-allow-origin': '*',
+            },
+          });
+        }
+        return new Response(spreadCardSvg(spread, opts), {
+          headers: {
+            'content-type': 'image/svg+xml; charset=utf-8',
+            'cache-control': 'public, max-age=600',
+            'access-control-allow-origin': '*',
+          },
+        });
+      }
       // /card/<name>.svg and /card/<name>.png — the same card from one draw list, SVG or PNG
       const cardMatch = /^\/card\/([a-z0-9_-]+?)(?:\.(svg|png))?\/?$/i.exec(p);
       if (cardMatch) {
@@ -3385,6 +3490,16 @@ async function routeRequest(request, env, ctx) {
           }
         }
         return html(historyPageHtml({ payload, error, origin: url.origin, fetchedAt: payload?.snapshot?.read_at ?? nowIso() }));
+      }
+      // v40: the venue spread page — mobile-first, server-rendered (no script, no fetch): the
+      // headline, the code-drawn inline SVG chart, the pair table, the top gaps, the AntSeed
+      // ask_included pairs and the how-to-read block, from the stored day snapshots only. No stored
+      // snapshot renders the unavailable panel, never a table of zeros.
+      if (p === '/spread' || p === '/spread/') {
+        const out = await spreadPayload(env, spreadArgsFromUrl(url), { origin: url.origin, generatedAt: nowIso() });
+        const payload = out.error ? null : out.spread;
+        const err = out.error ? { error: out.error, status: out.status ?? 503, extra: out.extra ?? null } : null;
+        return html(spreadPageHtml({ payload, error: err, origin: url.origin, fetchedAt: payload?.coverage?.read_at ?? nowIso() }));
       }
       if (p === '/cost' || p === '/cost/') {
         const snaps = await readSnapshotsStrict(env, 60);
@@ -3554,6 +3669,13 @@ async function routeRequest(request, env, ctx) {
       // write. ?slug= alone keeps the legacy per-source series further down.
       if ((p === '/api/history' || p === '/api/history/') && (url.searchParams.has('model') || !url.searchParams.has('slug'))) {
         return await historyResponse(env, url);
+      }
+      // v40: venue spread statistics — routed ahead of the /api/ catch-all so NO upstream source
+      // read and no snapshot write happens: the spread can only say what the stored day snapshots
+      // recorded. ?snapshot=<day> / ?read_at=<ISO> pin a stored snapshot; basis, scope, min_venues
+      // and pairs are optional. A bad argument is 400, a day not stored is 404, no snapshot is 503.
+      if (p === '/api/spread' || p === '/api/spread/') {
+        return await spreadResponse(env, url);
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once
