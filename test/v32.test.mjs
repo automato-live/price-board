@@ -366,10 +366,10 @@ await test('MCP: venue_leaderboard returns the same JSON as /api/leaderboard, wi
   assert.deepEqual(Object.keys(p).filter((k) => k !== 'fetched_at').sort(), Object.keys(api.body).filter((k) => k !== 'fetched_at').sort());
 });
 
-await test('wiring: version 32.0.0, /api-docs, /llms.txt and the 404 endpoint list name the pinned read, the two tables and the pricing rule', async () => {
-  assert.equal(BOARD_VERSION, '32.0.0');
-  assert.equal(PKG.version, '32.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '32.0.0');
+await test('wiring: version 33.0.0, /api-docs, /llms.txt and the 404 endpoint list name the pinned read, the two tables and the pricing rule', async () => {
+  assert.equal(BOARD_VERSION, '33.0.0');
+  assert.equal(PKG.version, '33.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '33.0.0');
   const docs = await get('/api-docs');
   for (const s of ['v32 pinned read', '?snapshot=&lt;YYYY-MM-DD&gt;', 'snapshot_url', 'posted_list_only', 'surplus.lowest', 'ONE SELLER']) {
     assert.ok(docs.text.includes(s), `/api-docs names ${s}`);

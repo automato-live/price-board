@@ -340,7 +340,7 @@ export const COUNT_FIELDS = ['total', 'page_views', 'api_calls', 'mcp_calls', 'c
 
 // The API endpoint names that keep their own path in the log; any other /api/... collapses to
 // /api/* so a scanner spraying random paths cannot create a row per guess.
-const KNOWN_API = new Set(['prices', 'prices.csv', 'model', 'changes', 'alerts', 'movers', 'cheapest', 'history', 'watchlist', 'diem', 'antseed', 'surplus', 'stats', 'health', 'board', 'usage', 'gaps', 'sellers', 'leaderboard', 'index']);
+const KNOWN_API = new Set(['prices', 'prices.csv', 'model', 'changes', 'alerts', 'movers', 'cheapest', 'history', 'watchlist', 'diem', 'antseed', 'surplus', 'stats', 'health', 'board', 'usage', 'gaps', 'sellers', 'leaderboard', 'index', 'finding']);
 
 const SAFE_SEG = /^[a-z0-9][a-z0-9._-]{0,59}$/i;
 
@@ -369,6 +369,8 @@ export function normalizePath(pathname) {
   if (p === '/leaderboard') return { path: '/leaderboard', path_group: 'page' };
   // v31: the inference price index page keeps its own name as a page view
   if (p === '/index') return { path: '/index', path_group: 'page' };
+  // v33: the day's named finding page keeps its own name as a page view
+  if (p === '/finding') return { path: '/finding', path_group: 'page' };
   const m = /^\/(?:m|model)\/([^/]+)$/.exec(p);
   if (m) {
     let slug = m[1];

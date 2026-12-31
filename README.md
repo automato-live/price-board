@@ -1,3 +1,57 @@
+# price-board v33 — the day's named finding: GET /api/finding, page /finding, MCP tool daily_finding
+
+## What's new in v33
+
+- **One model, named, ready to post.** `GET /api/finding` returns the day's named finding,
+  computed ONLY from the stored day snapshots (D1 table `snapshots` — the same rows
+  `GET /api/prices?snapshot=<day>` serves). The route is handled ahead of the `/api/` catch-all, so
+  it makes **no upstream source read and no snapshot write**: the day's X post and anyone's check
+  read the same numbers.
+- **Shape**: `{day, read_at, snapshot_url, pinned, model {name, slug, card_url, card_svg_url,
+  model_page_url}, venues, cheapest, next_cheapest, priciest, spread_pct, spread_max_pct,
+  venues_listed, change, headline, basis, pick_rule, basket, min_venues, models_ranked, runners,
+  note}`. `card_url` is the code-made 1200x630 PNG (`/card/model/<slug>.png`).
+- **Venues**: all five in board order — `{venue, label, listed, posted_list, input_usd, output_usd}`.
+  A venue that does not list the model that day is `listed:false` with `input_usd/output_usd null`
+  and `note:"not listed"` — **never $0**. Posted list prices only (Venice `v`, OpenRouter `o`,
+  AntSeed `a`, DeepInfra `d`, Surplus `p`); the Surplus live spot ask (`x`) is never used.
+- **Cheapest / ties**: `cheapest {venue, label, input_usd, output_usd, tied, tied_with}` is the
+  lowest posted input price; an exact tie counts for every tied venue (`cheapest.venue` is the
+  first tied venue in board order, `tied_with` the rest, `tied: true`).
+  `next_cheapest` is the next DISTINCT posted input above the cheapest, `spread_pct` the gap to it
+  (0 when every listing venue posts the same input price); `spread_max_pct` is the cheapest vs the
+  most expensive posted input.
+- **Change**: `change {vs_day, cheapest_venue_changed, previous_cheapest, moves [{venue, label,
+  field, from, to}], venues_added, venues_removed, reason?}`. `cheapest_venue_changed` compares
+  the cheapest venue SET (ties counted) against the previous stored day; it is `null` with a
+  reason when there is no earlier stored day or the model was not listed then — never a made-up
+  false.
+- **Headline**: one line, under 280 chars, built by `findingHeadline()` and checked by
+  `headlineSafe()` (no "going up", no "buy", no "10x", no "!", one line). It names the model, the
+  cheapest venue and its input price, the next cheapest and, when the cheapest venue changed, what
+  it was.
+- **Picking rule** (deterministic, in the JSON as `pick_rule` and on /api-docs and /finding): the
+  pool is the fixed popular basket (`POPULAR_BASKET`, the same basket as `/api/index`), models
+  listed on at least 3 of the five venues; rank by (1) **cheapest venue changed** vs the previous
+  stored day, then (2) **largest input spread between the cheapest and the most expensive venue**,
+  then (3) the fixed basket order. The winner plus the next 5 models in `runners`.
+- **`?day=<YYYY-MM-DD>`** pins a stored day (the stored day before it is the change baseline). A
+  malformed day is **400**; a pinned day that is not stored is **404** with the stored days; no
+  stored snapshot at all (or an unreadable snapshots table) is **503** `{"error": ...}` — never
+  zeros.
+- **`GET /finding`** — the same finding as a mobile-first page: the headline, the model's card,
+  the five-venue table, the change, the runners and the picking rule + basis.
+- **MCP**: `daily_finding {day?}` returns the same JSON as `GET /api/finding` (the snapshot URL
+  uses the canonical origin); the install page, the server card and `/api/health` list 8 tools.
+- **Wiring**: board version `33.0.0` (package.json, `BOARD_VERSION`), `/api-docs`, `/llms.txt`,
+  the 404 endpoint list (`/api/finding?day=`, `/finding`), the sitemap and the usage grouping
+  (`/api/finding` as an api path, `/finding` as a page view).
+- **Tests**: `test/v33.test.mjs` — the venues/ties/missing rules, the change detection (moves,
+  ties counted, null-with-reason), the deterministic picker and the basket-order tie-break, the
+  headline length and blocked words, the error paths (503/404/400, never zeros), the pinned day,
+  the page, the worker routes (no upstream call on `/api/finding`), the MCP tool and the docs
+  wiring. `npm test` (441 checks), `npm run smoke` and `npm run verify` (162 checks) green.
+
 # price-board v32 — the leaderboard made recountable: pinned `/api/prices?snapshot=<day>`, pricing rule, posted-list-only table
 
 ## What's new in v32 (from Oki #6390 and Ines #6392 on New Eden)

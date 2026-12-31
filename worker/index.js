@@ -32,6 +32,11 @@
 //                                  models: cheapest-venue basket cost per stored day, per-venue
 //                                  coverage-normalised means, and the change vs 1d / first day
 //   GET /index                     v31: the same index as a mobile-first page with a code-drawn SVG
+//   GET /api/finding?day=          v33: the day's named finding — one popular model, its cheapest
+//                                  posted-list venue, its five-venue prices and what changed, from the
+//                                  stored day snapshots only (no upstream read); ?day pins a stored day
+//   GET /finding                   v33: the same finding as a mobile-first page (card, venues, change,
+//                                  runners and the deterministic picking rule)
 //   GET /api/history?slug=<id>     price per source by day, from snapshots
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
@@ -91,6 +96,9 @@ import { venueLeaderboard, leaderboardPageHtml, leaderboardSnapshotBlock, parseM
 // v31: the inference price index — /api/index, /index, MCP inference_index. A fixed basket of
 // popular models priced from the stored daily snapshots (posted list prices only); no new fetch.
 import { inferenceIndex, indexPageHtml, indexChartSvg, parseIndexArgs, INDEX_BASKET_ID, INDEX_MIN_VENUES } from './basket-index.js';
+// v33: the day's named finding — /api/finding, /finding, MCP daily_finding. One popular model's
+// cheapest posted-list venue, its five-venue prices and what changed, from the stored day snapshots.
+import { dailyFinding, findingPageHtml, parseFindingDay, FINDING_BASIS, FINDING_PICK_RULE } from './finding.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -1554,6 +1562,7 @@ async function mcpInstallPage(env, url) {
       diem: await mcpToolDiem({}, env, board),
       venue_leaderboard: await mcpToolVenueLeaderboard({}, env, board),
       inference_index: await mcpToolInferenceIndex({}, env, board),
+      daily_finding: await mcpToolDailyFinding({}, env, board),
     };
     examples = {};
     for (const name of MCP_TOOL_NAMES) {
@@ -2230,6 +2239,41 @@ async function mcpToolInferenceIndex(args, env, board) {
   return { ok: { fetched_at: board.fetched_at, ...out.idx } };
 }
 
+// ── v33: the day's named finding (GET /api/finding, /finding, MCP daily_finding) ──
+// Computed ONLY from the stored day snapshots (D1 table `snapshots`) — the same strict reader the
+// daily brief uses: null when D1 cannot be read, [] when no day is stored. No upstream source read
+// and no snapshot write here: the finding can only say what the stored days recorded.
+// Returns { finding } or { error, status, extra? }.
+async function findingPayload(env, { day = null, origin = '', generatedAt = null } = {}) {
+  const parsed = parseFindingDay(day);
+  if (parsed.err) return { error: parsed.err, status: 400, extra: { hint: 'day must be a UTC day as YYYY-MM-DD, e.g. ?day=2026-12-31' } };
+  const snaps = await readSnapshotsStrict(env, 60);
+  if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+  const out = dailyFinding(snaps, { day: parsed.day, origin, generatedAt });
+  if (out.error) return { error: out.error, status: out.status ?? 503, extra: out.extra ?? null };
+  return { finding: out };
+}
+
+async function mcpToolDailyFinding(args, env, board) {
+  // v33: the same payload GET /api/finding serves, from the same stored snapshots. A bad day, no
+  // snapshot or no basket model is an honest tool error, never a payload of zeros.
+  const out = await findingPayload(env, { day: args.day, origin: BOARD_CANONICAL_ORIGIN, generatedAt: nowIso() });
+  if (out.error) return { err: out.error, extra: { unavailable: true, ...(out.extra ?? {}) } };
+  return { ok: { fetched_at: board.fetched_at, ...out.finding } };
+}
+
+/** v33: GET /api/finding?day=<YYYY-MM-DD> — the day's named finding. Routed AHEAD of the /api/
+ *  catch-all: no board read, no upstream source fetch and no snapshot write, so the answer can
+ *  only be what the stored day snapshots already recorded (the same numbers a checker reads). */
+async function findingResponse(env, url) {
+  const fetched_at = nowIso();
+  const out = await findingPayload(env, { day: url.searchParams.get('day'), origin: url.origin, generatedAt: fetched_at });
+  if (out.error) {
+    return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+  }
+  return json({ fetched_at, ...out.finding }, 200, { 'cache-control': 'public, max-age=300' });
+}
+
 /** Parse the leaderboard query/args into { basis, minVenues } or { err, extra }. */
 function leaderboardArgs(basisRaw, minVenuesRaw) {
   const mv = parseMinVenues(minVenuesRaw === undefined || minVenuesRaw === null ? '' : minVenuesRaw);
@@ -2297,6 +2341,7 @@ const MCP_RUNNERS = {
   diem: mcpToolDiem,
   venue_leaderboard: mcpToolVenueLeaderboard,
   inference_index: mcpToolInferenceIndex,
+  daily_finding: mcpToolDailyFinding,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -2770,7 +2815,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -3122,6 +3167,13 @@ async function routeRequest(request, env, ctx) {
         const idx = out.error ? { error: out.error, status: out.status ?? 503 } : out.idx;
         return html(indexPageHtml({ idx, origin: url.origin, fetchedAt: board.fetched_at }));
       }
+      // v33: the day's named finding page — the same payload /api/finding serves, from the stored
+      // day snapshots only (no upstream read here either). An error renders the unavailable panel.
+      if (p === '/finding' || p === '/finding/') {
+        const out = await findingPayload(env, { day: url.searchParams.get('day'), origin: url.origin, generatedAt: nowIso() });
+        const f = out.error ? { error: out.error, status: out.status ?? 503 } : out.finding;
+        return html(findingPageHtml({ f, origin: url.origin, fetchedAt: f.read_at ?? nowIso() }));
+      }
       if (p === '/venues' || p === '/venues/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
@@ -3236,6 +3288,13 @@ async function routeRequest(request, env, ctx) {
       // happens for a pinned request. An absent snapshot is 404 {"error"}; a failed snapshot read 503.
       if ((p === '/api/prices' || p === '/api/prices/') && (url.searchParams.has('snapshot') || url.searchParams.has('read_at'))) {
         return await pinnedPricesResponse(env, url);
+      }
+      // v33: the day's named finding — routed ahead of the /api/ catch-all so NO upstream source
+      // read and no snapshot write happens: the finding can only say what the stored day snapshots
+      // recorded (the same rows GET /api/prices?snapshot=<day> serves). ?day=<YYYY-MM-DD> pins a
+      // stored day; no stored snapshot is 503 {"error"}, never zeros.
+      if (p === '/api/finding' || p === '/api/finding/') {
+        return await findingResponse(env, url);
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once

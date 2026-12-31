@@ -227,7 +227,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   push({ label: 'MCP POST initialize', path: '/mcp', status: init.status, ct: 'json', ok: init.status === 200 && initOk, notes: initOk ? 'serverInfo present' : 'NO serverInfo' });
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   let tools = []; try { tools = JSON.parse(list.text)?.result?.tools ?? []; } catch { /* noop */ }
-  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 7, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
+  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 8, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
   const argsFor = { inference_prices: { model: 'gemini-4-carbon' }, price_changes: {}, diem_stats: {}, list_models: {}, price_gap: {} };
   let id = 3;
   for (const t of tools) {
@@ -694,6 +694,26 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const lpg = await get('/leaderboard');
   const okPg = lpg.status === 200 && lpg.text.includes('id="posted-list-only"') && lpg.text.includes('id="pricing-rule"') && lpg.text.includes('surplus.lowest') && lpg.text.includes('/api/prices?snapshot=');
   push({ label: 'v32 /leaderboard posted-list-only + rule + recount link', path: '/leaderboard', status: lpg.status, ct: 'text/html', ok: okPg, notes: okPg ? 'posted-list-only table, pricing rule, pinned link' : 'MISSING posted-list-only/rule/recount link' });
+}
+
+// ---------------- v33: the day's named finding (GET /api/finding, /finding, MCP daily_finding) ----------------
+{
+  const fr = await get('/api/finding');
+  let fb = null; try { fb = JSON.parse(fr.text); } catch { /* noop */ }
+  const okF = fr.status === 200 && !!fb?.model?.slug && !!fb?.model?.card_url && Array.isArray(fb.venues) && fb.venues.length === 5 && !!fb?.cheapest?.venue && typeof fb?.headline === 'string' && fb.headline.length > 0 && fb.headline.length < 280 && fb?.change?.vs_day !== undefined && !!fb?.basis && Array.isArray(fb?.runners);
+  push({ label: 'v33 GET /api/finding', path: '/api/finding', status: fr.status, ct: 'application/json', ok: okF, notes: okF ? `${fb.model.name} cheapest ${fb.cheapest.venue} $${fb.cheapest.input_usd} in; ${fb.venues_listed} venues; headline ${fb.headline.length} chars` : 'MISSING model/venues/cheapest/headline/change/basis' });
+  const fpg = await get('/finding');
+  const okFp = fpg.status === 200 && fpg.ct.includes('text/html') && fpg.text.includes('id="finding"') && fpg.text.includes('id="rule"') && fpg.text.includes('name="viewport"');
+  push({ label: 'v33 GET /finding (page)', path: '/finding', status: fpg.status, ct: 'text/html', ok: okFp, notes: okFp ? `${fpg.text.length}b, venues + change + runners + picking rule` : 'MISSING finding page sections' });
+  const fbad = await get('/api/finding?day=nope');
+  push({ label: 'v33 /api/finding bad day is 400', path: '/api/finding?day=nope', status: fbad.status, ct: 'application/json', ok: fbad.status === 400, notes: fbad.status === 400 ? 'honest 400' : 'NOT 400' });
+  const fmiss = await get('/api/finding?day=1999-01-01');
+  push({ label: 'v33 /api/finding absent day is 404', path: '/api/finding?day=1999-01-01', status: fmiss.status, ct: 'application/json', ok: fmiss.status === 404, notes: fmiss.status === 404 ? 'explicit 404, no fresh read' : 'NOT 404' });
+  const fmcpRes = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }) }), env, ctx);
+  const fmcp = { status: fmcpRes.status, text: await fmcpRes.text() };
+  let okFm = false; let fn = '';
+  try { const p = JSON.parse(JSON.parse(fmcp.text).result.content[0].text); okFm = !!p?.model?.slug && !!p?.cheapest?.venue && typeof p?.headline === 'string'; fn = `${p.model.name} cheapest ${p.cheapest.venue}`; } catch { okFm = false; }
+  push({ label: 'v33 MCP daily_finding', path: '/mcp', status: fmcp.status, ct: 'json', ok: okFm, notes: okFm ? fn : 'MCP tool failed' });
 }
 
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------

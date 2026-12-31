@@ -17,11 +17,11 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '32.0.0';
+export const BOARD_VERSION = '33.0.0';
 
 /** v29: the one-line description shared by the AI Catalog entry and the v1 server card. */
 export const BOARD_CATALOG_DESCRIPTION =
-  'Live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus, which venue is cheapest most often (venue leaderboard), the inference price index of a fixed popular-model basket day by day, daily price changes, DIEM staked counts. Read-only, keyless, free.';
+  'Live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus, which venue is cheapest most often (venue leaderboard), the inference price index of a fixed popular-model basket day by day, the day\'s named finding (one popular model, its cheapest venue and what changed), daily price changes, DIEM staked counts. Read-only, keyless, free.';
 
 /** v29: the AI Catalog (GET /.well-known/ai-catalog.json) and the v1 MCP server card
  *  (GET /mcp/server-card) — the discovery pair MCP directories such as PulseMCP read. */
@@ -49,8 +49,8 @@ export const RPC_INTERNAL_ERROR = -32603;
 export const MCP_INSTRUCTIONS =
   'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
-/** The tools an MCP client sees at tools/list. 7 tools (v30 added venue_leaderboard, v31 adds
- *  inference_index), each with a JSON Schema inputSchema. */
+/** The tools an MCP client sees at tools/list. 8 tools (v30 added venue_leaderboard, v31 added
+ *  inference_index, v33 adds daily_finding), each with a JSON Schema inputSchema. */
 export const MCP_TOOLS = [
   {
     name: 'get_model_price',
@@ -128,6 +128,17 @@ export const MCP_TOOLS = [
       properties: {
         basket: { type: 'string', enum: ['popular'], default: 'popular', description: 'the fixed basket of popular models to price; only "popular" is defined' },
         min_venues: { type: 'integer', minimum: 1, maximum: 5, default: 3, description: 'a basket model needs a posted list price on at least this many of the five venues (1-5, default 3)' },
+      },
+    },
+  },
+  {
+    name: 'daily_finding',
+    description:
+      "The day's named finding — one popular model, ready to post, computed ONLY from the board's stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves; no fresh upstream read). Returns: day, read_at, snapshot_url (the pinned URL that serves the exact rows used), model {name, slug, card_url (a code-made 1200x630 PNG of the model's five-venue prices), card_svg_url, model_page_url}, venues (all five venues in board order: {venue, label, listed, posted_list, input_usd, output_usd}; a venue that does not list the model is listed:false with input_usd/output_usd null and note 'not listed', never $0), cheapest {venue, label, input_usd, output_usd, tied, tied_with} (the lowest posted input price; an exact tie counts for every tied venue), next_cheapest, priciest, spread_pct (cheapest vs the next cheapest distinct posted input; 0 when every listing venue posts the same input price), spread_max_pct (cheapest vs the most expensive posted input), change {vs_day, cheapest_venue_changed, previous_cheapest, moves [{venue, label, field, from, to}], venues_added, venues_removed, reason?} (cheapest_venue_changed is null with a reason when there is no earlier stored day or the model is not listed then), headline (a one-line, under-280-char, voice-safe string ready to post), basis (the pricing rule: posted list prices only, ties counted, the Surplus live spot ask excluded, a missing venue never $0), pick_rule (how the model was picked: the fixed popular basket, then (1) cheapest venue changed vs the previous stored day, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order), runners (the next 5 models in the same order), models_ranked, note. Optional: day (YYYY-MM-DD) pins a stored day; the stored day before it is the change baseline. No stored snapshot is an error (503), a pinned day that is not stored is an error (404) — never zeros. Same JSON as GET /api/finding.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        day: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'a stored UTC day YYYY-MM-DD to pin; default the latest stored day (the stored day before it is the change baseline)' },
       },
     },
   },
@@ -721,6 +732,38 @@ export function exampleExcerpt(tool, payload) {
       days: p.days ?? null,
     };
   }
+  if (tool === 'daily_finding') {
+    const c = p.cheapest ?? null;
+    const ch = p.change ?? {};
+    return {
+      generated_at: p.generated_at ?? null,
+      day: p.day ?? null,
+      read_at: p.read_at ?? null,
+      snapshot_url: p.snapshot_url ?? null,
+      pinned: p.pinned === true,
+      model: p.model ?? null,
+      venues: (p.venues ?? []).map((v) => ({ venue: v.venue, label: v.label, listed: v.listed === true, input_usd: v.input_usd ?? null, output_usd: v.output_usd ?? null, ...(v.note ? { note: v.note } : {}) })),
+      cheapest: c,
+      next_cheapest: p.next_cheapest ?? null,
+      priciest: p.priciest ?? null,
+      spread_pct: p.spread_pct ?? null,
+      spread_max_pct: p.spread_max_pct ?? null,
+      change: {
+        vs_day: ch.vs_day ?? null,
+        cheapest_venue_changed: ch.cheapest_venue_changed ?? null,
+        previous_cheapest: ch.previous_cheapest ?? null,
+        moves: ch.moves ?? [],
+        venues_added: ch.venues_added ?? [],
+        venues_removed: ch.venues_removed ?? [],
+        ...(ch.reason ? { reason: ch.reason } : {}),
+      },
+      headline: p.headline ?? null,
+      basis: p.basis ?? null,
+      pick_rule: p.pick_rule ?? null,
+      runners: (p.runners ?? []).slice(0, 5),
+      models_ranked: p.models_ranked ?? null,
+    };
+  }
   return p;
 }
 
@@ -763,6 +806,7 @@ const TOOL_ARGS_EXAMPLE = {
   diem: {},
   venue_leaderboard: { basis: 'input', min_venues: 2 },
   inference_index: { basket: 'popular', min_venues: 3 },
+  daily_finding: {},
 };
 
 /** GET /mcp for a browser (Accept: text/html): the install page — how to put the board's prices
