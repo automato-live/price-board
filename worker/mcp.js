@@ -15,6 +15,31 @@ export const MCP_PROTOCOL_VERSION = '2025-06-18';
 export const MCP_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0' };
 
+/** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
+ *  step with package.json's version — test/v29.test.mjs asserts the two match. */
+export const BOARD_VERSION = '30.0.0';
+
+/** v29: the one-line description shared by the AI Catalog entry and the v1 server card. */
+export const BOARD_CATALOG_DESCRIPTION =
+  'Live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus, which venue is cheapest most often (venue leaderboard), daily price changes, DIEM staked counts. Read-only, keyless, free.';
+
+/** v29: the AI Catalog (GET /.well-known/ai-catalog.json) and the v1 MCP server card
+ *  (GET /mcp/server-card) — the discovery pair MCP directories such as PulseMCP read. */
+export const AI_CATALOG_SPEC_VERSION = '1.0';
+export const AI_CATALOG_ENTRY_TYPE = 'application/mcp-server-card+json';
+export const MCP_SERVER_CARD_V1_SCHEMA = 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json';
+export const MCP_CARD_NAME = 'live.automato/price-board';
+export const BOARD_DISPLAY_NAME = 'Inference price board';
+export const BOARD_CANONICAL_ORIGIN = 'https://app-runway.automato.workers.dev';
+
+/** v29: the one place the /mcp endpoint URL is built, so the JSON-RPC endpoint, the server cards
+ *  and the AI Catalog can never point at different addresses. */
+export const mcpEndpointUrl = (origin = '') => `${String(origin ?? '').replace(/\/+$/, '')}/mcp`;
+
+/** v29: the base URL used by the catalog and the v1 card: the request origin, or the canonical
+ *  board host when none was given (so the documents always carry absolute URLs). */
+const catalogBase = (origin = '') => String(origin ?? '').replace(/\/+$/, '') || BOARD_CANONICAL_ORIGIN;
+
 export const RPC_PARSE_ERROR = -32700;
 export const RPC_INVALID_REQUEST = -32600;
 export const RPC_METHOD_NOT_FOUND = -32601;
@@ -24,12 +49,13 @@ export const RPC_INTERNAL_ERROR = -32603;
 export const MCP_INSTRUCTIONS =
   'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
-/** The tools an MCP client sees at tools/list. 5 tools, each with a JSON Schema inputSchema. */
+/** The tools an MCP client sees at tools/list. 6 tools (v30 adds venue_leaderboard), each with a
+ *  JSON Schema inputSchema. */
 export const MCP_TOOLS = [
   {
     name: 'get_model_price',
     description:
-      'What one AI model costs per 1M tokens on every source: Venice, OpenRouter, AntSeed, DeepInfra (its public list, USD per 1M = cents per token x 10000; its cached-input price is the input price x rate_per_input_token_cached, a rate multiplier where 0.2 = 20% of input, and null when the rate is null, 0 or above 1) and Surplus Intelligence (reference price, lowest listed provider, and the live spot best ask), with each source input/output/blended price, the cheapest source, the priciest, the % gap, prompt-cache prices where listed, and per-row freshness (each source read time, oldest source + age, stale sources). cheapest compares posted list prices (plus the Surplus trusted spot ask); cheapest_including_spot is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins — and is what to read when the spot ask could be cheaper. The result also carries `answer`: one plain-text sentence with the posted-price cheapest and, when the live spot best ask is cheaper, the surplus-spot blend (a live per-offer ask that may not be fillable at that size). v25: the model object also carries `posted_cheapest` (the cheapest POSTED list price alone: Venice, OpenRouter, AntSeed, DeepInfra, Surplus reference list — never a live spot ask) and `spot_ask` (the live Surplus spot best ask as its own object, null when the model has none), so a reader never has to guess which of them a price is. The Surplus spot block carries sellers_this_model (upstream num_sellers, sellers on this model), seller_count and healthy_seller_count (upstream fields: healthy_seller_count is counted per provider and can exceed sellers_this_model, so it is not a subset), a counts_note, and depth (total_cap, discounted_liquidity_raw, discounted_liquidity_offer_count, uncapped_discounted_offer_count — raw upstream figures with no documented unit (Surplus prices on this endpoint are micro-dollars per 1M tokens), so never read as USD, and NOT a fillable quote: this endpoint publishes no per-offer remaining size). A free ($0) listing is flagged and kept out of cheapest and gap. v21: the result carries `spot_note`, the definition of a `spot: true` flag — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list. Give a model slug or name, e.g. "gemini-4-carbon" or "Gemini 4 Carbon"; a Venice id or an OpenRouter id (google/gemini-4-carbon) also resolves. An unknown model says "not found" — never a zero.',
+      'What one AI model costs per 1M tokens on every source: Venice, OpenRouter, AntSeed, DeepInfra (its public list, USD per 1M = cents per token x 10000; its cached-input price is the input price x rate_per_input_token_cached, a rate multiplier where 0.2 = 20% of input, and null when the rate is null, 0 or above 1) and Surplus Intelligence (reference price, lowest listed provider, and the live spot best ask), with each source input/output/blended price, the cheapest source, the priciest, the % gap, prompt-cache prices where listed, and per-row freshness (each source read time, oldest source + age, stale sources). cheapest compares posted list prices (plus the Surplus trusted spot ask); cheapest_including_spot is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins — and is what to read when the spot ask could be cheaper. The result also carries `answer`: one plain-text sentence with the posted-price cheapest and, when the live spot best ask is cheaper, the surplus-spot blend (a live per-offer ask that may not be fillable at that size). v26: the model object also carries `posted_cheapest` (the cheapest POSTED VENUE list price alone: Venice, OpenRouter, DeepInfra, Surplus reference list — never an AntSeed seller offer and never a live spot ask), `antseed_offer` (the cheapest paid AntSeed seller offer as its own object {seller, input, output, blend, note}, labeled as one seller offer, not fillable or verified, never the rank key; null when there is none) and `spot_ask` (the live Surplus spot best ask as its own object, null when the model has none), so a reader never has to guess which of them a price is. The Surplus spot block carries sellers_this_model (upstream num_sellers, sellers on this model), seller_count and healthy_seller_count (upstream fields: healthy_seller_count is counted per provider and can exceed sellers_this_model, so it is not a subset), a counts_note, and depth (total_cap, discounted_liquidity_raw, discounted_liquidity_offer_count, uncapped_discounted_offer_count — raw upstream figures with no documented unit (Surplus prices on this endpoint are micro-dollars per 1M tokens), so never read as USD, and NOT a fillable quote: this endpoint publishes no per-offer remaining size). A free ($0) listing is flagged and kept out of cheapest and gap. v21: the result carries `spot_note`, the definition of a `spot: true` flag — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list. Give a model slug or name, e.g. "gemini-4-carbon" or "Gemini 4 Carbon"; a Venice id or an OpenRouter id (google/gemini-4-carbon) also resolves. An unknown model says "not found" — never a zero.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -42,12 +68,12 @@ export const MCP_TOOLS = [
   {
     name: 'cheapest_models',
     description:
-      'Matched, priced models ranked by the cheapest POSTED list price any venue publishes (Venice, OpenRouter, AntSeed, DeepInfra and the Surplus reference price list; USD per 1M tokens, blended = 0.75 x input + 0.25 x output), with the winning venue, each venue price and the per-row freshness. v25: the rank key is a posted list price only — the Surplus live spot ask is a per-offer ask, not a list price, so it is returned in its own `spot_ask` field on each model (null when the model has none) and never moves a model up the list; `cheapest_including_spot` is still the comparison that adds it. `rank_key` says which key was ranked on. Optional: n (1-50, default 10), max_price (only models whose cheapest posted blended price is at or below it), modality (the board tracks text models only). Free ($0) listings are never ranked. v21: the result carries `spot_note`, the definition of a `spot: true` flag on spot_ask or cheapest_including_spot — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list.',
+      'Matched, priced models ranked by the cheapest POSTED VENUE list price only: Venice, OpenRouter, DeepInfra and the Surplus reference price list (lowest provider listed); USD per 1M tokens, blended = 0.75 x input + 0.25 x output, sorted on the unrounded blended price so close ranks never swap on rounding, with the winning venue, each venue price and the per-row freshness. v26: AntSeed\'s cheapest seller offer is ONE SELLER\'S OFFER, not a venue list price, so it is never the rank key: each model keeps its `antseed` column and carries a separate `antseed_offer` field {seller, input, output, blend, note} labeled as one seller\'s offer, not fillable or verified; the payload carries `antseed_offer_note`. v25: the Surplus live spot ask is a per-offer ask, not a list price, so it is returned in its own `spot_ask` field on each model (null when the model has none) and never moves a model up the list; `cheapest_including_spot` is still carried as the comparison that adds it. `rank_key` says which key was ranked on. Optional: n (1-50, default 10), max_price (only models whose cheapest posted venue blended price is at or below it), modality (the board tracks text models only). Free ($0) listings are never ranked. v21: the result carries `spot_note`, the definition of a `spot: true` flag on spot_ask or cheapest_including_spot — spot = the live Surplus Intelligence spot best ask from /api/markets, which varies per offer and is not a posted list price; a non-spot row is a posted list price from the venue\'s public price list, and an antseed_offer is one seller\'s offer.',
     inputSchema: {
       type: 'object',
       properties: {
         n: { type: 'integer', minimum: 1, maximum: 50, default: 10, description: 'how many models to return (1-50, default 10)' },
-        max_price: { type: 'number', minimum: 0, description: 'only models whose cheapest POSTED blended price is at or below this, USD per 1M tokens (the Surplus live spot ask is never the rank key)' },
+        max_price: { type: 'number', minimum: 0, description: 'only models whose cheapest POSTED venue list blended price is at or below this, USD per 1M tokens (neither an AntSeed seller offer nor the Surplus live spot ask is the rank key)' },
         modality: { type: 'string', enum: ['text'], default: 'text', description: "the board tracks text models only; 'text' is the only modality" },
       },
     },
@@ -79,6 +105,18 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    name: 'venue_leaderboard',
+    description:
+      "Which AI inference venue is cheapest most often, across the board's whole model list, computed from the same day snapshot /api/prices's rows come from (no new fetch). The set: canonical models with a posted list price on at least min_venues (default 2) of Venice, OpenRouter, AntSeed, DeepInfra and Surplus's posted list price (its reference matrix lowest provider) — the Surplus LIVE SPOT ASK is never in the rank. Input and output prices are scored separately (basis, default input: whichever basis you pick is what the top-level models_compared and venues mirror; bases always carries both). For each basis: cheapest = the lowest positive price across the venues that list the model (rounded to 6 decimals; an exact tie counts as tied and every tied venue gets the cheapest). Per venue: models_listed (denominator = models in the set where that venue has a finite positive price; a missing price is never $0), cheapest_count, share_cheapest_pct (1 decimal), median_premium_over_cheapest_pct (median of price/cheapest - 1 as a percentage, null when none), over_2x_count, where_it_wins (up to 5 models where it is cheapest). Top level: generated_at, read_at (the snapshot timestamp), snapshot_day, min_venues, basis, models_compared, venues ranked by share_cheapest_pct desc, note. Optional: basis (input | output), min_venues (1-5). No snapshot or no comparable model is an error, never a payload of zeros. Same JSON as GET /api/leaderboard.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        basis: { type: 'string', enum: ['input', 'output'], default: 'input', description: 'which price basis to score: input (default) or output prices; the top-level venues mirror it and bases carries both' },
+        min_venues: { type: 'integer', minimum: 1, maximum: 5, default: 2, description: 'a model is compared only when at least this many of the five venues list a posted price for it (1-5, default 2)' },
+      },
     },
   },
 ];
@@ -338,7 +376,7 @@ export async function mcpHandleBody(rawBody, ctx = {}) {
 /** GET /mcp as JSON: what the endpoint is, how to call it and every tool. */
 export function mcpDescription(origin = '') {
   const base = String(origin ?? '').replace(/\/+$/, '');
-  const endpoint = `${base}/mcp`;
+  const endpoint = mcpEndpointUrl(origin);
   return {
     name: MCP_SERVER_INFO.name,
     description: 'Inference price board MCP endpoint: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, the daily price index, the day\'s price changes, and DIEM supply/staked counts. No key.',
@@ -390,7 +428,7 @@ export function mcpDescription(origin = '') {
  *  the fact that it needs no auth. Read-only and keyless: no secrets, nothing per-visitor. */
 export function mcpServerCard(origin = '') {
   const base = String(origin ?? '').replace(/\/+$/, '');
-  const endpoint = `${base}/mcp`;
+  const endpoint = mcpEndpointUrl(origin);
   return {
     $schema: 'https://static.modelcontextprotocol.io/schemas/server-card.schema.json',
     schema_version: '1.0',
@@ -438,7 +476,58 @@ export function mcpServerManifest(origin = 'https://app-runway.automato.workers.
     remotes: [
       {
         type: 'streamable-http',
-        url: `${base}/mcp`,
+        url: mcpEndpointUrl(origin),
+      },
+    ],
+  };
+}
+
+/** v29: the MCP v1 server card served at GET /mcp/server-card, per
+ *  https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json — the card the
+ *  AI Catalog entry (/.well-known/ai-catalog.json) points at. Its `remotes` come from the same
+ *  mcpEndpointUrl() and MCP_PROTOCOL_VERSIONS constants as /.well-known/mcp.json, so the two
+ *  documents cannot drift. `version` is the board version. */
+export function mcpServerCardV1(origin = '') {
+  const base = catalogBase(origin);
+  return {
+    $schema: MCP_SERVER_CARD_V1_SCHEMA,
+    name: MCP_CARD_NAME,
+    title: BOARD_DISPLAY_NAME,
+    description: BOARD_CATALOG_DESCRIPTION,
+    version: BOARD_VERSION,
+    websiteUrl: `${base}/`,
+    remotes: [
+      {
+        type: 'streamable-http',
+        url: mcpEndpointUrl(base),
+        supportedProtocolVersions: [...MCP_PROTOCOL_VERSIONS],
+      },
+    ],
+  };
+}
+
+/** v29: the AI Catalog served at GET /.well-known/ai-catalog.json (the format PulseMCP's
+ *  directory reads): a host block plus one entry per discovery document — here the board's MCP
+ *  server, whose entry points at /mcp/server-card (type application/mcp-server-card+json). */
+export function aiCatalog(origin = '') {
+  const base = catalogBase(origin);
+  // the entry identifier is a stable URN: it names the canonical board host, never a request
+  // origin, so a directory that dedupes on `identifier` sees one server whichever host answered
+  const host = BOARD_CANONICAL_ORIGIN.replace(/^https?:\/\//i, '');
+  return {
+    specVersion: AI_CATALOG_SPEC_VERSION,
+    host: {
+      identifier: base,
+      displayName: BOARD_DISPLAY_NAME,
+      documentationUrl: `${base}/mcp`,
+    },
+    entries: [
+      {
+        url: `${base}/mcp/server-card`,
+        type: AI_CATALOG_ENTRY_TYPE,
+        identifier: `urn:air:${host}:mcp:inference-price-board`,
+        displayName: BOARD_DISPLAY_NAME,
+        description: BOARD_CATALOG_DESCRIPTION,
       },
     ],
   };
@@ -485,6 +574,7 @@ export function exampleExcerpt(tool, payload) {
         rank: m.rank ?? null, slug: m.slug ?? null, name: m.name ?? null,
         source: m.source ?? null, input: m.input ?? null, output: m.output ?? null,
         blend: m.blend ?? null, spot: m.spot === true,
+        antseed_offer: m.antseed_offer ?? null,
         spot_ask: m.spot_ask ?? null,
       })),
     };
@@ -552,6 +642,29 @@ export function exampleExcerpt(tool, payload) {
       trend: { days: (tr.days ?? []).length, from_day: tr.from_day ?? null, to_day: tr.to_day ?? null, staked_delta: tr.staked_delta ?? null },
     };
   }
+  if (tool === 'venue_leaderboard') {
+    const v = (x) => ({
+      venue: x.venue ?? null,
+      rank: x.rank ?? null,
+      models_listed: x.models_listed ?? null,
+      cheapest_count: x.cheapest_count ?? null,
+      share_cheapest_pct: x.share_cheapest_pct ?? null,
+      median_premium_over_cheapest_pct: x.median_premium_over_cheapest_pct ?? null,
+      over_2x_count: x.over_2x_count ?? null,
+      where_it_wins: (x.where_it_wins ?? []).slice(0, 2),
+    });
+    const basisExcerpt = (b) => (b ? { models_compared: b.models_compared ?? null, venues: (b.venues ?? []).slice(0, 2).map(v) } : null);
+    return {
+      generated_at: p.generated_at ?? null,
+      read_at: p.read_at ?? null,
+      snapshot_day: p.snapshot_day ?? null,
+      min_venues: p.min_venues ?? null,
+      basis: p.basis ?? null,
+      models_compared: p.models_compared ?? null,
+      venues: (p.venues ?? []).slice(0, 2).map(v),
+      bases: p.bases ? { input: basisExcerpt(p.bases.input), output: basisExcerpt(p.bases.output) } : null,
+    };
+  }
   return p;
 }
 
@@ -592,6 +705,7 @@ const TOOL_ARGS_EXAMPLE = {
   price_changes: {},
   price_index: {},
   diem: {},
+  venue_leaderboard: { basis: 'input', min_venues: 2 },
 };
 
 /** GET /mcp for a browser (Accept: text/html): the install page — how to put the board's prices
@@ -719,6 +833,7 @@ ${toolPanels}
 <div class="panel">
   <h2>For directories and registries</h2>
   <p class="tiny muted">Server card: <a href="/.well-known/mcp.json" class="mono">/.well-known/mcp.json</a> (also at <a href="/.well-known/mcp/server-card.json" class="mono">/.well-known/mcp/server-card.json</a>). Machine-readable docs: <a href="/llms.txt" class="mono">/llms.txt</a>. The whole board: <a href="${esc(base)}/">${esc(base)}/</a>. Protocol versions: ${esc(d.protocol_versions_supported.join(', '))}.</p>
+  <p class="tiny muted">Directories and catalogs: the MCP v1 server card is <a href="/mcp/server-card" class="mono">/mcp/server-card</a>, and the AI Catalog that points at it is <a href="/.well-known/ai-catalog.json" class="mono">/.well-known/ai-catalog.json</a> (entry type <span class="mono">application/mcp-server-card+json</span>).</p>
 </div>
 <footer>
   <p>Keyless, free, read-only. ${esc(d.units)}. Nothing here is investment advice; DIEM is counts only, never a price.</p>

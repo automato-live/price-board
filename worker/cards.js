@@ -6,7 +6,7 @@
 // Every number comes from the live board read in stats (worker/stats.js); a failed read is drawn as
 // "unavailable", never as 0. Pure functions: no network, no env, no external assets.
 
-import { round, ageSeconds, formatAge, staleAgeLabel, SPOT_NOTE } from './lib.js';
+import { round, ageSeconds, formatAge, staleAgeLabel, SPOT_NOTE, blend, surplusLowestAsk } from './lib.js';
 import { fmtNum, fmtUsd } from './stats.js';
 import {
   drawListToSvg, pngFromDrawList, fitText, wrapText, measureWidth, asciiText,
@@ -856,6 +856,170 @@ function cardSpread(s, at, row, over = null) {
   });
 }
 
+// ── v27: the per-model finding card (GET /card/model/<slug>.png) ──────────────────────────────
+//
+// One model, five venues, one picture: a daily finding post can carry a code-made card instead of an
+// image-model guess. Every number is drawn from the model row the board serves (/api/model) — the
+// same row /api/prices and the MCP get_model_price tool answer with — so the picture and the post
+// cannot disagree, and a test can assert the drawn text matches the row.
+//
+// Layout: five venue rows (venice, openrouter, antseed, deepinfra, surplus) with the posted list
+// price in/out per 1M tokens and the blended price (0.75 x input + 0.25 x output) as a bar. The
+// cheapest row among the five drawn is highlighted with its own panel and the word "cheapest"; a
+// venue with no price is drawn as "not listed", never $0 (a $0/$0 listing is "free listing", never
+// "$0.00"). The Surplus live spot ask is NOT one of the five posted rows: it is drawn on its own
+// line below a divider, labelled "spot", because it varies per offer. The footer carries the board
+// host, the UTC date of the read and "posted list prices".
+
+export const MODEL_CARD_VENUES = ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus'];
+export const MODEL_CARD_HOST = 'app-runway.automato.workers.dev';
+export const MODEL_CARD_FOOTER_TAIL = 'posted list prices';
+const MODEL_VENUE_LABEL = { venice: 'venice', openrouter: 'openrouter', antseed: 'antseed', deepinfra: 'deepinfra', surplus: 'surplus' };
+const MODEL_CARD_NOTE = 'spot = live ask, varies per offer - not a posted list price; antseed = one seller offer';
+
+const fin = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+
+/** One venue's posted list price for a model row: { input, output, blend } or { free: true } or null
+ *  when that venue lists no price for it (null -> the card prints "not listed", never $0).
+ *  Surplus uses its posted reference matrix (lowest listed provider), never the live spot ask;
+ *  AntSeed's free listing (paid: false) is a free listing, not a $0 price. */
+export function modelVenuePrice(row, venue) {
+  let e = null;
+  if (venue === 'surplus') {
+    const su = row?.surplus ?? null;
+    e = su?.lowest ?? su?.reference ?? null;
+  } else if (venue === 'antseed') {
+    const a = row?.antseed ?? null;
+    if (a && a.paid === false) return { free: true };
+    e = a;
+  } else {
+    e = row?.[venue] ?? null;
+  }
+  if (!e || typeof e !== 'object') return null;
+  const input = fin(e.input) ? Number(e.input) : null;
+  const output = fin(e.output) ? Number(e.output) : null;
+  if (input === null && output === null) return null;
+  const b = blend(input, output);
+  if (b === null || !Number.isFinite(b)) return null;
+  if ((input ?? 0) === 0 && (output ?? 0) === 0) return { free: true };
+  return { input, output, blend: b };
+}
+
+/** The five posted venue rows for one model: [{ venue, label, p }] where p is modelVenuePrice(). */
+export function modelCardVenues(row) {
+  return MODEL_CARD_VENUES.map((venue) => ({ venue, label: MODEL_VENUE_LABEL[venue], p: modelVenuePrice(row, venue) }));
+}
+
+/** The cheapest POSTED VENUE list price row among the ones the card draws — the board's own v26
+ *  rule (POSTED_VENUE_ORDER: venice, openrouter, deepinfra, surplus; sorted on the unrounded blend,
+ *  a tie keeps the earlier venue). AntSeed's cheapest listing is ONE SELLER'S OFFER, not a venue list
+ *  price, so it is drawn on its own row and labelled "seller offer" — it is never the highlighted
+ *  "cheapest" row, the same way it is never the rank key on the board. Null when no venue lists one. */
+export function modelCardCheapest(venues) {
+  const order = ['venice', 'openrouter', 'deepinfra', 'surplus'];
+  let cheap = null;
+  for (const v of order) {
+    const x = (venues ?? []).find((y) => y.venue === v);
+    if (!x?.p || x.p.free) continue;
+    if (!cheap || x.p.blend < cheap.p.blend - 1e-12) cheap = x;
+  }
+  return cheap;
+}
+
+/** The UTC date a card is stamped with: the read's day, else today (UTC). */
+export function modelCardDate(at) {
+  const s = String(at ?? '');
+  return /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : new Date().toISOString().slice(0, 10);
+}
+
+/** The footer line: board host · UTC date · posted list prices. */
+export function modelCardFooter(at) {
+  return `${MODEL_CARD_HOST} · ${modelCardDate(at)} · ${MODEL_CARD_FOOTER_TAIL}`;
+}
+
+const modelSide = (input, output) => {
+  const i = input === null ? 'in n/a' : `${price(input)} in`;
+  const o = output === null ? 'out n/a' : `${price(output)} out`;
+  return `${i} / ${o}`;
+};
+
+/** Build the per-model finding card as a backend-neutral draw list (1200x630). Never null: a row
+ *  with no prices at all draws its honest "not listed" rows, never a $0. */
+export function modelCardDrawList(row, { at = null, over = null } = {}) {
+  const stamp = at ?? row?.fetched_at ?? null;
+  const foot = modelCardFooter(stamp);
+  const base = { accent: C.blue, at: null, over, foot };
+  if (!row || typeof row !== 'object') {
+    return frame({
+      ...base,
+      title: 'Model price',
+      subtitle: 'posted list prices, USD per 1M tokens',
+      body: [T(56, 300, 'No model row to draw.', 30, { color: C.dim, maxW: W - 112 })],
+    });
+  }
+  const venues = modelCardVenues(row);
+  const priced = venues.filter((x) => x.p && !x.p.free);
+  const max = Math.max(...priced.map((x) => x.p.blend), 0.000001);
+  const cheap = modelCardCheapest(venues);
+  const spot = row?.surplus?.spot ? surplusLowestAsk(row.surplus.spot) : null;
+  const accent = cheap ? (SRC[cheap.venue] ?? C.blue) : C.blue;
+  const hasFree = venues.some((x) => x.p && x.p.free);
+  const subtitle = cheap
+    ? `posted list prices, USD per 1M tokens - cheapest venue row: ${cheap.venue} ${money(cheap.p.blend)}`
+    : hasFree
+      ? 'posted list prices, USD per 1M tokens - free listing, no priced offer to compare'
+      : 'posted list prices, USD per 1M tokens - no venue lists a price';
+  const body = [];
+  venues.forEach((x, i) => {
+    const y = 240 + i * 52;
+    const col = SRC[x.venue] ?? C.blue;
+    const isCheap = Boolean(cheap && cheap.venue === x.venue);
+    if (isCheap) {
+      body.push(R(44, y - 30, 1112, 46, col, { r: 12, opacity: 0.14, stroke: col, strokeWidth: 1 }));
+    }
+    body.push(T(64, y, x.label, 24, { weight: 600, color: x.p && !x.p.free ? col : C.dim2, maxW: 176 }));
+    if (!x.p) {
+      body.push(T(250, y, 'not listed', 22, { color: C.dim2, maxW: 300 }));
+      return;
+    }
+    if (x.p.free) {
+      body.push(T(250, y, 'free listing', 22, { color: C.dim, maxW: 300 }));
+      return;
+    }
+    const w = Math.max(8, (x.p.blend / max) * 300);
+    body.push(
+      T(250, y, modelSide(x.p.input, x.p.output), 22, { color: C.txt, maxW: 320 }),
+      R(580, y - 22, 300, 18, C.panel, { r: 9 }),
+      R(580, y - 22, round(w, 1), 18, col, { r: 9, opacity: 0.9 }),
+      T(980, y, money(x.p.blend), 26, { weight: 700, color: C.txt, anchor: 'end' }),
+    );
+    // the highlighted row is the posted-cheapest VENUE row; an AntSeed row that undercuts it is
+    // labelled "seller offer" (one seller's offer, not a venue list price), never "cheapest"
+    if (isCheap) body.push(T(1144, y, 'cheapest', 16, { color: col, anchor: 'end' }));
+    else if (x.venue === 'antseed') body.push(T(1144, y, 'seller offer', 16, { color: C.dim, anchor: 'end' }));
+  });
+  // the Surplus live spot ask: its own line below a divider, labelled "spot" (it is not a posted price)
+  body.push({ t: 'line', x1: 44, y1: 482, x2: 1156, y2: 482, color: C.line, width: 1 });
+  body.push(T(64, 516, 'surplus spot', 22, { weight: 600, color: SRC.surplus, maxW: 176 }));
+  if (spot) {
+    body.push(
+      T(250, 516, modelSide(spot.input, spot.output), 22, { color: C.txt, maxW: 320 }),
+      T(980, 516, money(spot.blend), 26, { weight: 700, color: C.txt, anchor: 'end' }),
+      T(1144, 516, 'spot', 16, { color: SRC.surplus, anchor: 'end' }),
+    );
+  } else {
+    body.push(T(250, 516, 'not listed', 22, { color: C.dim2, maxW: 300 }));
+  }
+  body.push(T(64, 554, MODEL_CARD_NOTE, 15, { color: C.dim2, maxW: 1072 }));
+  return frame({
+    ...base,
+    title: row.name ?? row.slug ?? 'Model price',
+    subtitle,
+    accent,
+    body,
+  });
+}
+
 const RENDER = { overview: cardOverview, index: cardIndex, brief: cardBrief, gaps: cardGaps, diem: cardDiem, cheapest: cardCheapest, antseed: cardAntseed, surplus: cardSurplus, sources: cardSources, cache: cardCache, spread: cardSpread };
 
 /** Card name (or alias, with or without .svg/.png) -> canonical name, or null when unknown. */
@@ -890,6 +1054,20 @@ export async function statCardPng(name, stats, opts = {}) {
   if (!list) return null;
   const png = await pngFromDrawList(list, { compress: opts.compress });
   return { png, width: list.width, height: list.height, title: list.title, slug: opts.slug ?? null };
+}
+
+/** v27: the per-model finding card as a standalone SVG string (GET /card/model/<slug>.svg). */
+export function modelCardSvg(row, opts = {}) {
+  return drawListToSvg(modelCardDrawList(row, opts));
+}
+
+/** v27: the per-model finding card as PNG bytes ({ png, width, height, title, slug }). Pure JS:
+ *  pngFromDrawList uses the 5x7 bitmap font and the runtime's CompressionStream (Node 18+ or the
+ *  Worker), so the same renderer runs in both. `compress` overrides the zlib step. */
+export async function modelCardPng(row, opts = {}) {
+  const list = modelCardDrawList(row, opts);
+  const png = await pngFromDrawList(list, { compress: opts.compress });
+  return { png, width: list.width, height: list.height, title: list.title, slug: opts.slug ?? row?.slug ?? null };
 }
 
 /** The gallery page listing every card with its preview (HTML, self-contained), plus the v13
@@ -936,7 +1114,8 @@ ${items}
 <h2 id="embed">Embeddable charts and badges</h2>
 <p class="sub">Live SVGs that update by themselves: embed them in a README or a site with <span class="mono">&lt;img src&gt;</span> inside an <span class="mono">&lt;a href&gt;</span> that links back to the board. No key, no script, no external font — inline SVG text only. A window with no recorded day draws a grey “no data yet” panel, never a zero line. <span class="mono">?theme=dark</span> for dark pages; <span class="mono">?days=1..90</span> (default 14) for the window; <span class="mono">image/svg+xml</span>, 5-minute cache.</p>
 ${embeds}
-<div class="note">Also in JSON: <a href="/api/stats">/api/stats</a> (the same numbers), <a href="/api/board">/api/board</a>, and <a href="/llms.txt">/llms.txt</a> for agents. Names: ${CARD_NAMES.map((n) => `<span class="mono">${n}</span>`).join(', ')}.</div>
+<div class="note">Also in JSON: <a href="/api/stats">/api/stats</a> (the same numbers), <a href="/api/board">/api/board</a>, and <a href="/llms.txt">/llms.txt</a> for agents. Names: ${CARD_NAMES.map((n) => `<span class="mono">${n}</span>`).join(', ')}.
+One model across the five venues, drawn by code for a finding post: <span class="mono">/card/model/&lt;slug&gt;.png</span> (1200 × 630 PNG) or <span class="mono">/card/model/&lt;slug&gt;.svg</span> — the posted list price in / out per 1M tokens, the posted-cheapest venue row highlighted, the Surplus live spot ask on its own line labelled <i>spot</i>, and “not listed” for a venue with no price, never $0. Every model page links its own card; <span class="mono">/api/model?slug=&lt;slug&gt;</span> carries <span class="mono">card_png_url</span>.</div>
 </body>
 </html>`;
 }

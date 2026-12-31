@@ -1567,7 +1567,7 @@ await test('v21 spot_note: the brief card, the /changes page and the landing pag
   assert.equal(lowSpot.biggest.spot, true, 'fixture: the row-backed move is a spot ask');
   const lowText = cardDrawList('brief', { fetched_at: at, brief: lowSpot }, { at }).items.filter((i) => i.t === 'text').map((i) => i.text).join(' ');
   assert.ok(lowText.includes('LOW COVERAGE') && lowText.includes('NO DAY TOTAL'), 'the low-coverage card still draws its own panels');
-  assert.ok(lowText.includes('spot = the live Surplus Intelligence spot best ask'), 'and the spot note under the spot move');
+  assert.ok(lowText.includes('spot = the live Surplus Intelligence best ask'), 'and the spot note under the spot move');
   assert.ok(lowText.includes('public price list'), 'whole, not cut');
   // ── the /changes page: the seeded pair has a surplus spot change, so the page prints the note ──
   const page = await call(worker, env, '/changes');
@@ -1576,7 +1576,9 @@ await test('v21 spot_note: the brief card, the /changes page and the landing pag
   // the page is HTML, so the note is escaped there (venue&#39;s) — compare what a reader sees
   const unesc = (t) => t.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
   assert.ok(unesc(page.text).includes(SPOT_NOTE), 'with the shared sentence');
-  assert.ok(page.text.includes('venue&#39;s public price list'), 'the note is escaped for HTML, never injected raw');
+  // the note is printed HTML-escaped (xesc), never injected raw — compare against the escaped SPOT_NOTE
+  const escNote = SPOT_NOTE.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  assert.ok(page.text.includes(`id="spot-note">${escNote}</p>`), 'the note is escaped for HTML, never injected raw');
   assert.ok(!/NaN|undefined/.test(page.text));
   // the /changes page of a day with no spot change does not print the note
   const db2 = fakeD1();
@@ -1594,7 +1596,7 @@ await test('v21 spot_note: the brief card, the /changes page and the landing pag
   assert.equal(landing.res.status, 200);
   const panel = landing.text.slice(landing.text.indexOf('id="brief"'), landing.text.indexOf('id="links"'));
   assert.ok(panel.includes('id="spot-note"'), 'the landing brief panel prints the spot note');
-  assert.ok(panel.includes('spot = the live Surplus Intelligence spot best ask'), 'with the shared sentence');
+  assert.ok(panel.includes(escNote), 'with the shared sentence (HTML-escaped)');
   assert.ok(panel.includes('<span class="pill warn">spot</span>'), 'and flags the spot row in the movers table');
   // the page that has no spot move does not print the note
   const landingNoSpot = await call(w2, { DB: db2 }, '/?fresh=1');

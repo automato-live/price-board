@@ -248,6 +248,7 @@ const routes = [
   '/card/overview.png', '/card/index.png', '/card/brief.png', '/card/gaps.png', '/card/diem.png', '/card/cheapest.png',
   '/card/antseed.png', '/card/surplus.png', '/card/sources.png', '/card/cache.png',
   '/card/spread.png', '/card/spread.png?slug=gemini-4-carbon',
+  '/card/model/gemini-4-carbon.png', '/card/model/gemini-4-carbon.svg',
   '/stats', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/badge/site.svg', '/badge/gemini-4-carbon.svg',
   '/api/movers', '/sitemap.xml', '/changes', '/changes?date=2020-01-01', '/calculator',
   '/chart/gap.svg', '/chart/changes.svg', '/chart/gap.svg?days=7&theme=dark', '/chart/changes.svg?days=90',
@@ -378,7 +379,9 @@ assert.ok(diemCard.text.includes('29,594.09') && diemCard.text.includes('78.51%'
 const ov = await call('/card/overview.svg');
 assert.ok(ov.text.includes('$12,323.80'), 'overview card shows AntSeed 24h settled');
 const cheapestCard = await call('/card/cheapest.svg');
-assert.ok(cheapestCard.text.includes('Cheapest to run') && cheapestCard.text.includes('antseed'), 'cheapest card lists the source');
+assert.ok(cheapestCard.text.includes('Cheapest to run'), 'cheapest card prints');
+assert.ok(!cheapestCard.text.includes('antseed'), 'v26: an AntSeed seller offer is never the rank key on the cheapest card');
+assert.ok(cheapestCard.text.includes('openrouter') || cheapestCard.text.includes('venice'), 'v26: cheapest card prints a posted venue source');
 const antCard = await call('/card/antseed.svg');
 assert.ok(antCard.text.includes('GesundAI'), 'antseed card shows the top seller');
 const cacheCard = await call('/card/cache.svg');
@@ -825,7 +828,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   assert.equal(notif.res.status, 202, 'notifications/initialized 202');
   assert.equal(notif.text, '', 'no body on a notification');
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(list.json.result.tools.length, 5, '5 tools');
+  assert.equal(list.json.result.tools.length, 6, '6 tools');
   const callRes = await post({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
   const payload = JSON.parse(callRes.json.result.content[0].text);
   assert.ok(['venice', 'openrouter', 'antseed', 'surplus'].includes(payload.model.cheapest.source), 'get_model_price names the cheapest venue');
@@ -993,7 +996,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   for (const s of ['npx -y mcp-remote https://app-price-board.example/mcp', '"type": "http"', '"url": "https://app-price-board.example/mcp"', 'claude mcp add --transport http inference-price-board', 'curl -s https://app-price-board.example/mcp', '"method":"initialize"', '"method":"tools/call"', 'keyless', 'read-only', 'Example output', 'Arguments:']) {
     assert.ok(dec.includes(s), 'the install page has ' + s);
   }
-  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']) assert.ok(dec.includes('>' + name + '</h2>'), 'install page panel for ' + name);
+  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']) assert.ok(dec.includes('>' + name + '</h2>'), 'install page panel for ' + name);
   assert.ok(!/<script/i.test(instText) && !/src="https?:/.test(instText), 'no script, no external asset');
   // a real example output came from the live (stubbed) read, not a made-up number
   assert.ok(dec.includes('"median_gap_pct"') || dec.includes('"returned"'), 'an example output is a real payload');
@@ -1011,7 +1014,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
     assert.equal(c.url, 'https://app-price-board.example/mcp');
     assert.equal(c.transport, 'streamable-http');
     assert.deepEqual(c.auth, { type: 'none', required: false });
-    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']);
+    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']);
   }
   // the manifest file in the repo matches the code
   const { readFileSync } = await import('node:fs');

@@ -187,17 +187,25 @@ await test('GET /api/model and /api/history serve one model and its series', asy
   assert.ok(unknown.body.note);
 });
 
-await test('GET /api/cheapest ranks matched models by cheapest blend', async () => {
+await test('GET /api/cheapest ranks matched models by cheapest posted venue list price', async () => {
   stubFetch();
   const worker = await freshWorker();
   const env = { DB: fakeD1() };
   const { body } = await call(worker, env, '/api/cheapest?n=2');
   assert.equal(body.cheapest.length, 2);
-  assert.equal(body.cheapest[0].slug, 'openai-gpt-6-astra');
-  assert.equal(body.cheapest[0].source, 'antseed');
-  assert.equal(body.cheapest[0].antseed.seller, 'HallPass');
+  assert.equal(body.rank_key, 'cheapest_posted_venue_list_price');
+  assert.equal(body.cheapest[0].slug, 'z-ai-glm-5-3', 'v26: cheapest posted venue list price ranks first');
+  assert.equal(body.cheapest[0].source, 'venice');
+  assert.ok(Math.abs(body.cheapest[0].blend - 2.6875) < 1e-9);
+  assert.equal(body.cheapest[0].antseed.seller, 'HallPass', 'the antseed column is kept');
+  assert.equal(body.cheapest[0].antseed_offer.seller, 'HallPass');
+  assert.equal(body.cheapest[0].antseed_offer.blend, 0.3, 'AntSeed seller offer 0.3 is separate, never the rank key');
+  assert.equal(body.cheapest[0].antseed_offer.blend < body.cheapest[0].blend, true);
+  assert.ok(/not fillable or verified/.test(body.cheapest[0].antseed_offer.note));
   assert.ok(body.cheapest[0].blend <= body.cheapest[1].blend);
   assert.ok(body.blend_basis.includes('0.75'));
+  assert.ok(/POSTED venue list price/.test(body.note));
+  assert.ok(body.antseed_offer_note);
 });
 
 await test('GET /api/diem, /api/antseed, /api/health, /api/board, /api/prices.csv answer', async () => {
@@ -699,7 +707,7 @@ await test('v3: /api/stats, /api/gaps and /api/sellers serve the on-chain infere
   assert.equal(s.body.pricing.source_wins.total, 3, 'three matched priced rows');
   assert.equal(s.body.pricing.source_wins.antseed, 2);
   assert.equal(s.body.pricing.source_wins.openrouter, 1);
-  assert.equal(s.body.pricing.cheapest[0].slug, 'openai-gpt-6-astra');
+  assert.equal(s.body.pricing.cheapest[0].slug, 'z-ai-glm-5-3', 'v26: ranked by cheapest posted venue list price');
   assert.equal(s.body.matched_rows, 3);
   assert.equal(s.body.free_rows, 2);
   assert.equal(s.body.diem.unavailable, false);
@@ -754,7 +762,8 @@ await test('v3: /card/<name>.svg renders every card as SVG; unknown names 404 wi
   const ants = await call(worker, env, '/card/antseed.svg');
   assert.ok(ants.text.includes('GesundAI') && ants.text.includes('54.4%'), 'antseed card: top seller + share');
   const cheap = await call(worker, env, '/card/cheapest.svg');
-  assert.ok(cheap.text.includes('Cheapest to run') && cheap.text.includes('antseed'));
+  assert.ok(cheap.text.includes('Cheapest to run') && (cheap.text.includes('venice') || cheap.text.includes('openrouter')), 'v26: cheapest card prints a posted venue source');
+  assert.equal(cheap.text.includes('antseed'), false, 'v26: an AntSeed seller offer is never the rank key on the cheapest card');
   const cache = await call(worker, env, '/card/cache.svg');
   assert.ok(cache.text.includes('Prompt-cache savings') && cache.text.includes('95%'), 'cache card shows the median saved %');
   assert.ok(cache.text.includes('Gemini 4 Carbon') && cache.text.includes('cached $0.25 vs fresh $5 per 1M'), 'cache card names the model and both prices');
@@ -1320,7 +1329,7 @@ await test('v6: /sitemap.xml lists home, /stats, /llms.txt and every /m/<slug>, 
     assert.ok(text.includes(`<loc>https://app-price-board.example/m/${slug}</loc>`), `sitemap lists /m/${slug}`);
   }
   const locs = text.match(/<loc>([^<]+)<\/loc>/g) || [];
-  assert.equal(locs.length, 15 + slugs.length, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about) and one entry per model row');
+  assert.equal(locs.length, 16 + slugs.length, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about), /leaderboard (v30) and one entry per model row');
   assert.ok(text.includes('<loc>https://app-price-board.example/.well-known/mcp.json</loc>'), 'sitemap lists the MCP server card');
   assert.equal(new Set(locs).size, locs.length, 'no duplicate loc');
   assert.equal((text.match(new RegExp(`<lastmod>${today}</lastmod>`, 'g')) || []).length, locs.length, 'every url lastmod today');
@@ -2048,7 +2057,7 @@ await test('v13: the charts do not change /mcp, /calculator or /api/usage', asyn
   // /mcp GET still describes the 5 tools
   const mcp = await call(worker, env, '/mcp');
   assert.equal(mcp.res.status, 200);
-  assert.equal(mcp.body.tools.length, 5);
+  assert.equal(mcp.body.tools.length, 6);
   // /calculator still answers 200 with its script
   const calc = await call(worker, env, '/calculator');
   assert.equal(calc.res.status, 200);

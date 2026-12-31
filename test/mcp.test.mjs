@@ -365,7 +365,7 @@ await test('v11: notifications/initialized is 202 with no body', async () => {
   assert.equal(n2.text, '');
 });
 
-await test('v11: tools/list returns the 5 tools with JSON Schema inputSchema', async () => {
+await test('v11/v30: tools/list returns the 6 tools with JSON Schema inputSchema', async () => {
   stubFetch();
   const worker = await freshWorker();
   const env = { DB: fakeD1() };
@@ -373,7 +373,7 @@ await test('v11: tools/list returns the 5 tools with JSON Schema inputSchema', a
   assert.equal(r.res.status, 200);
   const tools = r.json.result.tools;
   assert.ok(Array.isArray(tools));
-  assert.deepEqual(tools.map((t) => t.name).sort(), ['cheapest_models', 'diem', 'get_model_price', 'price_changes', 'price_index']);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ['cheapest_models', 'diem', 'get_model_price', 'price_changes', 'price_index', 'venue_leaderboard']);
   for (const t of tools) {
     assert.ok(typeof t.description === 'string' && t.description.length > 40, `${t.name} has a description`);
     assert.equal(t.inputSchema.type, 'object');
@@ -608,10 +608,11 @@ await test('v11: price_changes returns today vs the previous stored day, with di
   assert.ok(/YYYY-MM-DD/.test(bad.payload.error));
 });
 
-await test('v25: cheapest_models ranks by the cheapest POSTED list price; the Surplus live spot ask is in its own spot_ask field and never the rank key (Ignace and Ines)', async () => {
-  // gemini-4-carbon lists /5 on Venice, /0 on OpenRouter (blend 8) and the Surplus
-  // reference matrix lists 5/25; its Surplus LIVE spot best ask is sh.001/sh.002 (blend 0.00125).
-  // Before v25 that live spot ask was the rank key and put carbon #1; now it rides in spot_ask.
+await test('v26: cheapest_models ranks by the cheapest POSTED VENUE list price; AntSeed seller offers and the Surplus live spot ask are separate fields, never the rank key', async () => {
+  // gemini-4-carbon lists 5/25 on Venice, 4/20 on OpenRouter (blend 8) and the Surplus
+  // live spot ask is $0.001/$0.002 (blend 0.0013), far below every posted list price.
+  // openai-gpt-6-astra has an AntSeed seller offer of 0.04/0.2 (blend 0.08), below its
+  // posted venue list price 10/50 (blend 20), and z-ai-glm-5-3 is the cheapest posted venue row.
   stubFetch({
     surplusMarkets: { markets: [
       { model: 'gemini-4-carbon', best_trusted_input_per_1m: 1000, best_trusted_output_per_1m: 2000, best_input_per_1m: 1000, best_output_per_1m: 2000, direct_input_per_1m: 5000000, direct_output_per_1m: 25000000, best_live_discount_pct: 99.9, median_live_discount_pct: 50, num_sellers: 12, seller_count: 14, healthy_seller_count: 9, total_cap: 0, discounted_liquidity_usd: 0, discounted_liquidity_offer_count: 0, uncapped_discounted_offer_count: 3 },
@@ -621,19 +622,26 @@ await test('v25: cheapest_models ranks by the cheapest POSTED list price; the Su
   const env = { DB: fakeD1() };
   const { result, payload } = await callTool(worker, env, 'cheapest_models', { n: 10 });
   assert.equal(result.isError, undefined);
-  assert.equal(payload.rank_key, 'cheapest_posted_list_price', 'the payload says which key it ranked on');
-  assert.ok(/POSTED list price/.test(payload.note), 'the note says the rank key is a posted list price');
+  assert.equal(payload.rank_key, 'cheapest_posted_venue_list_price', 'the payload says which key it ranked on');
+  assert.ok(/POSTED venue list price/.test(payload.note), 'the note says the rank key is a posted venue list price');
   assert.ok(/spot_ask/.test(payload.note), 'the note names the spot_ask field');
-  // every ranked model is a posted list price: source is a venue, never surplus-spot, never spot: true
+  assert.ok(/antseed_offer/.test(payload.note), 'the note names the antseed_offer field');
+  assert.ok(/one AntSeed seller/.test(payload.antseed_offer_note), 'the payload carries the antseed_offer label');
+  assert.ok(/not fillable or verified/.test(payload.antseed_offer_note), 'labeled not fillable or verified');
+  // every ranked model is a posted VENUE list price: source is one of the four venues, never
+  // surplus-spot, never antseed, never spot: true
   for (const m of payload.models) {
-    assert.equal(m.spot, false, m.slug + ' is ranked on a posted list price, never a spot ask');
+    assert.equal(m.spot, false, m.slug + ' is ranked on a posted venue list price, never a spot ask');
     assert.notEqual(m.source, 'surplus-spot', m.slug + ' is not ranked on a live spot ask');
+    assert.notEqual(m.source, 'antseed', m.slug + ' is not ranked on an AntSeed seller offer');
     assert.ok('spot_ask' in m, m.slug + ' carries a spot_ask field (null when it has none)');
+    assert.ok('antseed_offer' in m, m.slug + ' carries an antseed_offer field (null when it has none)');
+    assert.ok('antseed' in m, m.slug + ' keeps its antseed column');
   }
-  for (let i = 1; i < payload.models.length; i++) assert.ok(payload.models[i - 1].blend <= payload.models[i].blend, 'sorted by posted blended price');
+  for (let i = 1; i < payload.models.length; i++) assert.ok(payload.models[i - 1].blend <= payload.models[i].blend, 'sorted by posted venue blended price');
   const carbon = payload.models.find((m) => m.slug === 'gemini-4-carbon');
   assert.ok(carbon, 'gemini-4-carbon is ranked');
-  assert.equal(carbon.source, 'openrouter', 'its posted list price winner is OpenRouter 4/20, not the Surplus spot ask');
+  assert.equal(carbon.source, 'openrouter', 'its posted venue winner is OpenRouter 4/20, not the Surplus spot ask');
   assert.equal(carbon.blend, 8, 'blend 8 from the posted 4/20, not 0.00125 from the spot ask');
   assert.equal(carbon.spot, false);
   assert.ok(carbon.spot_ask, 'the live spot ask is carried in its own field');
@@ -644,25 +652,43 @@ await test('v25: cheapest_models ranks by the cheapest POSTED list price; the Su
   assert.equal(carbon.spot_ask.blend, 0.0013, '0.75 x 0.001 + 0.25 x 0.002 rounds to 0.0013');
   assert.equal(carbon.spot_ask.blend < carbon.blend, true, 'the spot ask is far cheaper and still does not move carbon up the list');
   assert.ok(carbon.cheapest_including_spot && carbon.cheapest_including_spot.source === 'surplus-spot', 'cheapest_including_spot still names the spot ask');
-  // carbon is NOT #1: it ranks on its posted list price (8), after the cheaper posted rows
-  assert.notEqual(payload.models[0].slug, 'gemini-4-carbon', 'the live spot ask no longer ranks carbon first');
-  assert.equal(payload.models[0].slug, 'openai-gpt-6-astra', 'the cheapest posted list price (AntSeed 0.04/0.2 blend 0.08) ranks first');
-  // a model with no live spot ask carries spot_ask: null, never 0 or a made-up ask
+  // the cheapest posted venue list price ranks first: z-ai-glm-5-3 at 2.6875 (Venice 1.75/5.5)
+  assert.equal(payload.models[0].slug, 'z-ai-glm-5-3', 'the cheapest posted venue list price ranks first');
+  assert.equal(payload.models[0].source, 'venice');
+  assert.ok(Math.abs(payload.models[0].blend - 2.6875) < 1e-9, '0.75*1.75 + 0.25*5.5 = 2.6875');
+  assert.equal(payload.models[0].antseed_offer.seller, 'HallPass', 'its cheap AntSeed seller offer is carried separately');
+  assert.equal(payload.models[0].antseed_offer.blend, 0.3, '0.75*0.2 + 0.25*0.6 = 0.3, not the rank key');
+  assert.ok(payload.models[0].antseed_offer.blend < payload.models[0].blend, 'the AntSeed offer is far cheaper and still does not rank the model first on it');
+  // astra: posted venue price 20, AntSeed seller offer 0.08 in its own labeled field, no live spot ask
   const astra = payload.models.find((m) => m.slug === 'openai-gpt-6-astra');
   assert.equal(astra.spot_ask, null, 'no spot market for it: spot_ask is null, never 0');
-  // max_price caps the POSTED price, so carbon (posted 8) is excluded under a cap of 1 even though its spot ask is 0.0013
+  assert.equal(astra.source, 'venice', 'posted venue winner is the venice/openrouter 20 tie -> venice');
+  assert.equal(astra.blend, 20, 'not ranked on the AntSeed 0.08 seller offer');
+  assert.equal(astra.antseed.seller, 'HallPass', 'the antseed column is kept');
+  assert.equal(astra.antseed_offer.seller, 'HallPass');
+  assert.equal(astra.antseed_offer.input, 0.04);
+  assert.equal(astra.antseed_offer.output, 0.2);
+  assert.equal(astra.antseed_offer.blend, 0.08);
+  assert.ok(/not fillable or verified/.test(astra.antseed_offer.note), 'labeled as one seller offer, not fillable/verified');
+  // max_price caps the POSTED VENUE price, so carbon (8) is excluded under a cap of 1 even though its spot ask is 0.0013
   const capped = await callTool(worker, env, 'cheapest_models', { max_price: 1 });
-  assert.equal(capped.payload.models.some((m) => m.slug === 'gemini-4-carbon'), false, 'max_price caps the posted rank key, not the spot ask');
+  assert.equal(capped.payload.models.some((m) => m.slug === 'gemini-4-carbon'), false, 'max_price caps the posted venue rank key, not the spot ask');
+  assert.equal(capped.payload.models.length, 0, 'no posted venue price in the fixture is at or below 1');
   assert.ok(capped.payload.models.every((m) => m.blend <= 1));
   // the REST list (/api/cheapest) carries the same shape
   const rest = await call(worker, env, '/api/cheapest?n=10');
+  assert.equal(rest.body.rank_key, 'cheapest_posted_venue_list_price');
+  assert.ok(rest.body.antseed_offer_note, '/api/cheapest carries the antseed_offer label');
   const rCarbon = rest.body.cheapest.find((c) => c.slug === 'gemini-4-carbon');
-  assert.equal(rCarbon.source, 'openrouter', '/api/cheapest ranks by the posted list price too');
+  assert.equal(rCarbon.source, 'openrouter', '/api/cheapest ranks by the posted venue list price too');
   assert.equal(rCarbon.blend, 8);
   assert.equal(rCarbon.spot, false);
   assert.equal(rCarbon.spot_ask.source, 'surplus-spot');
   assert.equal(rCarbon.spot_ask.blend, 0.0013);
-  assert.equal(rest.body.cheapest[0].slug, 'openai-gpt-6-astra');
+  const rAstra = rest.body.cheapest.find((c) => c.slug === 'openai-gpt-6-astra');
+  assert.equal(rAstra.antseed_offer.blend, 0.08);
+  assert.equal(rAstra.blend, 20);
+  assert.equal(rest.body.cheapest[0].slug, 'z-ai-glm-5-3');
 });
 
 await test('v11: price_index returns today, yesterday, delta and history', async () => {
@@ -719,7 +745,7 @@ await test('v11: an unknown tool is isError:true with the tool list, not a proto
   assert.equal(r.res.status, 200, 'still a JSON-RPC result, not an error');
   assert.equal(result.isError, true);
   assert.ok(/unknown tool/i.test(payload.error));
-  assert.deepEqual(payload.tools.sort(), ['cheapest_models', 'diem', 'get_model_price', 'price_changes', 'price_index']);
+  assert.deepEqual(payload.tools.sort(), ['cheapest_models', 'diem', 'get_model_price', 'price_changes', 'price_index', 'venue_leaderboard']);
   // extra arguments to a tool that takes none are harmless (ignored)
   const extra = await callTool(worker, env, 'price_index', { nope: 1 });
   assert.equal(extra.result.isError, undefined);
@@ -785,7 +811,7 @@ await test('v11: a batch array answers every request in order and drops notifica
   assert.ok(Array.isArray(r.json), 'a batch answers an array');
   assert.deepEqual(r.json.map((x) => x.id), [1, 2, 3, 4], 'ids in order, the notification left out');
   assert.equal(r.json[0].result.serverInfo.name, 'inference-price-board');
-  assert.equal(r.json[1].result.tools.length, 5);
+  assert.equal(r.json[1].result.tools.length, 6);
   assert.ok(JSON.parse(r.json[2].result.content[0].text).staked > 0);
   assert.equal(r.json[3].error.code, -32601);
   // a batch of notifications only is 202 with no body
@@ -803,9 +829,9 @@ await test('v11: GET /mcp describes the endpoint and its tools; HTML for a brows
   assert.ok(j.res.headers.get('content-type').includes('application/json'));
   assert.equal(j.res.headers.get('access-control-allow-origin'), '*');
   assert.equal(j.json.endpoint, 'https://app-price-board.example/mcp');
-  assert.deepEqual(j.json.tool_names, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']);
+  assert.deepEqual(j.json.tool_names, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']);
   assert.ok(j.json.methods.includes('tools/call') && j.json.methods.includes('initialize'));
-  assert.equal(j.json.tools.length, 5);
+  assert.equal(j.json.tools.length, 6);
   assert.ok(j.json.examples.curl.includes('/mcp'));
   const h = await get(worker, env, '/mcp', { accept: 'text/html' });
   assert.equal(h.res.status, 200);
@@ -813,7 +839,7 @@ await test('v11: GET /mcp describes the endpoint and its tools; HTML for a brows
   assert.ok(h.text.startsWith('<!doctype html>'));
   // v14: GET /mcp with Accept: text/html is the install page
   assert.ok(h.text.includes('Put the price board in your agent'), 'the install page headline');
-  for (const t of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']) {
+  for (const t of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']) {
     assert.ok(h.text.includes(t), `the page names ${t}`);
   }
   assert.ok(!/src="https?:/.test(h.text), 'nothing loaded from outside');
@@ -842,7 +868,7 @@ await test('v11: /mcp is linked from the board header, /stats nav, llms.txt, sit
   assert.ok(stats.text.includes('href="/mcp"'), '/stats nav links to /mcp');
   assert.ok(stats.text.includes('MCP for agents'), '/stats nav says MCP for agents');
   const llms = await get(worker, env, '/llms.txt');
-  for (const s of ['/mcp', 'tools/list', 'tools/call', 'get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', '-32601', 'isError']) {
+  for (const s of ['/mcp', 'tools/list', 'tools/call', 'get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', '-32601', 'isError']) {
     assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
   }
   const sm = await get(worker, env, '/sitemap.xml');
@@ -975,7 +1001,7 @@ await test('v14: GET /mcp with Accept: text/html is the install page — configs
   // keyless / free / read-only is said plainly
   assert.ok(t.includes('keyless') && t.includes('free') && t.includes('read-only'), 'keyless, free, read-only');
   // every tool, its arguments and one example output
-  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']) {
+  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']) {
     assert.ok(t.includes(`>${name}</h2>`), `the page has a panel for ${name}`);
   }
   assert.ok(t.includes('Arguments:'), 'each tool lists its arguments');
@@ -1056,7 +1082,7 @@ await test('v14: the server card at /.well-known/mcp.json and its alias describe
     assert.deepEqual(c.auth, { type: 'none', required: false }, 'no auth');
     assert.equal(c.authentication, 'none');
     assert.equal(c.read_only, true);
-    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']);
+    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']);
     assert.ok(c.tools.every((t) => t.description && t.inputSchema && t.inputSchema.type === 'object'), 'every tool has its schema');
     assert.equal(c.homepage, 'https://app-price-board.example/');
     assert.equal(c.docs, 'https://app-price-board.example/llms.txt');
@@ -1109,7 +1135,7 @@ await test('v14: the install page, the server card and the manifest are named in
   assert.equal(health.json.mcp.server_card, 'https://app-price-board.example/.well-known/mcp.json');
   assert.equal(health.json.mcp.server_card_alias, 'https://app-price-board.example/.well-known/mcp/server-card.json');
   assert.equal(health.json.mcp.no_key, true);
-  assert.deepEqual(health.json.mcp.tools, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem']);
+  assert.deepEqual(health.json.mcp.tools, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']);
   const nf = await get(worker, env, '/api/nope');
   assert.ok(nf.json.endpoints.includes('/.well-known/mcp.json'), 'the 404 endpoint list names the server card');
   assert.ok(nf.json.endpoints.includes('/.well-known/mcp/server-card.json'), 'and its alias');

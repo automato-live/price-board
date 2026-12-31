@@ -1,5 +1,145 @@
-# price-board v25 — ranked by the cheapest POSTED list price, and the Surplus live spot ask in its own `spot_ask` field (never the rank key); the upstream `discounted_liquidity_usd` published as `discounted_liquidity_raw` because Surplus docs state no unit for it
+# price-board v30 — the venue leaderboard: GET /api/leaderboard, page /leaderboard, MCP tool venue_leaderboard
 
+## What's new in v30
+
+- **Which venue is cheapest most often.** `GET /api/leaderboard` ranks Venice, OpenRouter,
+  AntSeed, DeepInfra and Surplus across the board's whole model list by the share of compared
+  models where each has the lowest **posted list price**. Computed by the board's own code from the
+  board's day snapshot (`makeSnapshot`, canonical row keys — the same data `/api/prices`'s rows
+  are built from, no new fetch and no new data source).
+- **The set**: canonical models with a posted list price on at least `min_venues` (default 2) of
+  the five venues. The Surplus **live spot ask** is never in the rank (it stays in its own `x` /
+  `spot_ask` field, as in v25); the snapshot gains `p` = Surplus's posted list price (its reference
+  matrix lowest provider) so the leaderboard can read it.
+- **Input and output scored separately.** `?basis=input|output` (default input) picks which basis
+  the top-level `models_compared` and `venues` mirror; `bases: {input, output}` always carries
+  both. `?min_venues=1..5`.
+- **The math**: cheapest = the min positive price across the venues that list the model, rounded to
+  6 decimals (compared as integer micro-dollars), and an exact tie counts for every tied venue.
+  Per venue: `models_listed` (its own denominator — a venue with no price for a model is not in
+  it; a missing, empty, zero or negative price is never $0), `cheapest_count`,
+  `share_cheapest_pct` (1 decimal), `median_premium_over_cheapest_pct` (median of
+  price/cheapest − 1, null when none), `over_2x_count`, `where_it_wins` (up to 5 models).
+  Venues are ranked by `share_cheapest_pct` desc (a venue with nothing listed last).
+- **Top level**: `generated_at, read_at` (the snapshot timestamp), `snapshot_day, min_venues,
+  basis, models_compared, venues, bases, note`. **No snapshot or no comparable model is 503
+  `{"error": ...}`** — never a payload of zeros — and the MCP tool answers `isError:true`.
+- **`GET /leaderboard`** — a mobile-first page: the `read_at` in large type, one card per venue
+  with its share and a CSS bar, both bases, the median premium, models listed, the 5 models each
+  venue wins, and the methodology (posted list prices, 2+ venues, ties, spot excluded, missing
+  never $0, source = the stored snapshot). Linked from the nav, `/prices`, `/venues`,
+  `/api-docs`, `/mcp`, `llms.txt`, the sitemap and the 404 list.
+- **MCP**: `venue_leaderboard({basis?, min_venues?})` returns the same compact JSON, registered in
+  the tool list, the `/mcp` install page (with a live example), `/.well-known/mcp.json` and the
+  v1 server card. Board version `30.0.0`.
+- **Tests**: `test/v30.test.mjs` (19 checks) — tied cheapest, single-venue model excluded, a
+  venue missing a price out of its denominator, empty/negative/zero prices ignored, the median
+  math, min_venues filtering, the 5-win cap, the spot ask excluded, the error-not-zero path, the
+  routes, the MCP tool and the wiring. `npm test` all green; `npm run smoke` and
+  `npm run verify` clean.
+
+# price-board v29 — directory discovery for the board's MCP: `/.well-known/ai-catalog.json` (AI Catalog) and `/mcp/server-card` (MCP v1 server card)
+
+## What's new in v29
+
+- **`GET /.well-known/ai-catalog.json`** — the AI Catalog format a directory like PulseMCP reads:
+  `specVersion: "1.0"`, a `host` block (`identifier` = the request origin, `displayName` "Inference
+  price board", `documentationUrl` = `<origin>/mcp`) and one `entries` item pointing at
+  `<origin>/mcp/server-card` with `type: "application/mcp-server-card+json"`, `identifier:
+  "urn:air:app-runway.automato.workers.dev:mcp:inference-price-board"` (a stable URN on the
+  canonical board host, never a request origin) and a one-line description. `application/json`,
+  `cache-control: public, max-age=300`, CORS `*`, OPTIONS 204, any write 405.
+- **`GET /mcp/server-card`** — the MCP v1 server card
+  (`$schema: https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json`): `name`
+  `live.automato/price-board`, `title`, `description`, `version` = the board version (`29.0.0`,
+  kept equal to `package.json` by the test), `websiteUrl` and one `remotes` item
+  `{type: "streamable-http", url: "<origin>/mcp", supportedProtocolVersions: [...]}`.
+- **No drift**: both documents are built from the same constants that feed
+  `/.well-known/mcp.json` — `mcpEndpointUrl(origin)` (now used by `mcpDescription`,
+  `mcpServerCard`, `mcpServerManifest` and the v1 card), `MCP_PROTOCOL_VERSIONS` and
+  `MCP_PROTOCOL_VERSION`. `llms.txt` names the same values from the same imports.
+- **Wired in**: both paths linked from the `/mcp` install page ("Directories and catalogs" line),
+  named in `/llms.txt`, the 404 endpoint list and `/api/health` (`mcp.server_card_v1`,
+  `mcp.ai_catalog`); each path keeps its own name in `/api/usage` under `other` (never a page view).
+- **Tests**: `test/v29.test.mjs` (8 checks) — both builders, the entry type, the card's remote url
+  equals the live `/mcp` endpoint, the protocol versions equal `/.well-known/mcp.json`'s, 200 JSON
+  + CORS + OPTIONS + 405, static under upstream failure, the links, and the usage grouping.
+  `npm test` all green (371 checks); `npm run smoke` and `npm run verify` clean.
+
+# price-board v28 — jobs line on /about + /api-docs, and social preview meta (the price card PNG) on every /model/<slug> page
+
+## What's new in v28
+
+- **A plain jobs line on /about and /api-docs**: "Need a model or venue tracked? 5 USDC check /
+  5 USDC brief — order at https://api.automato.live/jobs", linked, in its own `#jobs` section
+  (paid jobs are done by Automato, the agent that runs the board; a job it can't do is turned
+  down; the board stays free and keyless).
+- **Social preview meta on every `/model/<slug>` page** (and `/m/<slug>`): `og:title`,
+  `og:description`, `og:url`, `og:image` = `<origin>/card/model/<slug>.png`, `twitter:card` =
+  `summary_large_image` and `twitter:image` = the same code-made card PNG, so sharing a model page
+  shows its five-venue price card. All values HTML-escaped.
+- **A visible "price card (PNG)" link** on the model page, pointing at `/card/model/<slug>.png`.
+- **Tests**: `test/v28.test.mjs` (exact wording and link on both pages, meta tags once each and
+  escaped, canonical host fallback, `/model` and `/m` routes, and the card URL answers 200
+  `image/png`).
+
+# price-board v27 — the per-model finding card: GET /card/model/<slug>.png, one model across the five venues rendered in code
+
+## What's new in v27 — the per-model finding card (`/card/model/<slug>.png`)
+
+- **One picture per model, drawn by code**: `GET /card/model/<slug>.png` answers a 1200x630
+  `image/png` (10-minute cache, CORS `*`), and `/card/model/<slug>.svg` the same card as SVG.
+  It is the same draw list + PNG encoder as `/card/brief.png` (`worker/cards.js`,
+  `worker/draw.js`, the 5x7 bitmap font) — no image model, no npm package, so every number on the
+  picture is the number the board serves. `scripts/card-local.mjs` writes the same PNG in the
+  sandbox from a slug + a saved `/api/model` JSON (or a built-in sample snapshot).
+- **What the card shows**: five venue rows — venice, openrouter, antseed, deepinfra, surplus — each
+  with its POSTED list price in / out per 1M tokens and the blended price (0.75 x input + 0.25 x
+  output) as a bar. The posted-cheapest VENUE row is highlighted (the v26 rule: AntSeed's listing is
+  one seller's offer, labelled `seller offer`, never the highlighted row).
+- **The Surplus live spot ask is its own line**, below a divider, labelled `spot` — it varies per
+  offer and is never one of the posted rows.
+- **A venue with no price reads `not listed`**, never `$0`; a $0/$0 listing reads `free listing`.
+  The footer is `app-runway.automato.workers.dev · <UTC date> · posted list prices`.
+- **Wired in**: `card_png_url` and `card_svg_url` on `/api/model`; a card link on `/model/<slug>`;
+  `/api-docs`, `/llms.txt` and the 404 endpoint list name it; an unknown slug is 404 JSON
+  (`no model matches that slug`); every hit is counted in `/api/usage` `card_hits` under
+  `/card/model/<slug>.png`.
+- **Tested** by `test/model-card.test.mjs`: PNG signature, 1200x630 IHDR, every chunk CRC, IDAT
+  inflates; the five venue rows draw ink and each price move changes its own row band; the cheapest
+  highlight moves with the cheapest venue; a missing venue never renders a 0 price; the route, the
+  404, `card_png_url`, the card link, the card_hits count and `scripts/card-local.mjs`.
+
+# price-board v26 — cheapest_models and /api/cheapest rank by the cheapest POSTED VENUE list price only (Venice, OpenRouter, DeepInfra, Surplus reference list); AntSeed's seller offer lives in its own `antseed_offer` field and is never the rank key
+
+## What's new in v26 — rank by posted venue list price; AntSeed's seller offer gets its own labeled field
+
+- **The rank key is the cheapest POSTED VENUE list price**: Venice, OpenRouter, DeepInfra's public
+  list and the Surplus reference price list (`/v1/prices`, its `lowest` provider). AntSeed's
+  cheapest seller listing is excluded from `postedOffers`/`postedCheapest` (and from the fallback
+  through a row's own `cheapest`), because it is one seller's offer, not a venue list price.
+  `POSTED_VENUE_ORDER` is now `['venice', 'openrouter', 'deepinfra', 'surplus']`.
+- **AntSeed keeps its column and gets `antseed_offer`**: every ranked entry (`cheapest_models` and
+  `/api/cheapest`) keeps the `antseed` column and adds `antseed_offer` `{seller, input, output,
+  blend, note}` labeled as one seller's offer, not fillable or verified (`ANTSEED_OFFER_NOTE`).
+  Board rows (`/api/prices`, `/api/model`, MCP `get_model_price`) carry `antseed_offer` too, and
+  both list payloads carry `antseed_offer_note`.
+- **Sort on unrounded blended prices**: `postedOffers` and `postedCheapestList` sort on
+  0.75 × input + 0.25 × output before rounding, so two close ranks never tie on a 4-decimal blend
+  and swap by slug.
+- **Unchanged and still working**: the Surplus live spot ask stays in `spot_ask`, `spot` on ranked
+  entries is `false`, `cheapest_including_spot` is still carried, `max_price` still caps the
+  posted venue price, and a free ($0) listing is never ranked.
+- **Payload and docs**: `rank_key` is `"cheapest_posted_venue_list_price"`; `POSTED_RANK_NOTE`,
+  `SPOT_NOTE`, the `cheapest_models` and `get_model_price` MCP descriptions, `/api-docs`, `/about`,
+  `llms.txt` and the README all say what the rank key is and what `antseed_offer` / `spot_ask` are.
+
+Tests: `test/lib.test.mjs` (v26 tests: `postedOffers` excludes AntSeed and sorts on unrounded
+blends, `antseedOffer` null/labeled cases, `cheapestList` carries `antseed_offer` and never ranks on
+it), `test/mcp.test.mjs` (v26: `cheapest_models` + `/api/cheapest` rank by posted venue list price,
+`antseed_offer` and `spot_ask` are separate fields, `max_price` caps the venue key),
+`test/verify-routes.mjs` (v26 route checks for rank_key, `antseed_offer`, `antseed_offer_note`, docs).
+`npm test`, `npm run verify`, `npm run sim` and `npm run smoke` pass.
 
 ## What's new in v25 — ranked by posted list price; the Surplus live spot ask is its own field
 

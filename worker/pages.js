@@ -169,7 +169,7 @@ ${free.length ? `<section class="panel" id="free">
 </section>` : ''}
 <section class="panel" id="next">
 <h3>Next</h3>
-<p class="tiny muted">One model on its own page: <span class="mono">/model/&lt;slug&gt;</span> (every source, history chart, badge). Per venue: <a href="/venues">/venues</a>. What changed today: <a href="/changes">/changes</a>. A bill for your workload: <a href="/calculator">/calculator</a>. JSON: <a href="/api/prices" class="mono">/api/prices</a> · CSV: <a href="/api/prices.csv" class="mono">/api/prices.csv</a>.</p>
+<p class="tiny muted">One model on its own page: <span class="mono">/model/&lt;slug&gt;</span> (every source, history chart, badge). Per venue: <a href="/venues">/venues</a>. Which venue is cheapest most often: <a href="/leaderboard">/leaderboard</a>. What changed today: <a href="/changes">/changes</a>. A bill for your workload: <a href="/calculator">/calculator</a>. JSON: <a href="/api/prices" class="mono">/api/prices</a> · <a href="/api/leaderboard" class="mono">/api/leaderboard</a> · CSV: <a href="/api/prices.csv" class="mono">/api/prices.csv</a>.</p>
 </section>
 </main>`;
 
@@ -380,7 +380,8 @@ ${spSec}
 <ul class="tiny">
 <li>Blended price = 0.75 × input + 0.25 × output, USD per 1M tokens. Input and output are listed separately on <a href="/prices">/prices</a>; the blend is one stated assumption, so a different mix can move the winner.</li>
 <li>A model is matched across venues by its normalized id (vendor prefix stripped, case and punctuation ignored); an <span class="mono">e2ee-</span> model never matches its plain twin.</li>
-<li>Methods and sources in full: <a href="/about">/about</a>. Every raw number: <a href="/api/prices" class="mono">/api/prices</a>.</li>
+<li>Ranked across the whole model list: <a href="/leaderboard">/leaderboard</a> — which venue is cheapest most often, per venue and per price basis (input, output), from the same day snapshot.</li>
+<li>Methods and sources in full: <a href="/about">/about</a>. Every raw number: <a href="/api/prices" class="mono">/api/prices</a> · <a href="/api/leaderboard" class="mono">/api/leaderboard</a>.</li>
 </ul>
 </section>
 </main>`;

@@ -157,6 +157,9 @@ await check('card /card/brief.png', '/card/brief.png', { html: false, ct: 'image
 await check('card /card/overview.png', '/card/overview.png', { html: false, ct: 'image/png' });
 await check('card /card/spread.png?slug=', '/card/spread.png?slug=gemini-4-carbon', { html: false, ct: 'image/png' });
 await check('card /card/index.png', '/card/index.png', { html: false, ct: 'image/png' });
+await check('card /card/model/<slug>.png', '/card/model/gemini-4-carbon.png', { html: false, ct: 'image/png' });
+await check('card /card/model/<slug>.svg', '/card/model/gemini-4-carbon.svg', { html: false, ct: 'svg' });
+await check('card /card/model/<unknown> 404', '/card/model/no-such-model-xyz.png', { expect: 404, html: false, ct: 'application/json', json: true });
 await check('badge site', '/badge/site.svg', { html: false, ct: 'svg' });
 await check('badge model', '/badge/gemini-4-carbon.svg', { html: false, ct: 'svg' });
 await check('model page /model/<slug>', '/model/gemini-4-carbon', { html: true, crumb: true, note: 'v11 page, own stylesheet (not the v17 shell)' });
@@ -224,7 +227,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   push({ label: 'MCP POST initialize', path: '/mcp', status: init.status, ct: 'json', ok: init.status === 200 && initOk, notes: initOk ? 'serverInfo present' : 'NO serverInfo' });
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   let tools = []; try { tools = JSON.parse(list.text)?.result?.tools ?? []; } catch { /* noop */ }
-  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 5, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
+  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 6, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
   const argsFor = { inference_prices: { model: 'gemini-4-carbon' }, price_changes: {}, diem_stats: {}, list_models: {}, price_gap: {} };
   let id = 3;
   for (const t of tools) {
@@ -591,11 +594,12 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   try { cp = JSON.parse(JSON.parse(cm.text).result.content[0].text); } catch { /* ignore */ }
   const models = cp?.models ?? [];
   const carbon = models.find((m) => m.slug === 'gemini-4-carbon');
-  const okRank = cm.status === 200 && cp?.rank_key === 'cheapest_posted_list_price'
-    && /POSTED list price/.test(String(cp?.note ?? '')) && /spot_ask/.test(String(cp?.note ?? ''))
-    && models.length >= 1 && models.every((m) => m.spot === false && m.source !== 'surplus-spot' && ('spot_ask' in m))
+  const okRank = cm.status === 200 && cp?.rank_key === 'cheapest_posted_venue_list_price'
+    && /POSTED venue list price/.test(String(cp?.note ?? '')) && /spot_ask/.test(String(cp?.note ?? '')) && /antseed_offer/.test(String(cp?.note ?? ''))
+    && !!cp?.antseed_offer_note && /not fillable or verified/.test(String(cp.antseed_offer_note))
+    && models.length >= 1 && models.every((m) => m.spot === false && m.source !== 'surplus-spot' && m.source !== 'antseed' && ('spot_ask' in m) && ('antseed_offer' in m) && ('antseed' in m))
     && models.every((m, i) => i === 0 || models[i - 1].blend <= m.blend);
-  push({ label: 'v25 MCP cheapest_models ranks by posted list price', path: '/mcp', status: cm.status, ct: 'json', ok: okRank, notes: okRank ? 'rank_key=cheapest_posted_list_price, no model ranked on a spot ask' : 'rank_key=' + cp?.rank_key + ' models=' + JSON.stringify(models.map((m) => [m.slug, m.source, m.blend, m.spot])) });
+  push({ label: 'v26 MCP cheapest_models ranks by posted venue list price', path: '/mcp', status: cm.status, ct: 'json', ok: okRank, notes: okRank ? 'rank_key=cheapest_posted_venue_list_price, no model ranked on a spot ask or an AntSeed seller offer' : 'rank_key=' + cp?.rank_key + ' models=' + JSON.stringify(models.map((m) => [m.slug, m.source, m.blend, m.spot])) });
   const okSpot = !!carbon && carbon.source === 'openrouter' && carbon.blend === 8 && carbon.spot === false
     && carbon.spot_ask && carbon.spot_ask.source === 'surplus-spot' && carbon.spot_ask.spot === true
     && carbon.spot_ask.input === 0.001 && carbon.spot_ask.output === 0.002 && carbon.spot_ask.blend === 0.0013
@@ -604,6 +608,12 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const astra = models.find((m) => m.slug === 'openai-gpt-6-astra');
   const okNull = !!astra && astra.spot_ask === null && astra.spot === false;
   push({ label: 'v25 a model with no live spot ask has spot_ask: null', path: '/mcp', status: cm.status, ct: 'json', ok: okNull, notes: okNull ? 'openai-gpt-6-astra spot_ask null, never 0' : 'astra=' + JSON.stringify(astra && { spot: astra.spot, spot_ask: astra.spot_ask }) });
+  const okAnt = !!astra && astra.source === 'venice' && astra.blend === 20 && astra.antseed && astra.antseed.seller === 'HallPass'
+    && !!astra.antseed_offer && astra.antseed_offer.seller === 'HallPass' && astra.antseed_offer.input === 0.04
+    && astra.antseed_offer.output === 0.2 && astra.antseed_offer.blend === 0.08
+    && /not fillable or verified/.test(String(astra.antseed_offer.note ?? ''))
+    && models[0]?.slug === 'z-ai-glm-5-3' && models[0]?.antseed_offer?.blend === 0.3;
+  push({ label: 'v26 AntSeed seller offer is in its own labeled antseed_offer field, never the rank key', path: '/mcp', status: cm.status, ct: 'json', ok: okAnt, notes: okAnt ? 'astra ranked venice 20, antseed_offer HallPass 0.08 (one seller, not fillable/verified); glm #1 at posted venice 2.6875 with antseed_offer 0.3' : 'astra=' + JSON.stringify(astra && { source: astra.source, blend: astra.blend, antseed: astra.antseed, antseed_offer: astra.antseed_offer }) + ' first=' + JSON.stringify(models[0] && [models[0].slug, models[0].blend, models[0].antseed_offer]) });
   const cap = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cheapest_models', arguments: { max_price: 1 } } });
   let capP = null;
   try { capP = JSON.parse(JSON.parse(cap.text).result.content[0].text); } catch { /* ignore */ }
@@ -613,8 +623,12 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const ch = await g('/api/cheapest?n=10');
   const chj = parse(ch.text);
   const rc = (chj?.cheapest ?? []).find((c) => c.slug === 'gemini-4-carbon');
-  const okRest = ch.status === 200 && (chj?.cheapest ?? []).every((c) => c.spot === false && ('spot_ask' in c)) && !!rc && rc.source === 'openrouter' && rc.blend === 8 && rc.spot_ask?.source === 'surplus-spot' && rc.spot_ask?.blend === 0.0013;
-  push({ label: 'v25 /api/cheapest ranks by posted list price + spot_ask', path: '/api/cheapest', status: ch.status, ct: 'application/json', ok: okRest, notes: okRest ? 'same shape as the MCP list: openrouter 8 ranked, spot_ask 0.0013 separate' : 'carbon=' + JSON.stringify(rc && { source: rc.source, blend: rc.blend, spot: rc.spot, spot_ask: rc.spot_ask }) });
+  const rAstra = (chj?.cheapest ?? []).find((c) => c.slug === 'openai-gpt-6-astra');
+  const okRest = ch.status === 200 && chj?.rank_key === 'cheapest_posted_venue_list_price' && !!chj?.antseed_offer_note
+    && (chj?.cheapest ?? []).every((c) => c.spot === false && c.source !== 'antseed' && ('spot_ask' in c) && ('antseed_offer' in c) && ('antseed' in c))
+    && !!rc && rc.source === 'openrouter' && rc.blend === 8 && rc.spot_ask?.source === 'surplus-spot' && rc.spot_ask?.blend === 0.0013
+    && !!rAstra && rAstra.blend === 20 && rAstra.antseed_offer?.blend === 0.08 && (chj?.cheapest ?? [])[0]?.slug === 'z-ai-glm-5-3';
+  push({ label: 'v26 /api/cheapest ranks by posted venue list price; antseed_offer + spot_ask separate', path: '/api/cheapest', status: ch.status, ct: 'application/json', ok: okRest, notes: okRest ? 'same shape as the MCP list: glm 2.6875 #1, carbon openrouter 8, astra 20 with antseed_offer 0.08, spot_ask 0.0013 separate' : 'carbon=' + JSON.stringify(rc && { source: rc.source, blend: rc.blend, spot: rc.spot, spot_ask: rc.spot_ask, antseed_offer: rc.antseed_offer }) });
   // /api/prices rows carry posted_cheapest, and the depth field is never a _usd name
   const pr = await g('/api/prices');
   const pj = parse(pr.text);
@@ -631,17 +645,17 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   // the MCP tool description and the pages say the rank key is a posted list price
   const tl = await mcpPost({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
   const cmDesc = (() => { try { return (JSON.parse(tl.text).result.tools.find((t) => t.name === 'cheapest_models').description ?? ''); } catch { return ''; } })();
-  const okDesc = /POSTED list price/.test(cmDesc) && /spot_ask/.test(cmDesc) && /never moves a model up the list/.test(cmDesc);
-  push({ label: 'v25 cheapest_models description states the rank key', path: '/mcp', status: tl.status, ct: 'json', ok: okDesc, notes: okDesc ? 'description names the posted rank key and spot_ask' : 'MISSING the rank-key wording in the tool description' });
+  const okDesc = /POSTED VENUE list price/.test(cmDesc) && /spot_ask/.test(cmDesc) && /antseed_offer/.test(cmDesc) && /never moves a model up the list/.test(cmDesc);
+  push({ label: 'v26 cheapest_models description states the venue rank key and antseed_offer', path: '/mcp', status: tl.status, ct: 'json', ok: okDesc, notes: okDesc ? 'description names the posted venue rank key, antseed_offer and spot_ask' : 'MISSING the v26 rank wording in the tool description' });
   const ad = await g('/api-docs', { accept: 'text/html' });
-  const okAd = ad.status === 200 && ad.text.includes('POSTED list price') && ad.text.includes('spot_ask');
-  push({ label: 'v25 /api-docs says ranked by posted list price', path: '/api-docs', status: ad.status, ct: 'text/html', ok: okAd, notes: okAd ? 'rank key + spot_ask documented' : 'MISSING the posted-rank wording on /api-docs' });
+  const okAd = ad.status === 200 && ad.text.includes('POSTED venue list price') && ad.text.includes('spot_ask') && ad.text.includes('antseed_offer');
+  push({ label: 'v26 /api-docs says ranked by posted venue list price', path: '/api-docs', status: ad.status, ct: 'text/html', ok: okAd, notes: okAd ? 'rank key + antseed_offer + spot_ask documented' : 'MISSING the posted-venue-rank wording on /api-docs' });
   const ab = await g('/about', { accept: 'text/html' });
-  const okAb = ab.status === 200 && ab.text.includes('Ranked by posted list price') && ab.text.includes('spot_ask') && ab.text.includes('discounted_liquidity_raw');
-  push({ label: 'v25 /about states the rank key and the depth rename', path: '/about', status: ab.status, ct: 'text/html', ok: okAb, notes: okAb ? 'rank key + spot_ask + depth note on /about' : 'MISSING the v25 notes on /about' });
+  const okAb = ab.status === 200 && ab.text.includes('Ranked by posted venue list price') && ab.text.includes('spot_ask') && ab.text.includes('antseed_offer') && ab.text.includes('discounted_liquidity_raw');
+  push({ label: 'v26 /about states the venue rank key and antseed_offer', path: '/about', status: ab.status, ct: 'text/html', ok: okAb, notes: okAb ? 'rank key + antseed_offer + spot_ask + depth note on /about' : 'MISSING the v26 notes on /about' });
   const ll = await g('/llms.txt');
-  const okLl = ll.status === 200 && ll.text.includes('POSTED list price') && ll.text.includes('spot_ask');
-  push({ label: 'v25 llms.txt states the posted rank key', path: '/llms.txt', status: ll.status, ct: 'text/plain', ok: okLl, notes: okLl ? 'llms.txt updated' : 'MISSING the posted-rank wording in llms.txt' });
+  const okLl = ll.status === 200 && ll.text.includes('POSTED VENUE list price') && ll.text.includes('spot_ask') && ll.text.includes('antseed_offer') && ll.text.includes('cheapest_posted_venue_list_price');
+  push({ label: 'v26 llms.txt states the posted venue rank key', path: '/llms.txt', status: ll.status, ct: 'text/plain', ok: okLl, notes: okLl ? 'llms.txt updated' : 'MISSING the posted-venue-rank wording in llms.txt' });
   stubFetch();
 }
 

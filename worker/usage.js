@@ -340,7 +340,7 @@ export const COUNT_FIELDS = ['total', 'page_views', 'api_calls', 'mcp_calls', 'c
 
 // The API endpoint names that keep their own path in the log; any other /api/... collapses to
 // /api/* so a scanner spraying random paths cannot create a row per guess.
-const KNOWN_API = new Set(['prices', 'prices.csv', 'model', 'changes', 'alerts', 'movers', 'cheapest', 'history', 'watchlist', 'diem', 'antseed', 'surplus', 'stats', 'health', 'board', 'usage', 'gaps', 'sellers']);
+const KNOWN_API = new Set(['prices', 'prices.csv', 'model', 'changes', 'alerts', 'movers', 'cheapest', 'history', 'watchlist', 'diem', 'antseed', 'surplus', 'stats', 'health', 'board', 'usage', 'gaps', 'sellers', 'leaderboard']);
 
 const SAFE_SEG = /^[a-z0-9][a-z0-9._-]{0,59}$/i;
 
@@ -365,6 +365,8 @@ export function normalizePath(pathname) {
   if (p === '/card') return { path: '/cards', path_group: 'page' };
   // v17: the multi-page research site — each page keeps its own name in top_paths, as a page view
   if (p === '/prices' || p === '/venues' || p === '/diem' || p === '/charts' || p === '/api-docs' || p === '/about') return { path: p, path_group: 'page' };
+  // v30: the venue leaderboard page keeps its own name as a page view
+  if (p === '/leaderboard') return { path: '/leaderboard', path_group: 'page' };
   const m = /^\/(?:m|model)\/([^/]+)$/.exec(p);
   if (m) {
     let slug = m[1];
@@ -374,6 +376,8 @@ export function normalizePath(pathname) {
   if (p === '/mcp') return { path: '/mcp', path_group: 'mcp' };
   // v14: the MCP server card keeps its own path (counted in `other`, like the chart embeds)
   if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json') return { path: p, path_group: 'other' };
+  // v29: the directory discovery pair keeps its own path too (counted in `other`, never a page view)
+  if (p === '/.well-known/ai-catalog.json' || p === '/mcp/server-card') return { path: p, path_group: 'other' };
   // v13: the embeddable charts keep their own path name so top_paths shows them, counted in `other`
   // (the /api/usage payload fields are unchanged)
   // (the extension is optional on the route, so /chart/gap counts as /chart/gap.svg too)
@@ -384,6 +388,13 @@ export function normalizePath(pathname) {
   if (p === '/sitemap.xml') return { path: '/sitemap.xml', path_group: 'sitemap' };
   if (p === '/robots.txt' || p === '/favicon.ico') return { path: p, path_group: 'other' };
   if (p === '/tool') return { path: '/tool', path_group: 'tool' };
+  // v27: the per-model finding card /card/model/<slug>.png|svg counts as a card hit (not `other`),
+  // under its own bounded path (/card/model/<slug>.png) so a hit list can show which models were drawn
+  const mcard = /^\/card\/model\/([^/]+)$/.exec(p); // with or without .png/.svg
+  if (mcard) {
+    const f = mcard[1];
+    return { path: SAFE_SEG.test(f) ? `/card/model/${f.toLowerCase()}` : '/card/model/*', path_group: 'card' };
+  }
   const card = /^\/card\/([^/]+)$/.exec(p);
   if (card) {
     const f = card[1];

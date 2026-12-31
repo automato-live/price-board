@@ -359,7 +359,8 @@ test('statCardSvg: every card is a clean standalone SVG naming its numbers; unkn
   assert.ok(diem.includes('<polyline'), 'diem card draws the stored-day trend');
   assert.ok(diem.includes('+10.19 DIEM since 2026-12-27'), 'and the delta since the first stored day');
   const cheapest = statCardSvg('cheapest', GOOD_STATS);
-  assert.ok(cheapest.includes('Cheapest to run') && cheapest.includes('antseed'));
+  assert.ok(cheapest.includes('Cheapest to run') && (cheapest.includes('venice') || cheapest.includes('openrouter')), 'v26: the cheapest card prints a posted venue source');
+  assert.equal(cheapest.includes('antseed'), false, 'v26: an AntSeed seller offer is never the rank key on the cheapest card');
   const ants = statCardSvg('antseed', GOOD_STATS);
   assert.ok(ants.includes('$11,739.19') && ants.includes('GesundAI') && ants.includes('57.1%'), 'antseed card has settled 24h, top seller and share');
   const surplus = statCardSvg('surplus', GOOD_STATS);
@@ -783,8 +784,8 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
   }
   assert.ok(xml.includes('<loc>https://board.example/api/daily-brief</loc>'), 'the daily brief is listed (v15)');
-  assert.equal((xml.match(/<loc>/g) || []).length, 18, 'duplicate slugs listed once; the MCP server card, the daily brief and the six v17 pages are listed too');
-  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 18, 'every url lastmod today');
+  assert.equal((xml.match(/<loc>/g) || []).length, 19, 'duplicate slugs listed once; the MCP server card, the daily brief, the six v17 pages and /leaderboard (v30) are listed too');
+  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 19, 'every url lastmod today');
   // v17: the multi-page research site
   for (const loc of ['https://board.example/prices', 'https://board.example/venues', 'https://board.example/diem', 'https://board.example/charts', 'https://board.example/api-docs', 'https://board.example/about']) {
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
@@ -792,7 +793,7 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
   assert.ok(!xml.includes('https://board.example//'), 'no double slash');
   // no slugs: still home, stats, changes, calculator and llms.txt
   const bare = sitemapXml({ origin: 'https://board.example', day: '2026-12-28', slugs: [] });
-  assert.equal((bare.match(/<loc>/g) || []).length, 15, 'the nine pre-v17 pages plus the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about)');
+  assert.equal((bare.match(/<loc>/g) || []).length, 16, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about) and /leaderboard (v30)');
   // default day is today's UTC date
   const today = new Date().toISOString().slice(0, 10);
   assert.ok(sitemapXml({ origin: 'https://board.example' }).includes(`<lastmod>${today}</lastmod>`));

@@ -25,7 +25,9 @@
 //   GET /api/changes               what changed vs the last stored UTC day snapshot
 //   GET /api/alerts                the same diff as JSON, shaped for alerts
 //   GET /api/movers?n=12           biggest movers since yesterday: largest price change per 1M tokens
-//   GET /api/cheapest?n=20         matched, priced models ranked by cheapest POSTED list price (v25)
+//   GET /api/cheapest?n=20         matched, priced models ranked by cheapest POSTED venue list price (v26)
+//   GET /api/leaderboard           v30: which venue is cheapest most often (posted list prices, 2+ venues)
+//   GET /leaderboard               v30: the same leaderboard as a mobile-first page
 //   GET /api/history?slug=<id>     price per source by day, from snapshots
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
@@ -40,7 +42,7 @@
 import {
   URLS, DIEM, BLEND, BLEND_BASIS,
   parseVenice, parseOpenRouter, parseAntSeed, parseDeepInfra, parseSurplusPrices, parseSurplusMarkets, marketsPayloadList, splitSpotRead,
-  buildRows, cheapestList, postedCheapest, spotAsk, POSTED_RANK_NOTE, freeRows, paidRows, modelPriceSummary,
+  buildRows, cheapestList, postedCheapest, spotAsk, antseedOffer, POSTED_RANK_NOTE, ANTSEED_OFFER_NOTE, freeRows, paidRows, modelPriceSummary,
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId, compactKey,
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
   annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
@@ -51,7 +53,7 @@ import {
 import {
   MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
   mcpHandleBody, mcpDescription, mcpDescriptionHtml, toolContent, toolError,
-  mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerManifest, exampleExcerpt,
+  mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerCardV1, mcpServerManifest, aiCatalog, exampleExcerpt,
   MCP_SESSION_HEADER, mcpSessionLabel, mcpIssueSessionId, mcpHasInitialize, mcpSafeClientLabel,
 } from './mcp.js';
 import { changesPageHtml } from './changes-page.js';
@@ -65,7 +67,7 @@ import {
   biggestGaps, sourceWins, diemTrend, antseedTrend, surplusTrend, historySparks, surplusStats, inferenceStats,
   priceIndex, mergePriceIndex, indexDelta, biggestMovers, dayChanges,
 } from './stats.js';
-import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml } from './cards.js';
+import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml, modelCardPng, modelCardSvg } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
 import {
   parseDays, parseTheme, gapSeries, changesSeries, gapChartSvg, changesChartSvg, unavailableChartSvg,
@@ -78,6 +80,9 @@ import {
   mcpCallEntities, MCP_ENTITY_CAP,
 } from './usage.js';
 import { dailyBrief, checkTextAgainstBrief, moveDirection as moveDirectionOf, BRIEF_CACHE_SECONDS, BRIEF_TEXT_MAX, BRIEF_BOARD_URL } from './brief.js';
+// v30: the venue leaderboard — /api/leaderboard, /leaderboard, MCP venue_leaderboard. Computed from
+// the same day snapshot /api/prices's rows come from (makeSnapshot, canonical row keys); no new fetch.
+import { venueLeaderboard, leaderboardPageHtml, parseMinVenues, LEADERBOARD_MIN_VENUES, LEADERBOARD_VENUES } from './leaderboard.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -1527,6 +1532,7 @@ async function mcpInstallPage(env, url) {
       price_changes: await mcpToolPriceChanges({}, env, board),
       price_index: await mcpToolPriceIndex({}, env, board),
       diem: await mcpToolDiem({}, env, board),
+      venue_leaderboard: await mcpToolVenueLeaderboard({}, env, board),
     };
     examples = {};
     for (const name of MCP_TOOL_NAMES) {
@@ -1846,9 +1852,11 @@ async function mcpToolGetModelPrice(args, env, board) {
         // comparison plus the Surplus live spot best ask, source "surplus-spot")
         cheapest: row.cheapest ?? null,
         cheapest_including_spot: row.cheapest_including_spot ?? null,
-        // v25: the cheapest POSTED list price on its own field, and the live Surplus spot ask as its
-        // own object — neither ever the other's stand-in
+        // v26: the cheapest POSTED VENUE list price on its own field (no AntSeed seller offer, no
+        // spot ask); AntSeed's cheapest seller offer as its own labeled field; and the live Surplus
+        // spot ask as its own object — none of them ever the other's stand-in
         posted_cheapest: row.posted_cheapest ?? postedCheapest(row),
+        antseed_offer: row.antseed_offer ?? antseedOffer(row),
         spot_ask: spotAsk(row),
         priciest: row.priciest ?? null,
         gap_pct: row.gap_pct ?? null,
@@ -1882,10 +1890,12 @@ async function mcpToolCheapestModels(args, env, board) {
   if (maxPrice !== null && (!Number.isFinite(maxPrice) || maxPrice < 0)) {
     return { err: 'max_price must be a number >= 0 (USD per 1M tokens, blended)' };
   }
-  // v25 (Ignace and Ines's MCP test): the rank key is the cheapest POSTED list price only —
-  // Venice, OpenRouter, AntSeed's cheapest paid listing, DeepInfra's public list and the Surplus
-  // reference price list. The Surplus live spot ask is a per-offer ask, not a list price, so it
-  // rides in its own `spot_ask` field on each model and never moves a model up the list.
+  // v26: the rank key is the cheapest POSTED VENUE list price only — Venice, OpenRouter,
+  // DeepInfra's public list and the Surplus reference price list (lowest provider listed). AntSeed's
+  // cheapest seller offer is ONE SELLER'S OFFER, not a venue list price: it is never the rank key
+  // and rides on each model as `antseed_offer` {seller, input, output, blend, note} beside the
+  // `antseed` column, labeled not fillable or verified. The Surplus live spot ask (v25) is a
+  // per-offer ask, not a list price: it rides in `spot_ask` and never moves a model up the list.
   let list = cheapestList(board.rows, 50);
   if (maxPrice !== null) list = list.filter((r) => r.blend !== null && r.blend !== undefined && r.blend <= maxPrice);
   const total = list.length;
@@ -1894,7 +1904,7 @@ async function mcpToolCheapestModels(args, env, board) {
     ok: {
       fetched_at: board.fetched_at,
       blend_basis: BLEND_BASIS,
-      rank_key: 'cheapest_posted_list_price',
+      rank_key: 'cheapest_posted_venue_list_price',
       modality,
       n,
       max_price: maxPrice,
@@ -1904,8 +1914,10 @@ async function mcpToolCheapestModels(args, env, board) {
       // v21: a `spot: true` anywhere in this payload is the live Surplus spot best ask (same
       // sentence as /api/daily-brief `spot_note`)
       spot_note: SPOT_NOTE,
+      // v26: the label for each model's antseed_offer (one seller's offer, not fillable/verified)
+      antseed_offer_note: ANTSEED_OFFER_NOTE,
       note: models.length
-        ? 'matched, priced models ranked by the cheapest POSTED list price (Venice, OpenRouter, AntSeed, DeepInfra, Surplus reference price list); a live Surplus spot ask is in spot_ask on each model, never the rank key; free ($0) listings are never ranked; a missing price is null, never 0'
+        ? 'matched, priced models ranked by the cheapest POSTED venue list price (Venice, OpenRouter, DeepInfra, Surplus reference price list; lowest provider listed); AntSeed seller offers are not the rank key: the antseed column and a separate antseed_offer (one seller\'s offer, not fillable or verified) ride on each model, as does the Surplus live spot ask in spot_ask — neither is the rank key; free ($0) listings are never ranked; a missing price is null, never 0'
         : (board.errors && Object.keys(board.errors).length
           ? 'no priced model matched: at least one source failed to answer on this read (see errors)'
           : 'no priced model matched this filter'),
@@ -2006,6 +2018,51 @@ async function mcpToolPriceIndex(args, env, board) {
   };
 }
 
+// ── v30: the venue leaderboard's snapshot ──
+// The leaderboard is computed from the board's day snapshot in the same compact shape makeSnapshot
+// writes (canonical row keys, one row per model) — the same data /api/prices's rows are built from,
+// no new fetch and no new data source. Read with the same strict loader the daily brief uses
+// (readSnapshotsStrict: null on a failed D1 read, [] when no day is stored yet):
+//   - the latest stored day, when its rows carry the v30 `p` (Surplus's posted list price);
+//   - otherwise (a snapshot written before v30, or no stored day at all) the day snapshot of THIS
+//     board read — the same makeSnapshot(board, today) every page writes, so today's leaderboard is
+//     never short a venue because the stored row predates the field.
+// Returns { snapshot } or { error, status } — a failed read is an error, never a snapshot of zeros.
+const snapshotHasSurplusPosted = (s) => Array.isArray(s?.rows) && s.rows.some((r) => r && typeof r === 'object' && 'p' in r);
+
+async function leaderboardSnapshot(env, board) {
+  const snaps = await readSnapshotsStrict(env, 60);
+  if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read', status: 503 };
+  const latest = snaps.length ? snaps[snaps.length - 1] : null;
+  if (latest && snapshotHasSurplusPosted(latest)) return { snapshot: latest };
+  const live = makeSnapshot(board, utcDay());
+  if (Array.isArray(live.rows) && live.rows.length > 0) return { snapshot: live };
+  if (latest) return { snapshot: latest };
+  return { error: 'no snapshot: no day snapshot is stored and this board read has no rows', status: 503 };
+}
+
+/** Parse the leaderboard query/args into { basis, minVenues } or { err, extra }. */
+function leaderboardArgs(basisRaw, minVenuesRaw) {
+  const mv = parseMinVenues(minVenuesRaw === undefined || minVenuesRaw === null ? '' : minVenuesRaw);
+  if (!mv.ok) return { err: mv.error, extra: { supported: { min_venues: '1..' + LEADERBOARD_VENUES.length } } };
+  const raw = basisRaw === undefined || basisRaw === null || basisRaw === '' ? 'input' : String(basisRaw).trim().toLowerCase();
+  if (raw !== 'input' && raw !== 'output') return { err: `basis "${raw}" is not supported: use "input" or "output"`, extra: { supported: ['input', 'output'] } };
+  return { basis: raw, minVenues: mv.value };
+}
+
+async function mcpToolVenueLeaderboard(args, env, board) {
+  // v30: the same payload GET /api/leaderboard serves, from the same stored snapshot. A bad arg is
+  // an honest tool error; no snapshot or no comparable model is an honest tool error too, never a
+  // payload of zeros.
+  const parsed = leaderboardArgs(args.basis, args.min_venues);
+  if (parsed.err) return { err: parsed.err, extra: parsed.extra };
+  const snapRes = await leaderboardSnapshot(env, board);
+  if (snapRes.error) return { err: snapRes.error, extra: { unavailable: true, min_venues: parsed.minVenues } };
+  const lb = venueLeaderboard(snapRes.snapshot, { minVenues: parsed.minVenues, basis: parsed.basis, generatedAt: nowIso() });
+  if (lb.error) return { err: lb.error, extra: { unavailable: true, snapshot_day: snapRes.snapshot.day ?? null, min_venues: parsed.minVenues } };
+  return { ok: { fetched_at: board.fetched_at, ...lb } };
+}
+
 async function mcpToolDiem(args, env, board) {
   const d = board.diem ?? { unavailable: true };
   const at = board.matched_at ?? board.fetched_at ?? null;
@@ -2049,6 +2106,7 @@ const MCP_RUNNERS = {
   price_changes: mcpToolPriceChanges,
   price_index: mcpToolPriceIndex,
   diem: mcpToolDiem,
+  venue_leaderboard: mcpToolVenueLeaderboard,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -2167,16 +2225,29 @@ async function handleApi(req, env, url, boardIn) {
       free_rows: freeRows(board.rows),
     });
   }
+  if (p === '/api/leaderboard') {
+    // v30: computed from the stored day snapshot (the same snapshot /api/changes and the brief read)
+    const parsed = leaderboardArgs(url.searchParams.get('basis'), url.searchParams.get('min_venues'));
+    if (parsed.err) return json({ error: parsed.err, fetched_at }, 400);
+    const snapRes = await leaderboardSnapshot(env, board);
+    if (snapRes.error) return json({ error: snapRes.error, fetched_at, min_venues: parsed.minVenues, unavailable: true }, snapRes.status ?? 503);
+    const snap = snapRes.snapshot;
+    const lb = venueLeaderboard(snap, { minVenues: parsed.minVenues, basis: parsed.basis, generatedAt: nowIso() });
+    if (lb.error) return json({ error: lb.error, fetched_at, snapshot_day: snap.day ?? null, min_venues: parsed.minVenues, unavailable: true }, lb.status ?? 503);
+    return json({ fetched_at, ...lb });
+  }
   if (p === '/api/cheapest') {
     const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 20));
-    // v25: ranked by the cheapest POSTED list price; the Surplus live spot ask is in spot_ask on
-    // each entry and is never the rank key (same shape as the MCP cheapest_models models[])
+    // v26: ranked by the cheapest POSTED VENUE list price; AntSeed's seller offer is in the
+    // antseed column and its own antseed_offer field, and the Surplus live spot ask is in
+    // spot_ask on each entry — neither is the rank key (same shape as the MCP cheapest_models)
     return json({
       fetched_at,
       source: SOURCES,
       blend_basis: BLEND_BASIS,
-      rank_key: 'cheapest_posted_list_price',
+      rank_key: 'cheapest_posted_venue_list_price',
       spot_note: SPOT_NOTE,
+      antseed_offer_note: ANTSEED_OFFER_NOTE,
       note: POSTED_RANK_NOTE,
       cheapest: cheapestList(board.rows, n),
     });
@@ -2258,7 +2329,13 @@ async function handleApi(req, env, url, boardIn) {
     if (!row) return json({ error: 'no model matches that slug', slug, fetched_at, hint: 'GET /api/prices lists every slug' }, 404);
     const snaps = await loadSnapshots(env, 60);
     const history = historyFor(snaps, row.slug);
-    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, spot_note: SPOT_NOTE, model: row, answer: modelPriceSummary(row), history: history.days, history_note: history.days.length ? null : 'no stored snapshot holds this model yet' });
+    return json({
+      fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, spot_note: SPOT_NOTE, model: row, answer: modelPriceSummary(row),
+      // v27: the code-rendered finding card for this model (1200x630 PNG, the same card as SVG)
+      card_png_url: `${url.origin}/card/model/${encodeURIComponent(row.slug)}.png`,
+      card_svg_url: `${url.origin}/card/model/${encodeURIComponent(row.slug)}.svg`,
+      history: history.days, history_note: history.days.length ? null : 'no stored snapshot holds this model yet',
+    });
   }
   if (p === '/api/history') {
     const slug = url.searchParams.get('slug') ?? '';
@@ -2419,6 +2496,9 @@ async function handleApi(req, env, url, boardIn) {
         install_page: `${url.origin}/mcp` + ' (Accept: text/html)',
         server_card: `${url.origin}/.well-known/mcp.json`,
         server_card_alias: `${url.origin}/.well-known/mcp/server-card.json`,
+        // v29: the directory discovery pair
+        server_card_v1: `${url.origin}/mcp/server-card`,
+        ai_catalog: `${url.origin}/.well-known/ai-catalog.json`,
         registry_manifest: 'https://github.com/automato-live/price-board/blob/main/server.json',
         tools: MCP_TOOL_NAMES,
         no_key: true,
@@ -2489,7 +2569,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -2654,10 +2734,76 @@ async function routeRequest(request, env, ctx) {
           headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' },
         });
       }
+      // v29: directory discovery — the AI Catalog (GET /.well-known/ai-catalog.json) and the MCP v1
+      // server card it points at (GET /mcp/server-card), the pair PulseMCP-style directories read.
+      // Both are static JSON built from the same endpoint + protocol-version constants as the
+      // server card above (mcpEndpointUrl / MCP_PROTOCOL_VERSIONS), so they cannot drift.
+      if (p === '/.well-known/ai-catalog.json' || p === '/.well-known/ai-catalog.json/' || p === '/mcp/server-card' || p === '/mcp/server-card/') {
+        const isCatalog = p.startsWith('/.well-known/');
+        const doc = isCatalog ? aiCatalog(url.origin) : mcpServerCardV1(url.origin);
+        if (request.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-allow-headers': 'accept' } });
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response(JSON.stringify({ error: `method not allowed: GET the ${isCatalog ? 'AI Catalog' : 'server card'}`, allow: 'GET, OPTIONS' }), {
+            status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, OPTIONS', 'access-control-allow-origin': '*' },
+          });
+        }
+        return new Response(JSON.stringify(doc, null, 1), {
+          status: 200,
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' },
+        });
+      }
       if (p === '/api/prices.csv') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
         return new Response(boardCsv(board), { headers: { 'content-type': 'text/csv; charset=utf-8', 'cache-control': 'public, max-age=300', 'content-disposition': 'inline; filename="price-board.csv"' } });
+      }
+      // v27: /card/model/<slug>.png|svg — the per-model finding card: one model's posted list price
+      // across Venice, OpenRouter, AntSeed, DeepInfra and Surplus (in / out per 1M tokens), the
+      // posted-cheapest venue row highlighted, the Surplus live spot ask on its own line labelled
+      // "spot", a venue with no price as "not listed" (never $0), footer board host · UTC date ·
+      // posted list prices. Code-rendered by the same draw list + PNG encoder as /card/brief.png
+      // (no image model). An unknown slug is 404 JSON; every hit is counted in /api/usage card_hits.
+      const modelCardMatch = /^\/card\/model\/([^/]+?)(?:\.(png|svg))?\/?$/i.exec(p);
+      if (modelCardMatch) {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        let slug = modelCardMatch[1];
+        try { slug = decodeURIComponent(slug); } catch { /* keep the raw segment */ }
+        const row = findRow(board.rows, slug);
+        if (!row) {
+          return json({ error: 'no model matches that slug', slug, fetched_at: board.fetched_at, hint: 'GET /api/prices lists every slug', example: '/card/model/gemini-4-carbon.png' }, 404);
+        }
+        // no extension is the picture (PNG), like /card/model/<slug>.png
+        const format = (modelCardMatch[2] ?? 'png').toLowerCase();
+        const opts = { at: board.fetched_at, slug: row.slug };
+        if (format === 'png') {
+          const memKey = `model:${row.slug}:${board.fetched_at}`;
+          const hit = pngMem.get(memKey);
+          let pngBytes = hit && Date.now() - hit.at < CACHE_MS ? hit.bytes : null;
+          if (!pngBytes) {
+            const out = await modelCardPng(row, opts);
+            pngBytes = out.png;
+            pngMem.set(memKey, { at: Date.now(), bytes: pngBytes });
+            if (pngMem.size > PNG_MEM_MAX) pngMem.delete(pngMem.keys().next().value);
+          }
+          return new Response(pngBytes, {
+            headers: {
+              'content-type': 'image/png',
+              'cache-control': 'public, max-age=600',
+              'access-control-allow-origin': '*',
+            },
+          });
+        }
+        const svg = modelCardSvg(row, opts);
+        return new Response(svg, {
+          headers: {
+            'content-type': 'image/svg+xml; charset=utf-8',
+            'cache-control': 'public, max-age=600',
+            'access-control-allow-origin': '*',
+          },
+        });
       }
       // /card/<name>.svg and /card/<name>.png — the same card from one draw list, SVG or PNG
       const cardMatch = /^\/card\/([a-z0-9_-]+?)(?:\.(svg|png))?\/?$/i.exec(p);
@@ -2752,6 +2898,18 @@ async function routeRequest(request, env, ctx) {
         await storeDailySnapshot(env, board);
         const { stats } = await statsFor(env, board);
         return html(pricesPageHtml({ board, stats, fetchedAt: board.fetched_at, q: url.searchParams.get('q') ?? '', origin: url.origin }));
+      }
+      // v30: the venue leaderboard page — which venue is cheapest most often. Computed from the same
+      // day snapshot the board serves; an unavailable snapshot renders the page's unavailable state
+      // (never a page of zeros).
+      if (p === '/leaderboard' || p === '/leaderboard/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const snapRes = await leaderboardSnapshot(env, board);
+        const lb = snapRes.error
+          ? { error: snapRes.error, status: snapRes.status ?? 503 }
+          : venueLeaderboard(snapRes.snapshot, { minVenues: LEADERBOARD_MIN_VENUES, basis: 'input', generatedAt: nowIso() });
+        return html(leaderboardPageHtml({ lb, origin: url.origin, fetchedAt: board.fetched_at }));
       }
       if (p === '/venues' || p === '/venues/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });

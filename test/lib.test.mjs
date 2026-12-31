@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {
   normalizeId, compactKey, prefixMatch, parseVenice, parseOpenRouter, parseAntSeed,
   parseSurplusPrices, parseSurplusMarkets, parseDeepInfra, freeRows, paidRows, diemWithFallback,
-  buildRows, cheapestList, postedOffers, postedCheapest, postedCheapestList, spotAsk, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
+  buildRows, cheapestList, postedOffers, postedCheapest, postedCheapestList, antseedOffer, spotAsk, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
   modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel, round, surplusLowestAsk, surplusSpotEntry,
   modelPriceSummary,
   lastChangedFor, annotateLastChanged, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE,
@@ -652,14 +652,25 @@ test('blend weights are stated and consistent', () => {
   assert.equal(blend(null, null), null);
 });
 
-test('cheapestList ranks matched models by cheapest blend, skips unmatched', () => {
+test('cheapestList ranks matched models by cheapest posted venue list price, skips unmatched', () => {
   const list = cheapestList(rows, 20);
-  assert.equal(list[0].slug, 'openai-gpt-6-astra');
-  assert.equal(list[0].source, 'antseed');
-  assert.equal(list[0].antseed.seller, 'HallPass');
+  assert.equal(list[0].slug, 'gemini-3-6-flash', 'v26: the cheapest posted venue list price ranks first');
+  assert.equal(list[0].source, 'openrouter');
+  assert.equal(list[0].blend, 1.5);
   assert.equal(list.length, 5, 'matched rows only: 9 rows minus 4 unmatched');
   for (let i = 1; i < list.length; i++) assert.ok(list[i].blend >= list[i - 1].blend, 'sorted ascending');
   assert.equal(cheapestList(rows, 2).length, 2);
+  // AntSeed's cheap seller offer no longer ranks astra first: its posted venue key is 20, and the
+  // offer rides in its own labeled antseed_offer field beside the antseed column
+  const astra = list.find((x) => x.slug === 'openai-gpt-6-astra');
+  assert.equal(astra.source, 'venice', 'venice/openrouter tie at 20 keeps the earlier venue');
+  assert.equal(astra.blend, 20, 'ranked on posted venue list price, not the AntSeed seller offer 0.08');
+  assert.equal(astra.antseed.seller, 'HallPass', 'the antseed column is kept');
+  assert.equal(astra.antseed_offer.seller, 'HallPass');
+  assert.equal(astra.antseed_offer.input, 0.04);
+  assert.equal(astra.antseed_offer.output, 0.2);
+  assert.equal(astra.antseed_offer.blend, 0.08, 'the seller offer 0.75*0.04+0.25*0.2 = 0.08');
+  assert.ok(/one AntSeed seller/.test(astra.antseed_offer.note) && /not fillable or verified/.test(astra.antseed_offer.note), 'labeled as one seller offer, not fillable/verified');
 });
 
 // ── snapshots and diffs ──
@@ -1155,7 +1166,7 @@ test('v20 lastChangedBlock: rows carry an unchanged_label and the list is capped
 
 
 // ── v25: ranked by the cheapest POSTED list price; the Surplus live spot ask in its own field ──
-test('v25 postedOffers/postedCheapest: only posted list prices are rank candidates, a live spot ask never is', () => {
+test('v26 postedOffers/postedCheapest: posted VENUE list prices only — AntSeed seller offer and live spot ask are never rank candidates', () => {
   const r = {
     slug: 'm', matched: true, free: false,
     venice: { input: 4, output: 20, blend: 8 },
@@ -1166,23 +1177,86 @@ test('v25 postedOffers/postedCheapest: only posted list prices are rank candidat
     cheapest: { source: 'surplus', blend: 1.9864, input: 0.99321, output: 4.96605, spot: true },
   };
   const offers = postedOffers(r);
-  assert.deepEqual(offers.map((o) => o.source), ['antseed', 'deepinfra', 'surplus', 'venice', 'openrouter'], 'sorted by posted list price; the venice/openrouter 8 tie keeps venice (the earlier venue)');
+  assert.deepEqual(offers.map((o) => o.source), ['deepinfra', 'surplus', 'venice', 'openrouter'], 'sorted by posted venue list price; the venice/openrouter 8 tie keeps venice (the earlier venue); AntSeed 3.96 is not a candidate');
   assert.equal(offers.some((o) => o.spot === true), false, 'no spot ask is a posted candidate');
-  assert.equal(offers[0].source, 'antseed');
-  assert.equal(offers[0].blend, 3.96);
+  assert.equal(offers.some((o) => o.source === 'antseed'), false, 'no AntSeed seller offer is a posted venue candidate');
+  assert.equal(offers[0].source, 'deepinfra');
+  assert.equal(offers[0].blend, 4.375);
   const pc = postedCheapest(r);
-  assert.equal(pc.source, 'antseed', 'the posted rank key is AntSeed 3.96, not the Surplus live spot ask 1.9864');
+  assert.equal(pc.source, 'deepinfra', 'the posted venue rank key is DeepInfra 4.375, not AntSeed 3.96 and not the spot ask 1.9864');
   assert.equal(pc.spot, false);
-  assert.ok(/POSTED list price/.test(pc.note) && /spot_ask/.test(pc.note), 'the note says the rank key is a posted list price and where the spot ask lives');
+  assert.ok(/POSTED venue list price/.test(pc.note) && /spot_ask/.test(pc.note) && /antseed_offer/.test(pc.note), 'the note says the rank key is a posted venue list price and where antseed_offer and spot_ask live');
   // the Surplus reference list (lowest provider) is a posted list price and can win
   const r2 = { slug: 'm2', matched: true, free: false, venice: { input: 5, output: 25, blend: 10 }, surplus: { lowest: { input: 1, output: 2, blend: 1.25, provider: 'openrouter' } } };
   assert.equal(postedCheapest(r2).source, 'surplus');
   assert.equal(postedCheapest(r2).blend, 1.25);
   assert.equal(postedCheapest(r2).spot, false, 'the reference list price is not a spot ask');
+  // a row whose only offer is an AntSeed seller offer has no posted venue cheapest, never a 0
+  const onlyAnt = { slug: 'a', matched: true, free: false, antseed: { input: 0.1, output: 0.4, blend: 0.175, paid: true, seller: 'X' }, cheapest: { source: 'antseed', input: 0.1, output: 0.4, blend: 0.175, spot: false } };
+  assert.equal(postedOffers(onlyAnt).length, 0, 'the fallback through a row cheapest never lets antseed in');
+  assert.equal(postedCheapest(onlyAnt), null);
   // a free row and an unpriced row have no posted cheapest, never a 0
   assert.equal(postedCheapest({ slug: 'f', free: true, venice: { input: 0, output: 0, blend: 0 } }), null);
   assert.equal(postedCheapest({ slug: 'n', matched: true, free: false, venice: null }), null);
   assert.equal(postedCheapest(null), null);
+});
+
+test('v26 antseedOffer: one seller offer in its own field, labeled not fillable/verified; null when none', () => {
+  const a = antseedOffer({ antseed: { seller: 'HallPass', input: 0.04, output: 0.2, blend: 0.08, paid: true } });
+  assert.equal(a.seller, 'HallPass');
+  assert.equal(a.input, 0.04);
+  assert.equal(a.output, 0.2);
+  assert.equal(a.blend, 0.08);
+  assert.ok(/one AntSeed seller/.test(a.note) && /not a venue list price/.test(a.note) && /not fillable or verified/.test(a.note) && /never the rank key/.test(a.note));
+  assert.equal(antseedOffer({ antseed: { seller: 'Free', input: 0, output: 0, blend: 0, paid: false } }), null, 'a free $0 listing is not a seller offer');
+  assert.equal(antseedOffer({ antseed: null }), null);
+  assert.equal(antseedOffer({}), null);
+  assert.equal(antseedOffer(null), null);
+  // unrounded seller blend when only input/output are given
+  const b = antseedOffer({ antseed: { seller: 'S', input: 0.1234, output: 0.5678 } });
+  assert.equal(b.blend, 0.2345, '0.75*0.1234 + 0.25*0.5678 = 0.2345');
+});
+
+test('v26 cheapestList: AntSeed is never the rank key, antseed_offer sits beside the antseed column, and sorting uses unrounded blends', () => {
+  const rs = [
+    {
+      slug: 'cheap-antseed', name: 'Cheap AntSeed', matched: true, free: false,
+      venice: { input: 4, output: 20, blend: 8 },
+      openrouter: null, deepinfra: null, surplus: null,
+      antseed: { seller: 'HallPass', input: 0.04, output: 0.2, blend: 0.08, paid: true },
+    },
+    {
+      slug: 'cheap-venue', name: 'Cheap Venue', matched: true, free: false,
+      venice: null, openrouter: { input: 0.5, output: 1, blend: 0.625 }, deepinfra: null, surplus: null,
+      antseed: { seller: 'Other', input: 2, output: 8, blend: 3.5, paid: true },
+    },
+    // two rows whose 4-decimal blends tie at 0.1235 but whose unrounded blends differ:
+    // z-model 0.75*0.1234 + 0.25*0.1236 = 0.12345, a-model 0.75*0.1235 + 0.25*0.1235 = 0.1235
+    {
+      slug: 'z-model', name: 'Z Model', matched: true, free: false,
+      venice: null, openrouter: { input: 0.1234, output: 0.1236, blend: 0.1235 }, deepinfra: null, surplus: null, antseed: null,
+    },
+    {
+      slug: 'a-model', name: 'A Model', matched: true, free: false,
+      venice: null, openrouter: { input: 0.1235, output: 0.1235, blend: 0.1235 }, deepinfra: null, surplus: null, antseed: null,
+    },
+  ];
+  const list = cheapestList(rs, 10);
+  // the cheap AntSeed seller offer (0.08) does not move cheap-antseed above cheap-venue (0.625)
+  assert.deepEqual(list.map((x) => x.slug), ['z-model', 'a-model', 'cheap-venue', 'cheap-antseed'], 'posted venue blends, unrounded, ascending; antseed never ranks');
+  assert.equal(list[0].blend, 0.1235);
+  assert.equal(list[1].blend, 0.1235, 'both show 0.1235, but z-model raw 0.12345 beats a-model raw 0.1235');
+  const ant = list.find((x) => x.slug === 'cheap-antseed');
+  assert.equal(ant.source, 'venice', 'ranked on its posted venue list price 8');
+  assert.equal(ant.blend, 8);
+  assert.equal(ant.antseed.seller, 'HallPass', 'the antseed column is kept');
+  assert.equal(ant.antseed_offer.seller, 'HallPass');
+  assert.equal(ant.antseed_offer.blend, 0.08);
+  const venue = list.find((x) => x.slug === 'cheap-venue');
+  assert.equal(venue.source, 'openrouter');
+  assert.equal(venue.blend, 0.625);
+  assert.equal(venue.antseed_offer.blend, 3.5, 'its own seller offer is labeled separately, not ranked');
+  assert.equal(list.find((x) => x.slug === 'z-model').antseed_offer, null, 'no antseed listing: null, never 0');
 });
 
 test('v25 spotAsk: the live Surplus spot best ask in its own field, null when the row has none', () => {
@@ -1230,7 +1304,7 @@ test('v25 cheapestList: a live spot ask never moves a model up the list; it ride
   assert.equal(list[1].slug, 'expensive-model', 'order is posted price ascending: cheap 0.625 then expensive 8');
   assert.equal(list[0].blend <= list[1].blend, true);
   assert.equal(exp.posted_rank, true);
-  assert.ok(/POSTED list price/.test(exp.cheapest_note));
+  assert.ok(/POSTED venue list price/.test(exp.cheapest_note));
   // max_price now caps the POSTED price: the spot-discounted row is not included under a cap it only meets on the spot ask
   const capped = cheapestList(rs, 10).filter((x) => x.blend <= 2);
   assert.deepEqual(capped.map((x) => x.slug), ['cheap-model']);
@@ -1249,9 +1323,14 @@ test('v25 buildRows: every priced row carries posted_cheapest, and it is never t
   assert.equal(opus.cheapest.source, 'antseed');
   assert.equal(opus.cheapest.blend, 3.96, 'cheapest stays on posted list prices plus the trusted ask');
   assert.equal(opus.cheapest_including_spot.source, 'surplus-spot', 'the live spot ask is still in the including-spot comparison');
-  assert.equal(opus.posted_cheapest.source, 'antseed', 'posted_cheapest is the posted list price winner');
-  assert.equal(opus.posted_cheapest.blend, 3.96);
+  assert.equal(opus.posted_cheapest.source, 'venice', 'v26: posted_cheapest is the posted VENUE list price winner (venice/openrouter/surplus 8 tie keeps venice), never AntSeed 3.96 and never the spot ask');
+  assert.equal(opus.posted_cheapest.blend, 8);
   assert.equal(opus.posted_cheapest.spot, false);
+  assert.equal(opus.antseed_offer.seller, 'Apex Ant', 'AntSeed keeps its own labeled offer field');
+  assert.equal(opus.antseed_offer.input, 1.98);
+  assert.equal(opus.antseed_offer.output, 9.9);
+  assert.equal(opus.antseed_offer.blend, 3.96);
+  assert.ok(/not fillable or verified/.test(opus.antseed_offer.note));
   // the depth field is published as a raw upstream figure, never under a _usd name
   assert.equal(opus.surplus.spot.depth.discounted_liquidity_raw, 0);
   assert.equal(opus.surplus.spot.depth.discounted_liquidity_usd, undefined);
