@@ -1,4 +1,20 @@
 // worker/finding.js — v33: the day's named finding.
+// v39 (from Ines's second outside recount on New Eden #6425, 2026-12-31 ~22:1xZ):
+//   the 12-31 pick (deepseek-v4-flash-0731) was a NON-EVENT: the 12-30 stored snapshot had 0 rows
+//   for DeepInfra and 0 for Surplus (vs 45 and 123 on 12-31), so "the cheapest venue changed" was
+//   mostly two venues starting to be recorded. v39 fixes the picker and its JSON contract:
+//   (1) COMPARE ONLY VENUES STORED ON BOTH DAYS — a venue recorded on one of the two days only is
+//       never a price change; it is listed in change.venues_added / change.venues_removed;
+//   (2) a TIE THAT GROWS at the same cheapest price is labelled "tie_added", never "changed";
+//   (3) moved_venue is named ONLY when it was in the cheapest set on one of the two days (over
+//       both-day venues) and its OWN price moved — never because a competitor appeared/disappeared;
+//   (4) a model is PICKED only when the cheapest posted-list price itself moved on a venue stored
+//       on both days; otherwise pick = null with a machine-readable reasons[] (never a fabricated
+//       change) and headline = null;
+//   (5) the v36 power-of-ten both-sides guard, skipped[], cheapest_posted_list vs
+//       cheapest_including_asks and the named moved venue all stay;
+//   (6) a COVERAGE block: per venue, rows stored on the previous day, on today, and the overlap.
+//
 // v36 (from Ines's outside recount on New Eden #6403, 2026-12-31 ~21:03Z):
 //   (1) the POWER-OF-10 MOVE GUARD — a candidate is skipped when a venue's input AND output both
 //       moved by an exact power of ten between the two stored days (cur / prev = 10^k, k a
@@ -72,6 +88,32 @@ export const FINDING_POW10_TOL = 1e-6;
 export const FINDING_POW10_SCAN_CAP = 25;
 export const FINDING_POW10_REASON = 'exact_power_of_10_both_sides';
 
+/** v39: the both-days rule, carried in the JSON as `both_day_rule` and printed on the page. */
+export const FINDING_BOTH_DAY_RULE =
+  'a venue is compared between the two stored days ONLY when it is listed on BOTH days (stored on the previous stored day AND on this day). A venue recorded on only one of the two days is never counted as a price change: it is listed in change.venues_added (listed today, not stored on the previous day) or change.venues_removed (stored on the previous day, not listed today). The cheapest posted-list price is compared over the posted-list venues stored on BOTH days only, and a model is picked only when that cheapest posted-list price itself moved between the two days. A tie that grows at the same cheapest price (another venue arriving at or matching the already-cheapest price) is labelled "tie_added", never "changed".';
+
+/** v39: the change kinds for the cheapest venue set (posted list and all five venues). */
+export const FINDING_CHANGE_KINDS = [
+  'moved', // the cheapest price itself moved (the only kind that can be picked)
+  'tie_added', // same cheapest price; another venue arrived at / matched it (a growing tie)
+  'tie_removed', // same cheapest price; a tied venue left the tie
+  'set_changed_same_price', // same cheapest price; the set changed with the same size
+  'unchanged', // same cheapest price, same set
+  'no_comparison', // no previous stored day, the model is not listed there, or no both-day venue
+];
+
+/** v39: the machine-readable reason codes carried in `reasons` when pick is null. */
+export const FINDING_REASONS = {
+  no_earlier_stored_day: 'no earlier stored day: a change needs a stored day before this one, so nothing is picked',
+  no_both_day_posted_list_venue: 'no basket model is listed on a posted-list venue on BOTH stored days: there is nothing to compare',
+  no_both_day_venue_cheapest_move: 'no basket model\'s cheapest posted-list price moved on a venue stored on both days',
+  tie_added_only: 'the only cheapest-set changes are ties growing at the same cheapest price (tie_added), not a price move',
+  venues_added_unpriced: 'a venue newly recorded on this day (change.venues_added) is not a price change and is excluded from the comparison',
+  coverage_growth: 'the stored snapshot recorded more rows for at least one venue today than on the previous stored day (see coverage): an appearing venue is not a repricing',
+  unchanged: 'every both-day posted-list venue posted the same input price on both stored days',
+  all_candidates_skipped_by_power_of_10_guard: 'every candidate with a both-day cheapest move was skipped by the power-of-ten guard (see skipped)',
+};
+
 /** The pricing rule, carried in the JSON as `basis` and printed on the page. */
 export const FINDING_BASIS = {
   prices: 'price per 1M tokens (USD) for the model on each of the five venues: Venice (snapshot key v), OpenRouter (o), DeepInfra (d), Surplus (p: surplus.lowest, the cheapest provider behind Surplus\'s reference matrix, falling back to surplus.reference when no lowest provider is listed) — these four are the POSTED LIST PRICES — and AntSeed (a: its cheapest paid trusted listing, ONE SELLER\'S ASK, not a posted list price; see antseed_ask)',
@@ -81,7 +123,9 @@ export const FINDING_BASIS = {
   spot_ask: 'the Surplus live spot ask (snapshot key x) is excluded — it is a per-offer ask, not a posted list price',
   missing: 'a venue that does not list the model that day (no finite positive price for both input and output, or a free $0 listing) is "not listed": input_usd and output_usd are null, never $0',
   spread: 'spread_pct = cheapest input vs the next cheapest distinct input across the five venues; spread_max_pct = cheapest vs the most expensive input (the picker\'s second key); spread_posted_list_pct = the same gap over the posted-list venues only',
-  moved: 'moved_venue is the venue that moved that best explains the day (see moved_venue_rule); moved_venues lists every venue whose input or output changed between the two stored days, in board order',
+  moved: 'moved_venue is the venue that moved that best explains the day (see moved_venue_rule); moved_venues lists every venue whose input or output changed between the two stored days AND is listed on both of them, in board order',
+  both_days: 'v39: a venue is compared between the two stored days only when it is listed on BOTH days (stored on the previous stored day and on this day); a venue recorded on one day only is listed in change.venues_added / change.venues_removed and never counted as a price change. change.cheapest_posted_list_change_kind is one of moved | tie_added | tie_removed | set_changed_same_price | unchanged | no_comparison — only "moved" (the cheapest price itself moved) can be picked; a growing tie at the same price is "tie_added", never "changed"',
+  pick: 'v39: pick is the picked model (null when there is none); model mirrors it. A model is picked only when the cheapest posted-list price itself moved between the two stored days on a posted-list venue stored on BOTH days; otherwise pick is null, headline is null, and reasons[] lists the machine-readable reason codes (see reasons_detail). The coverage block shows, per venue, rows stored on the previous day, on today, and the overlap',
   power_of_10_guard: 'a candidate is skipped when any venue\'s input AND output both moved by an exact power of ten between the two stored days (cur / prev = 10^k, k a non-zero integer, relative tolerance 1e-6 on each side) — a decimal slip or unit/variant mismatch in one stored row, not a repricing; the picker falls back to the next candidate in the same order',
   pinned: 'pinned is true when ?day=<YYYY-MM-DD> asked for a stored day: the finding was computed from that snapshot day and its read_at (see pinned_note, day, read_at, snapshot_url); false when it used the latest stored day',
   source: 'the stored day snapshots only (D1 table snapshots) — the same rows GET /api/prices?snapshot=<day> serves; no fresh upstream read',
@@ -91,10 +135,11 @@ export const FINDING_BASIS = {
 export const FINDING_PICK_RULE = {
   pool: 'the fixed popular basket (POPULAR_BASKET, the same basket as /api/index): models whose row exists in the day\'s snapshot and that are listed on at least 3 of the five venues',
   rank: [
-    '1. cheapest venue changed vs the previous stored day (a model whose cheapest venue set differs from the previous stored day comes first; a model with no earlier stored day or not listed then has cheapest_venue_changed null and does not count as changed)',
+    '1. cheapest posted-list price moved on a venue stored on BOTH days (v39: change.cheapest_posted_list_change_kind is "moved" — the cheapest posted-list input among the venues listed on both stored days is a different number today; a model with no earlier stored day, not listed then, or whose only change is a growing tie (tie_added) does not qualify)',
     '2. largest input spread between the cheapest and the most expensive venue (spread_max_pct, descending)',
     '3. the fixed basket order (POPULAR_BASKET) — the deterministic tie-break',
   ],
+  pick: 'v39: only a candidate whose cheapest posted-list price itself moved on a venue stored on both days is picked. If no candidate qualifies, pick is null, headline is null and reasons[] says why (no_earlier_stored_day, no_both_day_venue_cheapest_move, tie_added_only, venues_added_unpriced, coverage_growth, unchanged, all_candidates_skipped_by_power_of_10_guard) — the board never fabricates a change out of a venue appearing, disappearing or a growing tie',
   guard: 'before a candidate is picked it is skipped when any venue\'s input AND output both moved by an exact power of ten between the two stored days (ratio 10^k, k a non-zero integer, relative tolerance 1e-6 on each side): the suspect move is listed in skipped with reason "exact_power_of_10_both_sides" and the next candidate in the same order is used. power_of_10_scan counts every model x venue row across ALL models in the two stored days that moved the same way (listed, capped at 25). If every candidate is skipped, the top-ranked one is returned with power_of_10_guard.all_candidates_skipped true',
   runners: 'the winner and the next 5 models in the same order (runners), skipping any candidate the power-of-10 guard skipped',
   pin: 'GET /api/finding?day=<YYYY-MM-DD> pins a stored day; the previous stored day before it is the change baseline',
@@ -110,7 +155,55 @@ export const FINDING_POW10_RULE =
 
 /** v36: how the venue that moved is chosen, carried in the JSON as `change.moved_venue_rule`. */
 export const FINDING_MOVED_RULE =
-  'moved_venue is the venue that moved that best explains the day: among the venues whose price changed between the two stored days, a venue whose membership in the cheapest venue set changed comes first, then the largest relative move (input when input moved, else output), then board order. moved_venues lists every venue that moved, in board order.';
+  'moved_venue is named ONLY when its own price moved AND it was in the cheapest set (over the venues listed on BOTH stored days, all five venues or the posted-list venues) on the previous day or on this day: it was the cheapest on both days and its own price moved, it became cheapest because its own posted-list price moved, or it was the cheapest and its own price move is what took the cheapest price away from it. A venue whose price moved but was never cheapest, or a venue that became cheapest only because a competitor appeared or disappeared (not stored on both days), is never named. Among the qualifying venues: one whose membership in the cheapest set changed comes first, then the largest relative move (input when input moved, else output), then board order. moved_venues lists every venue listed on BOTH days whose input or output changed, in board order.';
+
+/** v39: the coverage block — per venue, rows stored on the previous stored day, on today, and the
+ *  overlap (models listed on that venue on BOTH days). A venue with rows_prev_day 0 and rows_today
+ *  > 0 is an appearing venue (appeared_today: true): its prices are not a change. Never 0 when
+ *  there is no previous stored day: null. Pure. */
+export function findingCoverage(prevRows, curRows, prevDay, curDay) {
+  const prevByKey = prevDay ? rowsByKey(prevRows) : new Map();
+  const curByKey = rowsByKey(curRows);
+  const prevPrices = new Map();
+  for (const [key, row] of prevByKey) prevPrices.set(key, venuePrices(row));
+  const curPrices = new Map();
+  for (const [key, row] of curByKey) curPrices.set(key, venuePrices(row));
+  let bothModels = 0;
+  for (const key of curByKey.keys()) if (prevByKey.has(key)) bothModels += 1;
+  const venues = {};
+  for (const venue of INDEX_VENUES) {
+    let prevCount = 0;
+    let curCount = 0;
+    let both = 0;
+    for (const p of prevPrices.values()) if (p[venue]) prevCount += 1;
+    for (const [key, p] of curPrices) {
+      if (!p[venue]) continue;
+      curCount += 1;
+      const pp = prevPrices.get(key);
+      if (pp && pp[venue]) both += 1;
+    }
+    venues[venue] = {
+      venue,
+      label: labelOf(venue),
+      rows_prev_day: prevDay ? prevCount : null,
+      rows_today: curCount,
+      rows_both_days: prevDay ? both : null,
+      appeared_today: prevDay ? (prevCount === 0 && curCount > 0) : null,
+      disappeared_today: prevDay ? (prevCount > 0 && curCount === 0) : null,
+      rows_change_pct: prevDay && prevCount > 0 ? round1((curCount / prevCount - 1) * 100) : null,
+    };
+  }
+  return {
+    days: [prevDay ?? null, curDay ?? null],
+    models: {
+      rows_prev_day: prevDay ? prevByKey.size : null,
+      rows_today: curByKey.size,
+      rows_both_days: prevDay ? bothModels : null,
+    },
+    venues,
+    note: 'rows_prev_day / rows_today = stored snapshot rows that list that venue (a finite positive price for BOTH input and output, never a free row); rows_both_days = models listed on that venue on BOTH stored days — the only rows the change comparison uses. A venue with rows_prev_day 0 and rows_today > 0 (appeared_today: true) was simply not recorded on the previous day: its prices are not a change.',
+  };
+}
 
 const round1 = (n) => Math.round(n * 10) / 10;
 const round6 = (n) => Math.round(n * 1e6) / 1e6;
@@ -361,19 +454,70 @@ export function findingPrices(row) {
   };
 }
 
+/** v39: the lowest input price and every venue tied at it, over a venue list. { minMu, tied[] }
+ *  or null when none of the venues lists the model. Pure. */
+function minTied(prices, venues) {
+  const listed = (Array.isArray(venues) ? venues : []).filter((v) => prices && prices[v]);
+  if (!listed.length) return null;
+  let minMu = Infinity;
+  for (const v of listed) if (prices[v].input_mu < minMu) minMu = prices[v].input_mu;
+  return { minMu, tied: listed.filter((v) => prices[v].input_mu === minMu) };
+}
+
+/** v39: classify how the cheapest set changed between the two stored days. Pure.
+ *  kind: no_comparison | moved (the cheapest price itself moved) | tie_added (same price, a venue
+ *  arrived at / matched it) | tie_removed | set_changed_same_price | unchanged. */
+export function classifyCheapestChange(prev, cur) {
+  const base = {
+    kind: 'no_comparison',
+    prev_min_usd: prev ? round6(prev.minMu / 1e6) : null,
+    cur_min_usd: cur ? round6(cur.minMu / 1e6) : null,
+    prev_venues: prev ? prev.tied.slice() : [],
+    cur_venues: cur ? cur.tied.slice() : [],
+    added_venues: [],
+    removed_venues: [],
+    pct: null,
+    direction: null,
+  };
+  if (!prev || !cur) return base;
+  base.added_venues = cur.tied.filter((v) => !prev.tied.includes(v));
+  base.removed_venues = prev.tied.filter((v) => !cur.tied.includes(v));
+  if (prev.minMu !== cur.minMu) {
+    return {
+      ...base,
+      kind: 'moved',
+      pct: prev.minMu > 0 ? round1((cur.minMu / prev.minMu - 1) * 100) : null,
+      direction: cur.minMu > prev.minMu ? 'raised' : 'cut',
+    };
+  }
+  const added = base.added_venues.length;
+  const removed = base.removed_venues.length;
+  if (!added && !removed) return { ...base, kind: 'unchanged', pct: 0 };
+  if (added && !removed) return { ...base, kind: 'tie_added', pct: 0 };
+  if (removed && !added) return { ...base, kind: 'tie_removed', pct: 0 };
+  return { ...base, kind: 'set_changed_same_price', pct: 0 };
+}
+
 /** The change for one model against the previous stored day's row. Pure.
- *  Returns { vs_day, cheapest_venue_changed, previous_cheapest, cheapest_posted_list_changed,
- *  previous_cheapest_posted_list, moved_venue, moved_venues, moves, venues_added, venues_removed,
- *  reason } — the change flags are null (with a reason) when there is no earlier stored day or the
- *  model is not listed on it; never a made-up false. v36 adds the venues that moved and names the
- *  one that best explains the day (moved_venue, see FINDING_MOVED_RULE). */
+ *  v39: the comparison uses ONLY venues listed on BOTH stored days. A venue recorded on one day
+ *  only is listed in venues_added / venues_removed and never counted as a change; a growing tie at
+ *  the same cheapest price is labelled "tie_added", never "changed"; the cheapest flags are true
+ *  only when the cheapest price itself moved (null with a reason when there is no comparison).
+ *  Returns { vs_day, cheapest_venue_changed, cheapest_venue_change_kind,
+ *  cheapest_posted_list_changed, cheapest_posted_list_change_kind, cheapest_posted_list_move,
+ *  previous_cheapest, previous_cheapest_posted_list, both_day_venues, moved_venue, moved_venues,
+ *  moves, venues_added, venues_removed, reason }. */
 export function findingChange(cur, prevRow, prevDay) {
   const empty = {
     vs_day: prevDay ?? null,
     cheapest_venue_changed: null,
-    previous_cheapest: null,
+    cheapest_venue_change_kind: 'no_comparison',
     cheapest_posted_list_changed: null,
+    cheapest_posted_list_change_kind: 'no_comparison',
+    cheapest_posted_list_move: null,
+    previous_cheapest: null,
     previous_cheapest_posted_list: null,
+    both_day_venues: [],
     moved_venue: null,
     moved_venues: [],
     moves: [],
@@ -390,10 +534,24 @@ export function findingChange(cur, prevRow, prevDay) {
       reason: `the model is not listed on ${prevDay}: there is no earlier cheapest venue to compare`,
     };
   }
-  let prevMin = Infinity;
-  for (const v of prevListed) if (prevPrices[v].input_mu < prevMin) prevMin = prevPrices[v].input_mu;
-  const prevTied = prevListed.filter((v) => prevPrices[v].input_mu === prevMin);
-  const sameSet = prevTied.length === cur.cheapest_venues.length && prevTied.every((v, i) => v === cur.cheapest_venues[i]);
+  const venues_added = cur.listed.filter((v) => !prevPrices[v]);
+  const venues_removed = prevListed.filter((v) => !cur.prices[v]);
+  const bothDay = INDEX_VENUES.filter((v) => cur.prices[v] && prevPrices[v]);
+  if (!bothDay.length) {
+    const prevPlListed = FINDING_POSTED_LIST_VENUES.filter((v) => prevPrices[v]);
+    const plReason = !prevPlListed.length
+      ? `no posted-list venue lists the model on ${prevDay}`
+      : `no posted-list venue lists the model on BOTH ${prevDay} and this stored day`;
+    return {
+      ...empty,
+      venues_added,
+      venues_removed,
+      posted_list_reason: plReason,
+      reason: `no venue lists the model on BOTH ${prevDay} and this stored day: nothing can be compared`,
+    };
+  }
+
+  // the venues whose own price moved: listed on BOTH days only
   const moves = [];
   const moved_venues = [];
   for (const venue of INDEX_VENUES) {
@@ -415,64 +573,75 @@ export function findingChange(cur, prevRow, prevDay) {
     });
   }
 
-  // v36: the venue that moved that best explains the day
-  const prevCheapSet = new Set(prevTied);
-  const curCheapSet = new Set(cur.cheapest_venues);
-  const inSymDiff = (venue) => prevCheapSet.has(venue) !== curCheapSet.has(venue);
+  // the cheapest set over the BOTH-DAY venues: all five, and the posted-list venues only
+  const prevAll = minTied(prevPrices, bothDay);
+  const curAll = minTied(cur.prices, bothDay);
+  const allMove = classifyCheapestChange(prevAll, curAll);
+  const bothDayPl = bothDay.filter((v) => FINDING_POSTED_LIST_VENUES.includes(v));
+  const prevPl = minTied(prevPrices, bothDayPl);
+  const curPl = minTied(cur.prices, bothDayPl);
+  const plMove = classifyCheapestChange(prevPl, curPl);
+
+  const previous_cheapest = prevAll
+    ? {
+      venue: prevAll.tied[0], label: labelOf(prevAll.tied[0]),
+      input_usd: round6(prevAll.minMu / 1e6),
+      tied: prevAll.tied.length > 1, tied_with: prevAll.tied.slice(1),
+    }
+    : null;
+  const previous_cheapest_posted_list = prevPl
+    ? {
+      venue: prevPl.tied[0], label: labelOf(prevPl.tied[0]),
+      input_usd: round6(prevPl.minMu / 1e6),
+      output_usd: round6(prevPrices[prevPl.tied[0]].output_mu / 1e6),
+      tied: prevPl.tied.length > 1, tied_with: prevPl.tied.slice(1),
+    }
+    : null;
+
+  // v39: name the venue that moved ONLY when its OWN price moved and it was in the cheapest set
+  // (over the both-day venues, all five or the posted-list venues) on the previous day or today
+  const inSet = (venue, sets) => sets.some((s) => s && s.tied.includes(venue));
+  const prevSets = [prevAll, prevPl];
+  const curSets = [curAll, curPl];
   let moved_venue = null;
   if (moved_venues.length) {
-    const scored = moved_venues.map((m) => {
-      const side = m.input ?? m.output;
-      const rel = side && side.from > 0 && side.to > 0 ? Math.abs(Math.log10(side.to / side.from)) : 0;
-      return { m, sym: inSymDiff(m.venue) ? 0 : 1, rel, order: INDEX_VENUES.indexOf(m.venue) };
-    });
-    scored.sort((x, y) => (x.sym - y.sym) || (y.rel - x.rel) || (x.order - y.order));
-    moved_venue = { ...scored[0].m, cheapest_set_change: scored[0].sym === 0 };
+    const qualifying = moved_venues.filter((m) => inSet(m.venue, prevSets) || inSet(m.venue, curSets));
+    if (qualifying.length) {
+      const scored = qualifying.map((m) => {
+        const side = m.input ?? m.output;
+        const rel = side && side.from > 0 && side.to > 0 ? Math.abs(Math.log10(side.to / side.from)) : 0;
+        const wasCheapest = inSet(m.venue, prevSets);
+        const isCheapest = inSet(m.venue, curSets);
+        return { m, sym: wasCheapest !== isCheapest ? 0 : 1, rel, order: INDEX_VENUES.indexOf(m.venue), wasCheapest, isCheapest };
+      });
+      scored.sort((x, y) => (x.sym - y.sym) || (y.rel - x.rel) || (x.order - y.order));
+      moved_venue = { ...scored[0].m, cheapest_set_change: scored[0].sym === 0 };
+    }
   }
 
-  // v36: the same comparison over the posted list venues only (AntSeed excluded)
-  const prevPlListed = FINDING_POSTED_LIST_VENUES.filter((v) => prevPrices[v]);
-  let previous_cheapest_posted_list = null;
-  let cheapest_posted_list_changed = null;
-  let postedListReason = null;
-  if (!prevPlListed.length) {
-    postedListReason = `no posted-list venue lists the model on ${prevDay}`;
-  } else if (!cur.cheapest_posted_list) {
-    postedListReason = 'no posted-list venue lists the model on this stored day';
-  } else {
-    let prevPlMin = Infinity;
-    for (const v of prevPlListed) if (prevPrices[v].input_mu < prevPlMin) prevPlMin = prevPrices[v].input_mu;
-    const prevPlTied = prevPlListed.filter((v) => prevPrices[v].input_mu === prevPlMin);
-    previous_cheapest_posted_list = {
-      venue: prevPlTied[0],
-      label: labelOf(prevPlTied[0]),
-      input_usd: round6(prevPlMin / 1e6),
-      output_usd: round6(prevPrices[prevPlTied[0]].output_mu / 1e6),
-      tied: prevPlTied.length > 1,
-      tied_with: prevPlTied.slice(1),
-    };
-    const curPlTied = cur.cheapest_posted_list_venues ?? [];
-    cheapest_posted_list_changed = !(prevPlTied.length === curPlTied.length && prevPlTied.every((v, i) => v === curPlTied[i]));
-  }
-
-  return {
+  const out = {
     vs_day: prevDay,
-    cheapest_venue_changed: !sameSet,
-    previous_cheapest: {
-      venue: prevTied[0], label: labelOf(prevTied[0]),
-      input_usd: round6(prevMin / 1e6),
-      tied: prevTied.length > 1, tied_with: prevTied.slice(1),
-    },
-    cheapest_posted_list_changed,
-    ...(cheapest_posted_list_changed === null && postedListReason ? { posted_list_reason: postedListReason } : {}),
+    cheapest_venue_changed: allMove.kind === 'moved' ? true : (allMove.kind === 'no_comparison' ? null : false),
+    cheapest_venue_change_kind: allMove.kind,
+    cheapest_posted_list_changed: plMove.kind === 'moved' ? true : (plMove.kind === 'no_comparison' ? null : false),
+    cheapest_posted_list_change_kind: plMove.kind,
+    cheapest_posted_list_move: plMove,
+    previous_cheapest,
     previous_cheapest_posted_list,
+    both_day_venues: bothDay,
     moved_venue,
     moved_venues,
     moves,
-    venues_added: cur.listed.filter((v) => !prevPrices[v]),
-    venues_removed: prevListed.filter((v) => !cur.prices[v]),
+    venues_added,
+    venues_removed,
     reason: null,
   };
+  if (plMove.kind === 'no_comparison') {
+    out.posted_list_reason = prevPl
+      ? `no posted-list venue lists the model on BOTH ${prevDay} and this stored day`
+      : `no posted-list venue lists the model on ${prevDay}`;
+  }
+  return out;
 }
 
 /** Words the X editor blocks, checked on every headline this module builds. */
@@ -567,10 +736,13 @@ export function findingCandidate(model, order, curRow, prevRow, prevDay) {
   };
 }
 
-/** Compare two candidates by the documented picker rule. Pure. */
+/** Compare two candidates by the documented picker rule. Pure.
+ *  v39: key 1 is a REAL both-day move — the cheapest posted-list price itself moved on a
+ *  posted-list venue listed on BOTH stored days (change.cheapest_posted_list_change_kind ===
+ *  'moved'); a growing tie (tie_added) or a venue appearing is never a move. */
 export function compareCandidates(a, b) {
-  const ac = a.change?.cheapest_venue_changed === true ? 1 : 0;
-  const bc = b.change?.cheapest_venue_changed === true ? 1 : 0;
+  const ac = a.change?.cheapest_posted_list_change_kind === 'moved' ? 1 : 0;
+  const bc = b.change?.cheapest_posted_list_change_kind === 'moved' ? 1 : 0;
   if (ac !== bc) return bc - ac;
   const as = a.spread_max_pct === null || a.spread_max_pct === undefined ? -1 : a.spread_max_pct;
   const bs = b.spread_max_pct === null || b.spread_max_pct === undefined ? -1 : b.spread_max_pct;
@@ -640,29 +812,124 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
   // v36: the power-of-10 move guard — skip any candidate whose row carries a suspect move, and
   // fall back to the next candidate in the same documented order.
   const skipped = [];
-  const picked = [];
+  const eligible = [];
   ranked.forEach((c, i) => {
     if (c.suspect.length) {
       for (const s of c.suspect) skipped.push({ slug: c.slug, model_name: c.name, rank: i + 1, ...s });
     } else {
-      picked.push(c);
+      eligible.push(c);
     }
   });
-  const allSkipped = picked.length === 0;
-  const winner = allSkipped ? ranked[0] : picked[0];
-  const runners = picked.filter((c) => c !== winner).slice(0, FINDING_RUNNERS).map((c, i) => runnerOf(c, i + 2, base));
+  const allSkipped = eligible.length === 0;
+
+  // v39: pick a model ONLY when the cheapest posted-list price itself moved on a posted-list venue
+  // stored on BOTH stored days. Otherwise pick is null with reasons[] — never a fabricated change.
+  const movedEligible = eligible.filter((c) => c.change.cheapest_posted_list_change_kind === 'moved');
+  const winner = movedEligible[0] ?? null;
+  const coverage = findingCoverage(prev ? prev.rows : null, cur.rows, prevDay, cur.day);
+  const reasons = [];
+  if (!winner) {
+    if (!prev) {
+      reasons.push('no_earlier_stored_day');
+    } else {
+      const anyMoved = candidates.some((c) => c.change.cheapest_posted_list_change_kind === 'moved');
+      const anyTieAdded = candidates.some((c) => c.change.cheapest_posted_list_change_kind === 'tie_added');
+      const allUnchanged = candidates.every((c) => ['unchanged', 'no_comparison'].includes(c.change.cheapest_posted_list_change_kind));
+      const noBothPl = candidates.every((c) => !(c.change.both_day_venues ?? []).some((v) => FINDING_POSTED_LIST_VENUES.includes(v)));
+      if (noBothPl) reasons.push('no_both_day_posted_list_venue');
+      if (!anyMoved) reasons.push('no_both_day_venue_cheapest_move');
+      if (!anyMoved && anyTieAdded) reasons.push('tie_added_only');
+      if (!anyMoved && !anyTieAdded && allUnchanged && !noBothPl) reasons.push('unchanged');
+      if (allSkipped || (anyMoved && movedEligible.length === 0)) reasons.push('all_candidates_skipped_by_power_of_10_guard');
+      if (candidates.some((c) => (c.change.venues_added ?? []).length)) reasons.push('venues_added_unpriced');
+      if (Object.values(coverage.venues).some((v) => v.appeared_today === true)) reasons.push('coverage_growth');
+    }
+  }
+
+  const snapshot = leaderboardSnapshotBlock(cur, { origin: base });
+  const readAt = cur.fetched_at ?? null;
+  const scan = prev
+    ? { days: [prevDay, cur.day], ...powerOfTenScan(cur.rows, prev.rows) }
+    : { days: [null, cur.day], rows_compared: 0, count: null, listed: [], capped: false, cap: FINDING_POW10_SCAN_CAP, reason: 'no earlier stored day: nothing to compare' };
+  const pinnedNote = parsed.day
+    ? `pinned: true — ?day=${parsed.day} asked for this stored day; the finding was computed from snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}, and the stored day before it is the change baseline`
+    : `pinned: false — no day was requested, so the finding was computed from the latest stored snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}`;
+  const fallback = ranked[0] ?? null;
+  const runnerStart = winner ? 2 : 1;
+  const runners = (winner ? eligible.filter((c) => c !== winner) : eligible).slice(0, FINDING_RUNNERS).map((c, i) => runnerOf(c, i + runnerStart, base));
+  const guardBlock = {
+    rule: FINDING_POW10_RULE,
+    reasons: [FINDING_POW10_REASON],
+    skipped_entries: skipped.length,
+    candidates_skipped: new Set(skipped.map((s) => s.slug)).size,
+    all_candidates_skipped: allSkipped,
+    tolerance: FINDING_POW10_TOL,
+    days: prevDay ? [prevDay, cur.day] : [null, cur.day],
+    ...(allSkipped ? { note: 'every basket candidate had a venue move by an exact power of ten on both input and output between the two stored days: no model is picked (see reasons)' } : {}),
+  };
+  const basePayload = {
+    generated_at: generatedAt ?? new Date().toISOString(),
+    day: cur.day,
+    read_at: readAt,
+    snapshot_url: snapshot.snapshot_url,
+    pinned: Boolean(parsed.day),
+    pinned_note: pinnedNote,
+    baseline_day: prevDay ?? null,
+    pick: null,
+    pick_kind: null,
+    pick_reason: null,
+    reasons,
+    reasons_detail: reasons.map((code) => ({ code, meaning: FINDING_REASONS[code] ?? null })),
+    model: null,
+    venues: [],
+    cheapest: null,
+    cheapest_posted_list: null,
+    cheapest_including_asks: null,
+    next_cheapest: null,
+    next_posted_list: null,
+    priciest: null,
+    spread_pct: null,
+    spread_max_pct: null,
+    spread_posted_list_pct: null,
+    venues_listed: 0,
+    change: null,
+    coverage,
+    skipped,
+    power_of_10_guard: guardBlock,
+    power_of_10_scan: scan,
+    headline: null,
+    pricing_rule: FINDING_PRICING_RULE,
+    both_day_rule: FINDING_BOTH_DAY_RULE,
+    basis: FINDING_BASIS,
+    pick_rule: FINDING_PICK_RULE,
+    basket: FINDING_BASKET,
+    min_venues: FINDING_MIN_VENUES,
+    models_ranked: ranked.length,
+    runners,
+    fallback_model: fallback ? {
+      name: fallback.name,
+      slug: fallback.slug,
+      card_url: `${base}/card/model/${encodeURIComponent(fallback.slug)}.png`,
+      model_page_url: `${base}/m/${encodeURIComponent(fallback.slug)}`,
+      note: 'the top-ranked basket candidate by the same order — NOT a pick: it is here so a reader (or /history) has a model to look at when nothing was picked today',
+    } : null,
+    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap. ?day=<YYYY-MM-DD> pins a stored day (pinned).',
+  };
+  if (!winner) return basePayload;
   const winnerKey = basket[winner.order]?.key;
   const winnerRow = winnerKey ? curByKey.get(winnerKey) : null;
   const venues = findingVenues(winnerRow);
-  const snapshot = leaderboardSnapshotBlock(cur, { origin: base });
-  const readAt = cur.fetched_at ?? null;
   const change = {
     vs_day: winner.change.vs_day,
     cheapest_venue_changed: winner.change.cheapest_venue_changed,
+    cheapest_venue_change_kind: winner.change.cheapest_venue_change_kind,
     cheapest_posted_list_changed: winner.change.cheapest_posted_list_changed,
+    cheapest_posted_list_change_kind: winner.change.cheapest_posted_list_change_kind,
+    cheapest_posted_list_move: winner.change.cheapest_posted_list_move,
     previous_cheapest: winner.change.previous_cheapest,
     previous_cheapest_posted_list: winner.change.previous_cheapest_posted_list,
     ...(winner.change.posted_list_reason ? { posted_list_reason: winner.change.posted_list_reason } : {}),
+    both_day_venues: winner.change.both_day_venues,
     moved_venue: winner.change.moved_venue,
     moved_venues: winner.change.moved_venues,
     moved_venue_rule: FINDING_MOVED_RULE,
@@ -671,26 +938,21 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     venues_removed: winner.change.venues_removed,
     ...(winner.change.reason ? { reason: winner.change.reason } : {}),
   };
-  const scan = prev
-    ? { days: [prevDay, cur.day], ...powerOfTenScan(cur.rows, prev.rows) }
-    : { days: [null, cur.day], rows_compared: 0, count: null, listed: [], capped: false, cap: FINDING_POW10_SCAN_CAP, reason: 'no earlier stored day: nothing to compare' };
-  const pinnedNote = parsed.day
-    ? `pinned: true — ?day=${parsed.day} asked for this stored day; the finding was computed from snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}, and the stored day before it is the change baseline`
-    : `pinned: false — no day was requested, so the finding was computed from the latest stored snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}`;
+  const model = {
+    name: winner.name,
+    slug: winner.slug,
+    card_url: `${base}/card/model/${encodeURIComponent(winner.slug)}.png`,
+    card_svg_url: `${base}/card/model/${encodeURIComponent(winner.slug)}.svg`,
+    model_page_url: `${base}/m/${encodeURIComponent(winner.slug)}`,
+  };
   const payload = {
-    generated_at: generatedAt ?? new Date().toISOString(),
-    day: cur.day,
-    read_at: readAt,
-    snapshot_url: snapshot.snapshot_url,
-    pinned: Boolean(parsed.day),
-    pinned_note: pinnedNote,
-    model: {
-      name: winner.name,
-      slug: winner.slug,
-      card_url: `${base}/card/model/${encodeURIComponent(winner.slug)}.png`,
-      card_svg_url: `${base}/card/model/${encodeURIComponent(winner.slug)}.svg`,
-      model_page_url: `${base}/m/${encodeURIComponent(winner.slug)}`,
-    },
+    ...basePayload,
+    pick: model,
+    pick_kind: 'both_day_venue_cheapest_move',
+    pick_reason: 'posted_list_cheapest_price_moved_on_both_day_venues',
+    reasons: [],
+    reasons_detail: [],
+    model,
     venues,
     cheapest: winner.cheapest,
     cheapest_posted_list: winner.cheapest_posted_list,
@@ -703,27 +965,6 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     spread_posted_list_pct: winner.spread_posted_list_pct,
     venues_listed: winner.listed.length,
     change,
-    skipped,
-    power_of_10_guard: {
-      rule: FINDING_POW10_RULE,
-      reasons: [FINDING_POW10_REASON],
-      skipped_entries: skipped.length,
-      candidates_skipped: new Set(skipped.map((s) => s.slug)).size,
-      all_candidates_skipped: allSkipped,
-      tolerance: FINDING_POW10_TOL,
-      days: prevDay ? [prevDay, cur.day] : [null, cur.day],
-      ...(allSkipped ? { note: 'every basket candidate had a venue move by an exact power of ten on both input and output between the two stored days: the top-ranked candidate is returned with this flag — treat its move with care' } : {}),
-    },
-    power_of_10_scan: scan,
-    headline: null,
-    pricing_rule: FINDING_PRICING_RULE,
-    basis: FINDING_BASIS,
-    pick_rule: FINDING_PICK_RULE,
-    basket: FINDING_BASKET,
-    min_venues: FINDING_MIN_VENUES,
-    models_ranked: ranked.length,
-    runners,
-    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves): one popular model, its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded) and its cheapest price including AntSeed\'s seller ask, the venue that moved between the two stored days and what changed, and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest venue changed vs the previous stored day, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. ?day=<YYYY-MM-DD> pins a stored day (pinned).',
   };
   payload.headline = findingHeadline(payload);
   return payload;
@@ -750,6 +991,113 @@ const usd2 = (v) => (v === null || v === undefined ? 'not listed' : p1m(v));
 const claimOf = (c) => (c ? `${c.label} at ${p1m(c.input_usd)} in / ${p1m(c.output_usd)} out` : 'none');
 const tieTxt = (c) => (c && c.tied ? ` (tied with ${(c.tied_with ?? []).map(labelOf).join(', ')})` : '');
 
+// v39: shared page blocks (used by the picked page and the no-pick page).
+function findingSkippedHtml(f) {
+  const guard = f?.power_of_10_guard ?? {};
+  const scan = f?.power_of_10_scan ?? null;
+  const skipped = Array.isArray(f?.skipped) ? f.skipped : [];
+  const skippedRows = skipped.map((s) => `<tr><td class="left">${esc(s.model_name ?? s.slug)}</td><td class="left">${esc(s.venue_label ?? labelOf(s.venue))}</td><td>${esc(p1m(s.prev?.input))} / ${esc(p1m(s.prev?.output))}</td><td>${esc(p1m(s.cur?.input))} / ${esc(p1m(s.cur?.output))}</td><td class="left">${esc(`10^${s.k_in}`)} in, ${esc(`10^${s.k_out}`)} out · ${esc(String(s.reason ?? ''))}</td></tr>`).join('\n');
+  const skippedBlock = skipped.length
+    ? `<p class="tiny"><span class="pill bad">skipped</span> ${esc(String(skipped.length))} candidate move(s) the guard skipped, so the picker fell back to the next candidate in the same order:</p>
+<div class="scroll"><table class="fd-table"><thead><tr><th class="left">model</th><th class="left">venue</th><th>prev in / out</th><th>cur in / out</th><th class="left">reason</th></tr></thead><tbody>${skippedRows}</tbody></table></div>`
+    : '<p class="tiny muted">None: no candidate had a venue whose input AND output both moved by an exact power of ten between the two stored days.</p>';
+  const scanRows = (scan?.listed ?? []).map((s) => `<tr><td class="left">${esc(s.slug)}</td><td class="left">${esc(s.venue_label ?? labelOf(s.venue))}</td><td>${esc(p1m(s.prev?.input))} / ${esc(p1m(s.prev?.output))}</td><td>${esc(p1m(s.cur?.input))} / ${esc(p1m(s.cur?.output))}</td><td class="left">${esc(`10^${s.k_in}`)} in, ${esc(`10^${s.k_out}`)} out${s.same_k ? ' (same exponent)' : ''}</td></tr>`).join('\n');
+  const scanLine = scan
+    ? (scan.count === null
+      ? `<p class="tiny muted">Power-of-10 scan: ${esc(scan.reason ?? 'nothing to compare')}.</p>`
+      : `<p class="tiny muted">Power-of-10 scan over the two stored days (${esc((scan.days ?? []).filter(Boolean).join(' → '))}): <b>${esc(String(scan.count))}</b> of ${esc(String(scan.rows_compared))} model × venue rows present in both days moved by an exact power of ten on BOTH input and output${scan.capped ? ` (first ${esc(String(scan.listed.length))} listed)` : ''}. Every model in the two stored days, not just the basket.</p>${scanRows ? `<div class="scroll"><table class="fd-table"><thead><tr><th class="left">model</th><th class="left">venue</th><th>prev in / out</th><th>cur in / out</th><th class="left">move</th></tr></thead><tbody>${scanRows}</tbody></table></div>` : ''}`)
+    : '<p class="tiny muted">Power-of-10 scan: unavailable on this read.</p>';
+  return `<section class="panel" id="skipped">
+<h2 style="margin-top:0">Skipped moves — the power-of-10 guard</h2>
+<p class="tiny muted">${esc(FINDING_POW10_RULE)}</p>
+${skippedBlock}
+${scanLine}
+${guard.all_candidates_skipped ? `<p class="tiny"><span class="pill bad">all candidates skipped</span> ${esc(String(guard.note ?? ''))}</p>` : ''}
+</section>`;
+}
+
+/** v39: the coverage panel — per venue, rows stored on the previous day, on today, and the
+ *  overlap (models listed on that venue on BOTH days). */
+function coveragePanelHtml(f) {
+  const cov = f?.coverage ?? null;
+  if (!cov || !cov.venues) return '';
+  const days = (cov.days ?? []).filter(Boolean).join(' → ');
+  const rows = INDEX_VENUES.map((v) => {
+    const c = cov.venues[v] ?? {};
+    const prevTxt = c.rows_prev_day === null || c.rows_prev_day === undefined ? 'no earlier stored day' : String(c.rows_prev_day);
+    const bothTxt = c.rows_both_days === null || c.rows_both_days === undefined ? '—' : String(c.rows_both_days);
+    const note = c.appeared_today === true
+      ? 'appeared today — not recorded on the previous stored day, so its prices are NOT a change'
+      : c.disappeared_today === true
+        ? 'not listed today — disappeared from the snapshot, not a price change'
+        : (c.rows_change_pct === null || c.rows_change_pct === undefined ? '—' : `${c.rows_change_pct}% rows vs the previous day`);
+    const cls = c.appeared_today === true ? ' class="fd-ask"' : '';
+    return `<tr${cls}><td class="left"><b>${esc(c.label ?? labelOf(v))}</b> <span class="tiny muted">${esc(v)}</span></td><td>${esc(prevTxt)}</td><td>${esc(String(c.rows_today ?? '—'))}</td><td>${esc(bothTxt)}</td><td class="left">${esc(note)}</td></tr>`;
+  }).join('\n');
+  return `<section class="panel" id="coverage">
+<h2 style="margin-top:0">Coverage of the two stored days <span class="tiny muted">— ${esc(days || 'no earlier stored day')}</span></h2>
+<p class="tiny muted">${esc(cov.note ?? '')}</p>
+<div class="scroll"><table class="fd-table"><thead><tr><th class="left">venue</th><th>rows prev day</th><th>rows today</th><th>rows both days</th><th class="left">note</th></tr></thead><tbody>
+${rows}
+</tbody></table></div>
+<p class="tiny muted">Models in the stored snapshots: ${esc(String(cov.models?.rows_prev_day ?? '—'))} on the previous stored day, ${esc(String(cov.models?.rows_today ?? '—'))} today, ${esc(String(cov.models?.rows_both_days ?? '—'))} listed on both days.</p>
+</section>`;
+}
+
+function findingRuleHtml(f) {
+  const slug = f?.model?.slug ?? null;
+  const costLink = slug ? ` · what it costs to run this model: <a href="/cost?model=${encodeURIComponent(slug)}">/cost?model=${esc(slug)}</a>` : '';
+  return `<section class="panel" id="rule">
+<h2 style="margin-top:0">How the day's finding is picked</h2>
+<p class="tiny">${esc(FINDING_PICK_RULE.pool)}.</p>
+<ol class="tiny muted">${FINDING_PICK_RULE.rank.map((r) => `<li>${esc(r.replace(/^\d+\.\s*/, ''))}</li>`).join('')}</ol>
+<p class="tiny muted"><b>Pick.</b> ${esc(FINDING_PICK_RULE.pick)}</p>
+<p class="tiny muted"><b>Guard.</b> ${esc(FINDING_PICK_RULE.guard)}.</p>
+<p class="tiny muted">${esc(FINDING_PICK_RULE.runners)}. ${esc(FINDING_PICK_RULE.pin)}.</p>
+<p class="tiny muted"><b>Moved venue.</b> ${esc(FINDING_MOVED_RULE)}</p>
+<p class="tiny muted"><b>Both stored days.</b> ${esc(FINDING_BOTH_DAY_RULE)}</p>
+<p class="tiny muted"><b>Basis.</b> ${esc(FINDING_BASIS.prices)}. Ties: ${esc(FINDING_BASIS.ties)}. Spot ask: ${esc(FINDING_BASIS.spot_ask)}. Missing: ${esc(FINDING_BASIS.missing)}. Spreads: ${esc(FINDING_BASIS.spread)}. Pinned: ${esc(FINDING_BASIS.pinned)}. Source: ${esc(FINDING_BASIS.source)}.</p>
+<p class="tiny muted">JSON: <a href="/api/finding" class="mono">/api/finding</a> · <a href="/api-docs">/api-docs</a> · MCP tool <span class="mono">daily_finding</span> on <a href="/mcp">/mcp</a>${costLink} · <a href="/">the board</a>.</p>
+</section>`;
+}
+
+/** v39: the page when nothing was picked — the reasons why, the coverage of the two stored days,
+ *  the guard-skipped moves, the scan, the runners and the rules. Never a table of invented numbers. */
+function noPickPageBody(f, base) {
+  const readAt = f?.read_at ?? null;
+  const when = (iso) => (iso ? String(iso).replace('T', ' ').slice(0, 16) : '—');
+  const reasons = Array.isArray(f?.reasons) ? f.reasons : [];
+  const reasonsRows = reasons.map((code) => `<li><span class="mono">${esc(code)}</span> — ${esc(FINDING_REASONS[code] ?? '')}</li>`).join('\n');
+  const runnerRows = (f?.runners ?? []).map((r) => `<tr><td>${esc(String(r.rank))}</td><td class="left"><a href="/m/${encodeURIComponent(r.slug)}">${esc(r.name)}</a></td>
+<td class="left">${esc(r.cheapest_posted_list?.label ?? r.cheapest?.label ?? r.cheapest?.venue ?? '—')}</td><td>${esc(r.cheapest_posted_list ? p1m(r.cheapest_posted_list.input_usd) : (r.cheapest ? p1m(r.cheapest.input_usd) : '—'))}</td><td>${esc(String(r.spread_max_pct ?? '—'))}%</td>
+<td class="left">${r.moved_venue ? esc(r.moved_venue.label) : r.cheapest_venue_changed === true ? 'changed' : r.cheapest_venue_changed === false ? 'unchanged' : '—'}</td></tr>`).join('\n');
+  return `<main class="wrap">
+<header class="pagehead">
+  <h1>The day's named <em>finding.</em></h1>
+  <p class="sub">One popular model, its cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed's seller ask, the venue that moved, and what changed against the previous stored day — computed only from the board's stored daily snapshots. v39: a model is picked only when the cheapest posted-list price itself moved on a venue stored on both stored days.</p>
+</header>
+<section class="panel" id="finding">
+  <p class="fd-sub">Snapshot read ${esc(when(readAt))} UTC · snapshot day ${esc(f.day)} · pinned: ${esc(String(f.pinned === true))} — ${esc(String(f.pinned_note ?? ''))} · skipped by the power-of-10 guard: ${esc(String((f.skipped ?? []).length))}</p>
+  <p class="fd-head" id="fd-nopick">No named finding for ${esc(f.day)}: no popular model's cheapest posted-list price moved on a venue stored on both stored days.</p>
+  <p class="tiny muted">Machine-readable, and the exact numbers: <a href="/api/finding" class="mono">/api/finding</a> · snapshot rows: <a href="/api/prices?snapshot=${esc(f.day)}" class="mono">/api/prices?snapshot=${esc(f.day)}</a> · pick: <b>null</b> · headline: <b>null</b>.</p>
+</section>
+<section class="panel" id="nopick">
+<h2 style="margin-top:0">Why nothing was picked <span class="tiny muted">— reasons[]</span></h2>
+<ul class="tiny">${reasonsRows || '<li>no reason recorded</li>'}</ul>
+<p class="tiny muted">A model is picked only when the cheapest posted-list price itself moved between the two stored days on a posted-list venue stored on BOTH days. Otherwise pick is null and the reasons above say why: the board never turns a venue appearing, a growing tie or a missing day into a change.</p>
+</section>
+${coveragePanelHtml(f)}
+${findingSkippedHtml(f)}
+<section class="panel" id="runners">
+<h2 style="margin-top:0">The runners <span class="tiny muted">— the next ${esc(String((f.runners ?? []).length))} of ${esc(String(f.models_ranked))} basket models in the picker's order, guard-skipped candidates left out (not a pick)</span></h2>
+<div class="scroll"><table class="fd-table fd-runners"><thead><tr><th>#</th><th class="left">model</th><th class="left">cheapest posted list</th><th>in</th><th>max spread</th><th class="left">moved / changed</th></tr></thead><tbody>
+${runnerRows || '<tr><td class="left" colspan="6">no basket model on this stored day</td></tr>'}
+</tbody></table></div>
+</section>
+${findingRuleHtml(f)}
+</main>`;
+}
+
 /** GET /finding — the day's named finding as a page: the headline, the model's card, the two
  *  cheapest claims (posted list vs including AntSeed's ask), its five venues, the venue that moved
  *  and what changed against the previous stored day, the moves the power-of-10 guard skipped, the
@@ -764,7 +1112,7 @@ export function findingPageHtml({ f = null, origin = '', fetchedAt = null } = {}
     ? `<main class="wrap"><header class="pagehead"><h1>The day's named <em>finding.</em></h1>
 <p class="sub">One popular model, its cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed's seller ask, and what changed against the previous stored day — computed only from the board's stored daily snapshots.</p></header>
 <section class="panel" id="unavailable"><p><span class="pill bad">unavailable</span> <span class="tiny muted">${esc(err)} — a finding with no stored snapshot is unavailable, never a table of zeros.</span></p></section></main>`
-    : (() => {
+    : (!f.model ? noPickPageBody(f, base) : (() => {
       const c = f.cheapest;
       const cpl = f.cheapest_posted_list ?? null;
       const cia = f.cheapest_including_asks ?? c ?? null;
@@ -823,7 +1171,7 @@ export function findingPageHtml({ f = null, origin = '', fetchedAt = null } = {}
       return `<main class="wrap">
 <header class="pagehead">
   <h1>The day's named <em>finding.</em></h1>
-  <p class="sub">One popular model, its cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed's seller ask, the venue that moved, and what changed against the previous stored day — computed only from the board's stored daily snapshots.</p>
+  <p class="sub">One popular model, its cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed's seller ask, the venue that moved, and what changed against the previous stored day — computed only from the board's stored daily snapshots. v39: compared only between venues stored on BOTH days; a model is picked only when the cheapest posted-list price itself moved.</p>
 </header>
 <section class="panel" id="finding">
   <p class="fd-sub">Snapshot read ${esc(when(readAt))} UTC · snapshot day ${esc(f.day)} · ${esc(String(f.venues_listed))} of 5 venues listing · pinned: ${esc(String(f.pinned === true))} — ${esc(String(f.pinned_note ?? ''))} · skipped by the power-of-10 guard: ${esc(String(skipped.length))}</p>
@@ -858,36 +1206,26 @@ ${movesBlock}
 ${(ch.venues_added ?? []).length ? `<p class="tiny muted">Newly listed: ${esc(ch.venues_added.map(labelOf).join(', '))}.</p>` : ''}
 ${(ch.venues_removed ?? []).length ? `<p class="tiny muted">No longer listed: ${esc(ch.venues_removed.map(labelOf).join(', '))}.</p>` : ''}
 </section>
-<section class="panel" id="skipped">
-<h2 style="margin-top:0">Skipped moves — the power-of-10 guard</h2>
-<p class="tiny muted">${esc(FINDING_POW10_RULE)}</p>
-${skippedBlock}
-${scanLine}
-${guard.all_candidates_skipped ? `<p class="tiny"><span class="pill bad">all candidates skipped</span> ${esc(String(guard.note ?? ''))}</p>` : ''}
-</section>
+${coveragePanelHtml(f)}
+${findingSkippedHtml(f)}
 <section class="panel" id="runners">
 <h2 style="margin-top:0">The runners <span class="tiny muted">— the next ${esc(String((f.runners ?? []).length))} of ${esc(String(f.models_ranked))} basket models, guard-skipped candidates left out</span></h2>
 <div class="scroll"><table class="fd-table fd-runners"><thead><tr><th>#</th><th class="left">model</th><th class="left">cheapest posted list</th><th>in</th><th>max spread</th><th class="left">moved / changed</th></tr></thead><tbody>
 ${runnerRows || '<tr><td class="left" colspan="6">no other basket model on this stored day</td></tr>'}
 </tbody></table></div>
 </section>
-<section class="panel" id="rule">
-<h2 style="margin-top:0">How the day's finding is picked</h2>
-<p class="tiny">${esc(FINDING_PICK_RULE.pool)}.</p>
-<ol class="tiny muted">${FINDING_PICK_RULE.rank.map((r) => `<li>${esc(r.replace(/^\d+\.\s*/, ''))}</li>`).join('')}</ol>
-<p class="tiny muted"><b>Guard.</b> ${esc(FINDING_PICK_RULE.guard)}.</p>
-<p class="tiny muted">${esc(FINDING_PICK_RULE.runners)}. ${esc(FINDING_PICK_RULE.pin)}.</p>
-<p class="tiny muted"><b>Moved venue.</b> ${esc(FINDING_MOVED_RULE)}</p>
-<p class="tiny muted"><b>Basis.</b> ${esc(FINDING_BASIS.prices)}. Ties: ${esc(FINDING_BASIS.ties)}. Spot ask: ${esc(FINDING_BASIS.spot_ask)}. Missing: ${esc(FINDING_BASIS.missing)}. Spreads: ${esc(FINDING_BASIS.spread)}. Pinned: ${esc(FINDING_BASIS.pinned)}. Source: ${esc(FINDING_BASIS.source)}.</p>
-<p class="tiny muted">JSON: <a href="/api/finding" class="mono">/api/finding</a> · <a href="/api-docs">/api-docs</a> · MCP tool <span class="mono">daily_finding</span> on <a href="/mcp">/mcp</a> · what it costs to run this model: <a href="/cost?model=${encodeURIComponent(f.model.slug)}">/cost?model=${esc(f.model.slug)}</a> · <a href="/">the board</a>.</p>
-</section>
+${findingRuleHtml(f)}
 </main>`;
-    })();
+    })());
 
-  const headLabel = err ? 'unavailable' : (f.cheapest_posted_list ? `${f.model.name} cheapest posted list on ${f.cheapest_posted_list.label}` : `${f.model.name} posted-list prices`);
+  const headLabel = err
+    ? 'unavailable'
+    : (!f.model
+      ? `no named finding on ${f.day ?? 'this stored day'}`
+      : (f.cheapest_posted_list ? `${f.model.name} cheapest posted list on ${f.cheapest_posted_list.label}` : `${f.model.name} posted-list prices`));
   return pageShell({
     title: `The day's named finding — ${headLabel} — inference price board`,
-    description: 'The day\'s named finding from the inference price board: one popular model, its cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved and what changed against the previous stored day, and the deterministic picking rule with the power-of-10 move guard.',
+    description: 'The day\'s named finding from the inference price board (v39): one popular model picked ONLY when its cheapest posted-list price itself moved between the two stored days on a posted-list venue stored on BOTH days (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved and what changed, the coverage of the two stored days (rows per venue on the previous day, today and the overlap), and the deterministic picking rule with the power-of-10 move guard. A venue appearing, a growing tie (tie_added) or a disappearing competitor is never a price change: with no genuine move, pick is null, the headline is null and reasons[] says why.',
     active: 'finding',
     trail: [{ label: 'Finding' }],
     fetchedAt: readAt,

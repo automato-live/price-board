@@ -784,8 +784,8 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
   }
   assert.ok(xml.includes('<loc>https://board.example/api/daily-brief</loc>'), 'the daily brief is listed (v15)');
-  assert.equal((xml.match(/<loc>/g) || []).length, 21, 'duplicate slugs listed once; the MCP server card, the daily brief, the six v17 pages, /leaderboard (v30), /index (v31) and /finding (v33) are listed too');
-  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 21, 'every url lastmod today');
+  assert.equal((xml.match(/<loc>/g) || []).length, 22, 'duplicate slugs listed once; the MCP server card, the daily brief, the six v17 pages, /leaderboard (v30), /index (v31), /finding (v33) and /history (v38) are listed too');
+  assert.equal((xml.match(/<lastmod>2026-12-28<\/lastmod>/g) || []).length, 22, 'every url lastmod today');
   // v17: the multi-page research site
   for (const loc of ['https://board.example/prices', 'https://board.example/venues', 'https://board.example/diem', 'https://board.example/charts', 'https://board.example/api-docs', 'https://board.example/about']) {
     assert.ok(xml.includes(`<loc>${loc}</loc>`), `sitemap lists ${loc}`);
@@ -793,7 +793,7 @@ test('sitemapXml: home, /stats, /llms.txt and every /m/<slug>, absolute URLs, la
   assert.ok(!xml.includes('https://board.example//'), 'no double slash');
   // no slugs: still home, stats, changes, calculator and llms.txt
   const bare = sitemapXml({ origin: 'https://board.example', day: '2026-12-28', slugs: [] });
-  assert.equal((bare.match(/<loc>/g) || []).length, 18, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about), /leaderboard (v30), /index (v31) and /finding (v33)');
+  assert.equal((bare.match(/<loc>/g) || []).length, 19, 'the nine pre-v17 pages, the six v17 pages (/prices, /venues, /diem, /charts, /api-docs, /about), /leaderboard (v30), /index (v31), /finding (v33) and /history (v38)');
   // default day is today's UTC date
   const today = new Date().toISOString().slice(0, 10);
   assert.ok(sitemapXml({ origin: 'https://board.example' }).includes(`<lastmod>${today}</lastmod>`));

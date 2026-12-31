@@ -103,7 +103,10 @@ await test('findingChange: detects a changed cheapest venue set, lists input/out
   // a tie appearing changes the cheapest venue SET (ties counted)
   const cur3 = row('m', [1, 5], [1, 5], null, [4, 20], null);
   const ch3 = findingChange(findingPrices(cur3), prev, '2026-12-30');
-  assert.equal(ch3.cheapest_venue_changed, true, 'venice alone -> venice tied with openrouter is a change');
+  assert.equal(ch3.cheapest_venue_changed, false, 'v39: venice alone -> venice tied with openrouter at the SAME price is not a price change');
+  assert.equal(ch3.cheapest_venue_change_kind, 'tie_added', 'v39: a growing tie is labelled tie_added');
+  assert.equal(ch3.cheapest_posted_list_change_kind, 'tie_added');
+  assert.deepEqual(ch3.cheapest_posted_list_move.added_venues, ['openrouter']);
   // no earlier stored day: null + a reason, never a made-up false
   const chNone = findingChange(findingPrices(cur), null, null);
   assert.equal(chNone.vs_day, null);
@@ -141,63 +144,93 @@ const twoDays = () => ([
   ]),
 ]);
 
-await test('picker: a changed cheapest venue ranks first even against a larger spread; then the largest input spread between cheapest and most expensive; then the fixed basket order', () => {
+// v39: twoDays() with one genuine both-day move (venice cuts gemini-4-carbon 5 -> 1 on 12-31)
+const movedTwoDays = () => {
+  const days = twoDays();
+  days[0].rows[2] = row('gemini-4-carbon', [5, 25], [4, 20], null, [4, 15], null);
+  days[1].rows[2] = row('gemini-4-carbon', [1, 25], [4, 20], null, [4, 15], null);
+  return days;
+};
+
+await test('picker (v39): no genuine both-day posted-list price move -> pick null with reasons and the headline null; a genuine both-day move is picked even against a larger spread', () => {
   const out = dailyFinding(twoDays(), { origin: 'https://x.example', generatedAt: 't' });
   assert.equal(out.error, undefined, out.error);
   // the day is the latest stored day and the baseline is the stored day before it
   assert.equal(out.day, '2026-12-31');
-  assert.equal(out.change.vs_day, '2026-12-30');
-  // gemini-4-carbon's cheapest venue did not change here (venice 5 -> openrouter 2? no: venice is 5
-  // and openrouter is 2 on BOTH days), so the winner is the largest max spread: gpt-4o-mini (300%)
-  assert.equal(out.model.name, 'gpt-4o-mini');
-  assert.equal(out.cheapest.venue, 'venice');
-  assert.equal(out.cheapest.input_usd, 1);
-  assert.equal(out.spread_max_pct, 300);
-  assert.equal(out.spread_pct, 100, 'cheapest 1 vs next cheapest distinct 2');
-  assert.equal(out.change.cheapest_venue_changed, false);
-  assert.equal(out.change.moves.length, 0);
-  assert.deepEqual(out.runners.map((r) => r.name), ['gpt-4o', 'gemini-4-carbon', 'gpt-5']);
+  assert.equal(out.baseline_day, '2026-12-30');
+  // both stored days hold the same prices: nothing moved, so nothing is picked (v39 — never a fabricated change)
+  assert.equal(out.pick, null);
+  assert.equal(out.model, null);
+  assert.equal(out.headline, null, 'v39: the headline is null when pick is null');
+  assert.equal(out.change, null);
+  assert.ok(out.reasons.includes('no_both_day_venue_cheapest_move'), JSON.stringify(out.reasons));
+  assert.ok(out.reasons.includes('unchanged'), JSON.stringify(out.reasons));
+  // the runners are still ranked (largest max spread first, then basket order) but they are not a pick
+  assert.deepEqual(out.runners.map((r) => r.name), ['gpt-4o-mini', 'gpt-4o', 'gemini-4-carbon', 'gpt-5']);
+  assert.equal(out.runners[0].rank, 1);
   assert.equal(out.models_ranked, 4);
   assert.ok(out.runners.length <= FINDING_RUNNERS, 'at most 5 runners');
-  assert.equal(out.runners[0].rank, 2);
-  // now make gemini-4-carbon's cheapest venue change on the last day (venice was 2 on 12-30, 5 on 12-31)
+  assert.equal(out.runners[0].spread_max_pct, 300);
+  // a venue moving at the same cheapest price (set change, same price) is not a price move either
+  const samePrice = twoDays();
+  samePrice[0].rows[2] = row('gemini-4-carbon', [2, 25], [4, 20], null, [4, 15], null);
+  samePrice[1].rows[2] = row('gemini-4-carbon', [5, 25], [2, 20], null, [4, 15], null);
+  const outSame = dailyFinding(samePrice, { origin: 'https://x.example', generatedAt: 't' });
+  assert.equal(outSame.pick, null, 'cheapest posted-list price stayed $2 while the cheapest venue swapped: not a price move');
+  assert.ok(outSame.reasons.includes('no_both_day_venue_cheapest_move'));
+  // now a genuine both-day move: venice cuts gemini-4-carbon 5 -> 1 on the last day (posted-list, both days)
   const days = twoDays();
-  days[0].rows[2] = row('gemini-4-carbon', [2, 25], [4, 20], null, [4, 15], null);
+  days[0].rows[2] = row('gemini-4-carbon', [5, 25], [4, 20], null, [4, 15], null);
+  days[1].rows[2] = row('gemini-4-carbon', [1, 25], [4, 20], null, [4, 15], null);
   const out2 = dailyFinding(days, { origin: 'https://x.example', generatedAt: 't' });
-  assert.equal(out2.model.name, 'gemini-4-carbon', 'a changed cheapest venue beats a larger spread');
-  assert.equal(out2.cheapest.venue, 'openrouter', 'venice was 2 and openrouter 4 yesterday; today openrouter is 2 and venice 5');
-  assert.equal(out2.change.cheapest_venue_changed, true);
-  assert.equal(out2.change.previous_cheapest.venue, 'venice');
-  assert.equal(out2.change.previous_cheapest.input_usd, 2);
-  assert.deepEqual(out2.change.moves, [
-    { venue: 'venice', label: 'Venice', field: 'input', from: 2, to: 5 },
-    { venue: 'openrouter', label: 'OpenRouter', field: 'input', from: 4, to: 2 },
-  ]);
-  assert.ok(out2.runners.some((r) => r.name === 'gpt-4o-mini'), 'the former winner is a runner now');
+  assert.equal(out2.model.name, 'gemini-4-carbon', 'a genuine both-day move beats a larger spread');
+  assert.equal(out2.pick.slug, 'gemini-4-carbon');
+  assert.equal(out2.pick_kind, 'both_day_venue_cheapest_move');
+  assert.deepEqual(out2.reasons, []);
+  assert.equal(out2.change.vs_day, '2026-12-30');
+  assert.equal(out2.change.cheapest_posted_list_change_kind, 'moved');
+  assert.equal(out2.change.cheapest_posted_list_changed, true);
+  assert.equal(out2.cheapest.venue, 'venice');
+  assert.equal(out2.change.previous_cheapest_posted_list.venue, 'openrouter');
+  assert.equal(out2.change.previous_cheapest_posted_list.input_usd, 4);
+  assert.deepEqual(out2.change.moved_venues.map((m) => m.venue), ['venice']);
+  assert.equal(out2.change.moved_venue.venue, 'venice');
+  assert.equal(out2.change.moved_venue.input.direction, 'cut');
+  assert.ok(out2.headline.includes('Venice cut gemini-4-carbon'), out2.headline);
+  assert.ok(out2.runners.some((r) => r.name === 'gpt-4o-mini'), 'the largest-spread model is a runner now');
 });
 
-await test('picker: the fixed basket order is the deterministic tie-break; a model listed on fewer than 3 venues is never picked', () => {
-  const days = [snap('2026-12-31', [
-    row('gpt-4o', [1, 2], [2, 4], null, [2, 4], null),          // spread 100%
-    row('gpt-4o-mini', [1, 2], [2, 4], null, [2, 4], null),     // identical spread 100%, later in the basket
+await test('picker (v39): the fixed basket order is the deterministic tie-break; a model listed on fewer than 3 venues is never picked', () => {
+  // a genuine both-day move on claude-haiku-4-5 (venice 0.03 -> 0.01); its spread is huge
+  const days = [snap('2026-12-30', [
+    row('gpt-4o', [1, 2], [2, 4], null, [2, 4], null),
+    row('gpt-4o-mini', [1, 2], [2, 4], null, [2, 4], null),
     row('claude-sonnet-4-5', [0.01, 0.01], [100, 100], null, null), // 2 venues only -> excluded
-    row('claude-haiku-4-5', [0.01, 0.01], [100, 100], [1, 1], null), // 3 venues, huge spread -> wins
+    row('claude-haiku-4-5', [0.03, 0.01], [100, 100], [1, 1], null), // 3 venues, venice moved -> wins
+  ]), snap('2026-12-31', [
+    row('gpt-4o', [1, 2], [2, 4], null, [2, 4], null),
+    row('gpt-4o-mini', [1, 2], [2, 4], null, [2, 4], null),
+    row('claude-sonnet-4-5', [0.01, 0.01], [100, 100], null, null),
+    row('claude-haiku-4-5', [0.01, 0.01], [100, 100], [1, 1], null),
   ])];
   const out = dailyFinding(days, { origin: 'https://x.example', generatedAt: 't' });
   assert.equal(out.model.name, 'claude-haiku-4-5');
   assert.equal(out.venues_listed, 3);
   assert.equal(out.venues.find((v) => v.venue === 'deepinfra').listed, false);
   assert.equal(out.venues.find((v) => v.venue === 'deepinfra').input_usd, null, 'never $0');
-  // identical spreads -> the earlier basket entry wins
-  const tieDays = [snap('2026-12-31', [
+  // identical both-day moves -> the earlier basket entry wins (gpt-4o-mini before gpt-4o)
+  const tieDays = [snap('2026-12-30', [
+    row('gpt-4o-mini', [3, 2], [2, 4], null, [2, 4], null),
+    row('gpt-4o', [3, 2], [2, 4], null, [2, 4], null),
+  ]), snap('2026-12-31', [
     row('gpt-4o-mini', [1, 2], [2, 4], null, [2, 4], null),
     row('gpt-4o', [1, 2], [2, 4], null, [2, 4], null),
   ])];
   const out2 = dailyFinding(tieDays, { origin: 'https://x.example', generatedAt: 't' });
   assert.equal(out2.model.name, 'gpt-4o-mini', 'gpt-4o-mini comes before gpt-4o in POPULAR_BASKET');
   assert.ok(POPULAR_BASKET.findIndex((b) => b.name === 'gpt-4o-mini') < POPULAR_BASKET.findIndex((b) => b.name === 'gpt-4o'));
-  // compareCandidates directly
-  const cand = (order, changed, spread) => ({ order, spread_max_pct: spread, change: { cheapest_venue_changed: changed } });
+  // compareCandidates directly: a both-day price move first, then the spread, then the basket order
+  const cand = (order, moved, spread) => ({ order, spread_max_pct: spread, change: { cheapest_posted_list_change_kind: moved ? 'moved' : 'unchanged' } });
   const sorted = [cand(0, false, 500), cand(1, true, 10), cand(2, false, 900), cand(3, false, 900)].sort(compareCandidates);
   assert.deepEqual(sorted.map((c) => c.order), [1, 2, 3, 0]);
 });
@@ -210,14 +243,15 @@ await test('the basket is the same fixed popular basket as /api/index (FINDING_M
   assert.ok(/spot ask/i.test(FINDING_BASIS.spot_ask) && /excluded/.test(FINDING_BASIS.spot_ask));
   assert.ok(/never \$0/.test(FINDING_BASIS.missing));
   assert.ok(FINDING_PICK_RULE.rank.length === 3);
-  assert.ok(/cheapest venue changed/i.test(FINDING_PICK_RULE.rank[0]));
+  assert.ok(/cheapest posted-list price moved/i.test(FINDING_PICK_RULE.rank[0]), 'v39: key 1 is a genuine both-day posted-list price move');
   assert.ok(/most expensive/i.test(FINDING_PICK_RULE.rank[1]));
 });
 
 // ── 4. the headline ──
 await test('headline: one line, under 280 chars, voice-safe (no "going up", "buy", "10x", no "!"), and it names the model and the cheapest venue', () => {
   const days = twoDays();
-  days[0].rows[2] = row('gemini-4-carbon', [2, 25], [4, 20], null, [4, 15], null);
+  days[0].rows[2] = row('gemini-4-carbon', [5, 25], [4, 20], null, [4, 15], null);
+  days[1].rows[2] = row('gemini-4-carbon', [1, 25], [4, 20], null, [4, 15], null);
   const out = dailyFinding(days, { origin: 'https://x.example', generatedAt: 't' });
   const h = out.headline;
   assert.equal(typeof h, 'string');
@@ -229,16 +263,24 @@ await test('headline: one line, under 280 chars, voice-safe (no "going up", "buy
   for (const bad of [/going up/i, /\bbuy\b/i, /10x/i, /\d+x\b/i, /!/]) assert.ok(!bad.test(h), `no ${bad}`);
   // the no-earlier-day case, the tied case, the flat case and a long model name all stay safe
   const cases = [
-    dailyFinding([snap('2026-12-31', [row('gemini-4-carbon', [1, 1], [1, 1], null, [4, 4], null)])], { origin: 'https://x.example', generatedAt: 't' }),
-    dailyFinding([snap('2026-12-31', [row('gemini-4-carbon', [2, 4], [2, 4], null, [2, 4], null)])], { origin: 'https://x.example', generatedAt: 't' }),
-    dailyFinding([snap('2026-12-31', [row('deepseek-v4-1-flash-1214', [0.000127, 0.0004], [0.1575, 0.5], null, [0.3, 0.9], null)])], { origin: 'https://x.example', generatedAt: 't' }),
+    // a tie that grows at the same price (venice + openrouter both cut to 1)
+    dailyFinding([snap('2026-12-30', [row('gemini-4-carbon', [3, 3], [3, 3], null, [12, 12], null)]), snap('2026-12-31', [row('gemini-4-carbon', [1, 1], [1, 1], null, [4, 4], null)])], { origin: 'https://x.example', generatedAt: 't' }),
+    // every listing venue posts the same input price
+    dailyFinding([snap('2026-12-30', [row('gemini-4-carbon', [6, 12], [6, 12], null, [6, 12], null)]), snap('2026-12-31', [row('gemini-4-carbon', [2, 4], [2, 4], null, [2, 4], null)])], { origin: 'https://x.example', generatedAt: 't' }),
+    // a long model name and a sub-cent price
+    dailyFinding([snap('2026-12-30', [row('deepseek-v4-1-flash-1214', [0.000381, 0.0012], [0.1575, 0.5], null, [0.3, 0.9], null)]), snap('2026-12-31', [row('deepseek-v4-1-flash-1214', [0.000127, 0.0004], [0.1575, 0.5], null, [0.3, 0.9], null)])], { origin: 'https://x.example', generatedAt: 't' }),
   ];
   for (const c of cases) {
     assert.ok(c.headline.length < FINDING_HEADLINE_MAX, `length ${c.headline.length}: ${c.headline}`);
     assert.ok(headlineSafe(c.headline), `safe: ${c.headline}`);
   }
   assert.ok(/tied with OpenRouter/.test(cases[0].headline), cases[0].headline);
-  assert.ok(/same input price/.test(cases[1].headline), cases[1].headline);
+  assert.ok(/tied with OpenRouter, DeepInfra/.test(cases[1].headline), cases[1].headline);
+  // a single stored day has no earlier day to compare: nothing is picked and the headline is null
+  const oneDay = dailyFinding([snap('2026-12-31', [row('gemini-4-carbon', [1, 1], [1, 1], null, [4, 4], null)])], { origin: 'https://x.example', generatedAt: 't' });
+  assert.equal(oneDay.pick, null);
+  assert.equal(oneDay.headline, null);
+  assert.deepEqual(oneDay.reasons, ['no_earlier_stored_day']);
   // headlineSafe rejects the blocked words and over-long strings
   for (const bad of ['Prices going up today', 'Buy this model', '10x cheaper now', 'Great deal!', 'a'.repeat(281), 'line one\nline two']) {
     assert.equal(headlineSafe(bad), false, bad.slice(0, 30));
@@ -296,17 +338,24 @@ await test('dailyFinding: ?day pins a stored day and the stored day before IT is
   const latest = dailyFinding(days, { origin: 'https://x.example' });
   assert.equal(latest.day, '2026-12-31');
   assert.equal(latest.pinned, false);
-  assert.equal(latest.change.vs_day, '2026-12-30');
+  assert.equal(latest.baseline_day, '2026-12-30');
+  // v39: 12-31 is identical to 12-30 on every venue, so nothing is picked and there is no change object
+  assert.equal(latest.pick, null);
+  assert.equal(latest.model, null);
+  assert.equal(latest.headline, null);
+  assert.equal(latest.change, null);
+  assert.ok(latest.reasons.includes('no_both_day_venue_cheapest_move'), JSON.stringify(latest.reasons));
+  assert.ok(latest.reasons.includes('unchanged'), JSON.stringify(latest.reasons));
   // snapshot_url is the pinned read of the exact rows used
   const u = new URL(latest.snapshot_url);
   assert.equal(u.origin, 'https://x.example');
   assert.equal(u.searchParams.get('snapshot'), '2026-12-31');
   assert.equal(u.searchParams.get('read_at'), latest.read_at);
-  assert.equal(latest.model.card_url, 'https://x.example/card/model/gpt-4o-mini.png');
+  assert.equal(pin.model.card_url, 'https://x.example/card/model/gpt-4o-mini.png');
 });
 
 await test('dailyFinding: the payload carries the documented shape (model, venues, cheapest, spread_pct, change, headline, basis, runners, snapshot_url)', () => {
-  const days = twoDays();
+  const days = movedTwoDays();
   const out = dailyFinding(days, { origin: 'https://x.example', generatedAt: '2026-12-31T12:00:00.000Z' });
   for (const k of ['day', 'read_at', 'snapshot_url', 'model', 'venues', 'cheapest', 'next_cheapest', 'priciest', 'spread_pct', 'spread_max_pct', 'change', 'headline', 'basis', 'pick_rule', 'runners', 'basket', 'min_venues', 'models_ranked', 'note']) {
     assert.ok(k in out, `field ${k}`);
@@ -330,7 +379,7 @@ await test('dailyFinding: the payload carries the documented shape (model, venue
 });
 
 await test('findingPageHtml: renders the finding, its venues, the change, the runners and the picking rule; an error renders the unavailable panel, never zeros', () => {
-  const out = dailyFinding(twoDays(), { origin: 'https://x.example', generatedAt: 't' });
+  const out = dailyFinding(movedTwoDays(), { origin: 'https://x.example', generatedAt: 't' });
   const html = findingPageHtml({ f: out, origin: 'https://x.example' });
   for (const s of ['id="finding"', 'id="fd-headline"', 'id="venues"', 'id="change"', 'id="runners"', 'id="rule"', 'not listed', 'card/model/', 'Cheapest posted list', 'How the day\'s finding is picked', 'Ties:', 'spot ask']) {
     assert.ok(html.includes(s), `page has ${s}`);
@@ -380,6 +429,12 @@ await test('worker: GET /api/finding is 200 JSON with the documented fields from
   // store today's snapshot the normal way (the first /api/ request of the day stores it)
   const seed = await get('/api/leaderboard', {}, env);
   assert.equal(seed.status, 200);
+  // v39: seed a previous stored day whose posted-list venue prices are 3x today's (3x is not a power
+  // of ten), so a popular model has a genuine both-day cheapest posted-list price move to pick
+  const todaySnap = JSON.parse(db.rows.get(today).json);
+  const scale3 = (pair) => (Array.isArray(pair) ? [pair[0] * 3, pair[1] * 3] : pair);
+  const yRows = todaySnap.rows.map((rw) => ({ ...rw, v: scale3(rw.v), o: scale3(rw.o), d: scale3(rw.d), p: scale3(rw.p) }));
+  db.rows.set(yesterday, { day: yesterday, json: JSON.stringify({ day: yesterday, fetched_at: `${yesterday}T05:00:00.000Z`, rows: yRows }), created_at: `${yesterday}T05:00:00.000Z` });
   const before = calls.length;
   const r = await get('/api/finding', {}, env);
   assert.equal(r.status, 200);
@@ -399,9 +454,9 @@ await test('worker: GET /api/finding is 200 JSON with the documented fields from
   assert.ok(b.venues_listed >= 3);
   assert.ok(b.cheapest && b.cheapest.input_usd > 0);
   assert.ok(b.venues.every((v) => v.listed || (v.input_usd === null && v.output_usd === null)), 'a missing venue is null, never 0');
-  assert.equal(b.change.vs_day, null, 'one stored day: no earlier day to compare');
-  assert.equal(b.change.cheapest_venue_changed, null);
-  assert.ok(typeof b.change.reason === 'string' && b.change.reason.length > 0);
+  assert.equal(b.baseline_day, yesterday, 'v39: the stored day before today is the change baseline');
+  assert.equal(b.change.vs_day, yesterday);
+  assert.equal(b.change.cheapest_posted_list_change_kind, 'moved', 'the seeded 3x previous stored day is a genuine both-day move');
   assert.ok(typeof b.headline === 'string' && b.headline.length < FINDING_HEADLINE_MAX && headlineSafe(b.headline), b.headline);
   assert.ok(b.basis && /never \$0/.test(b.basis.missing));
   assert.ok(Array.isArray(b.runners));
@@ -462,12 +517,14 @@ await test('worker: two stored days give a real change; a cheapest venue that ch
   assert.ok(b.headline.includes(b.change.moved_venue.label), `v36: the headline names the venue that moved (${b.change.moved_venue.label}): ${b.headline}`);
   assert.ok(headlineSafe(b.headline), b.headline);
   assert.ok(b.change.moves.length >= 1, 'the repricing is listed as a move');
-  // the pinned read of yesterday answers yesterday's finding with no baseline
+  // the pinned read of yesterday has no earlier stored day to compare under v39: nothing is picked
   const pin = await get(`/api/finding?day=${yesterday}`, {}, env);
   assert.equal(pin.status, 200);
   assert.equal(pin.body.day, yesterday);
-  assert.equal(pin.body.change.vs_day, null);
-  db.rows.delete(yesterday);
+  assert.equal(pin.body.change, null);
+  assert.equal(pin.body.pick, null);
+  assert.equal(pin.body.headline, null);
+  assert.deepEqual(pin.body.reasons, ['no_earlier_stored_day']);
 });
 
 await test('worker: an unreadable snapshots table is 503 {"error"}, never zeros', async () => {
@@ -533,9 +590,9 @@ await test('MCP: daily_finding is registered, answers the same JSON as /api/find
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt, the 404 endpoint list, the sitemap, the install page and the usage grouping name the finding', async () => {
-  assert.equal(BOARD_VERSION, '36.0.0');
-  assert.equal(PKG.version, '36.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '36.0.0');
+  assert.equal(BOARD_VERSION, '39.0.0');
+  assert.equal(PKG.version, '39.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '39.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'daily_finding'));
   const docs = await get('/api-docs', {}, env);
   for (const s of ['/api/finding', 'daily_finding', 'Nine tools', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {

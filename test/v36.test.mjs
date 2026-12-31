@@ -281,7 +281,7 @@ await test('a genuine repricing (not a power of ten) is NOT skipped; a 10x on on
   assert.equal(oneSide.power_of_10_scan.count, 0);
 });
 
-await test('all candidates skipped: the top-ranked candidate is returned with power_of_10_guard.all_candidates_skipped true, runners empty, headline still safe', () => {
+await test('v39 all candidates skipped: power_of_10_guard.all_candidates_skipped true, pick null, headline null and the reason says so', () => {
   const days = [snap('2026-12-30', [
     row('gemini-4-carbon', [0.1, 0.4], [0.015, 0.06], [0.045, 0.18], [0.098, 0.39], null),
   ]), snap('2026-12-31', [
@@ -289,18 +289,15 @@ await test('all candidates skipped: the top-ranked candidate is returned with po
   ])];
   const out = dailyFinding(days, { origin: 'https://x.example', generatedAt: 't' });
   assert.equal(out.error, undefined, out.error);
-  assert.equal(out.model.name, 'gemini-4-carbon');
   assert.equal(out.power_of_10_guard.all_candidates_skipped, true);
   assert.ok(/every basket candidate/.test(out.power_of_10_guard.note));
   assert.equal(out.skipped.length, 1);
+  assert.equal(out.model, null, 'v39: no candidate survived the guard, so nothing is picked');
+  assert.equal(out.pick, null);
+  assert.equal(out.headline, null);
+  assert.ok(out.reasons.includes('all_candidates_skipped_by_power_of_10_guard'), JSON.stringify(out.reasons));
   assert.deepEqual(out.runners, []);
   assert.equal(out.models_ranked, 1);
-  assert.ok(out.headline.length > 0 && headlineSafe(out.headline), out.headline);
-  // and the cheapest claim on that model never calls the AntSeed ask a posted list
-  assert.equal(out.cheapest_including_asks.venue, 'antseed');
-  assert.equal(out.cheapest_including_asks.kind, 'ask');
-  assert.equal(out.cheapest_posted_list.venue, 'deepinfra');
-  assert.equal(out.cheapest_posted_list.input_usd, 0.098);
 });
 
 // ── 4. the venue that moved, in the JSON and in the headline ──
@@ -378,16 +375,22 @@ await test('headline: names the venue that moved and the move, uses "posted list
   assert.ok(out.headline.includes('Cheapest posted list is now OpenRouter at $0.024 in'), out.headline);
   assert.ok(headlineSafe(out.headline), out.headline);
   // (3) AntSeed is the cheapest ask: the posted list is a posted-list venue and AntSeed is an ask
-  const askDay = dailyFinding([snap('2026-12-31', [
+  // (v39: DeepInfra's own input moved 0.2 -> 0.098 on both stored days, a genuine both-day move)
+  const askDay = dailyFinding([snap('2026-12-30', [
+    row('gpt-4o', [0.3, 1.2], [0.5, 2], [0.045, 0.18], [0.2, 0.8], null),
+  ]), snap('2026-12-31', [
     row('gpt-4o', [0.3, 1.2], [0.5, 2], [0.045, 0.18], [0.098, 0.39], null),
   ])], { origin: 'https://x.example', generatedAt: 't' });
+  assert.equal(askDay.change.moved_venue.venue, 'deepinfra');
   assert.equal(askDay.cheapest_posted_list.venue, 'deepinfra');
   assert.equal(askDay.cheapest_including_asks.venue, 'antseed');
-  assert.ok(askDay.headline.includes('Cheapest posted list is DeepInfra at $0.098 in'), askDay.headline);
+  assert.ok(askDay.headline.includes('Cheapest posted list is now DeepInfra at $0.098 in'), askDay.headline);
   assert.ok(askDay.headline.includes("AntSeed's cheapest seller ask is $0.045 in"), askDay.headline);
   assert.ok(!/posted list is AntSeed/.test(askDay.headline), askDay.headline);
   // (4) a sub-cent price is never rounded to $0.00 in the headline
-  const tiny = dailyFinding([snap('2026-12-31', [
+  const tiny = dailyFinding([snap('2026-12-30', [
+    row('deepseek-v4-1-flash-1214', [0.0002, 0.0006], [0.1575, 0.5], null, [0.3, 0.9], null),
+  ]), snap('2026-12-31', [
     row('deepseek-v4-1-flash-1214', [0.000127, 0.0004], [0.1575, 0.5], null, [0.3, 0.9], null),
   ])], { origin: 'https://x.example', generatedAt: 't' });
   assert.ok(tiny.headline.includes('$0.000127'), tiny.headline);
@@ -426,7 +429,13 @@ await test('dailyFinding payload: pinned + pinned_note say which stored day and 
   assert.ok(/pinned: true/.test(pin.pinned_note));
   assert.ok(pin.pinned_note.includes('?day=2026-12-30'));
   assert.ok(pin.pinned_note.includes('2026-12-30'));
-  assert.equal(pin.change.vs_day, null);
+  // v39: the first stored day has no earlier day to compare, so nothing is picked
+  assert.equal(pin.change, null);
+  assert.equal(pin.pick, null);
+  assert.equal(pin.model, null);
+  assert.equal(pin.headline, null);
+  assert.deepEqual(pin.reasons, ['no_earlier_stored_day']);
+  assert.equal(pin.baseline_day, null);
   assert.equal(pin.skipped.length, 0, 'the first stored day has no baseline to compare');
   assert.equal(pin.power_of_10_scan.count, null);
   // the error paths still never return zeros
@@ -591,10 +600,10 @@ await test('MCP: daily_finding returns the new fields (skipped, power_of_10_guar
   assert.ok(/pinned: true/.test(pinP.pinned_note));
 });
 
-await test('docs wiring: version 36.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the split claims, the power-of-10 guard and the moved venue', async () => {
-  assert.equal(PKG.version, '36.0.0');
-  assert.equal(BOARD_VERSION, '36.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '36.0.0');
+await test('docs wiring: version 39.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the split claims, the power-of-10 guard and the moved venue', async () => {
+  assert.equal(PKG.version, '39.0.0');
+  assert.equal(BOARD_VERSION, '39.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '39.0.0');
   const docs = await get('/api-docs');
   assert.equal(docs.status, 200);
   for (const s of ['/api/finding', 'daily_finding', 'cheapest_posted_list', 'cheapest_including_asks', 'power_of_10_scan', 'power-of-10', 'moved_venue', 'pinned_note', 'seller ask', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {

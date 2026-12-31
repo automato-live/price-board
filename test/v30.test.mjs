@@ -422,8 +422,8 @@ await test('MCP: venue_leaderboard is registered, returns the same compact JSON,
 });
 
 await test('wiring: the version is 30.0.0 (package.json + server card), the docs, the 404 list, the sitemap, llms.txt and the install page name the leaderboard', async () => {
-  assert.equal(BOARD_VERSION, '36.0.0');
-  assert.equal(PKG.version, '36.0.0');
+  assert.equal(BOARD_VERSION, '39.0.0');
+  assert.equal(PKG.version, '39.0.0');
   assert.equal(mcpServerCard(ORIGIN).tools.some((t) => t.name === 'venue_leaderboard'), true, 'the server card lists the tool');
   const apiDocs = await get('/api-docs');
   assert.ok(apiDocs.text.includes('/api/leaderboard'), '/api-docs documents /api/leaderboard');

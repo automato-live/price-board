@@ -371,6 +371,8 @@ export function normalizePath(pathname) {
   if (p === '/index') return { path: '/index', path_group: 'page' };
   // v33: the day's named finding page keeps its own name as a page view
   if (p === '/finding') return { path: '/finding', path_group: 'page' };
+  // v38: the price-history page keeps its own name as a page view
+  if (p === '/history') return { path: '/history', path_group: 'page' };
   const m = /^\/(?:m|model)\/([^/]+)$/.exec(p);
   if (m) {
     let slug = m[1];

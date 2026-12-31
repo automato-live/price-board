@@ -94,6 +94,72 @@ export const COST_BASIS = {
 export const COST_NOTE =
   'the agent cost estimator: what a named model costs to run for a workload (calls per day, tokens in and out per call, and the share of input tokens served from cache), per venue, from the stored day snapshot. Posted list prices only — the Surplus live spot ask is never used; AntSeed is one seller\'s ask, not a posted list price; a cached-input price is applied only where the venue publishes one (Venice, OpenRouter, DeepInfra) and is null (never $0) otherwise; a venue that does not list the model is "not listed" (null, never $0); monthly = 30 days.';
 
+// ── v37: the documented /api/cost contract — canonical argument names, a horizon (days), flat
+// per-venue fields, a snapshot block, the cheapest posted-list venue split from the cheapest ask,
+// savings_pct and the DIEM stake the cheapest daily bill needs. Every v35 field is kept unchanged
+// (v35 is live and its tests pin the old names), so v37 is a strict superset of the payload.
+export const COST_V37_DAYS_DEFAULT = 30;
+export const COST_V37_DAYS_MAX = 365;
+/** v37: canonical argument names -> the v35 keys they map to. `tokens_in` / `tokens_out` are the
+ *  documented per-call token counts; the v35 names keep working as aliases. */
+export const COST_V37_ALIASES = { tokens_in: 'tokens_in_per_call', tokens_out: 'tokens_out_per_call' };
+/** v37: the pricing rule in words, carried in the payload as `pricing_rule`. */
+export const COST_PRICING_RULE = {
+  posted_list: 'posted_list = a price the venue publishes for the model: Venice, OpenRouter, DeepInfra and Surplus (surplus.lowest, falling back to surplus.reference)',
+  antseed: 'ask = AntSeed\'s cheapest paid trusted listing at the snapshot read: ONE SELLER\'S ASK. AntSeed is never called a posted list price and is excluded from cheapest_posted_list',
+  spot_ask: 'the Surplus live spot ask is never an input to the cost',
+  cache: 'cache_hit is the share of INPUT tokens served from cache; the venue\'s published cached-input price is applied to those tokens only where the stored snapshot carries one (Venice, OpenRouter, DeepInfra). Where a venue publishes none, cache_hit > 0 still bills every input token at the posted list input price and the venue is flagged cache_rate_available:false — never an assumed discount',
+  missing: 'a venue that does not list the model is null with a reason ("not listed"), never $0',
+  total: 'total_usd = daily_usd x days (days defaults to 30; monthly_usd stays daily_usd x 30)',
+  cheapest_posted_list: 'the cheapest venue among the posted_list venues only (AntSeed excluded), ranked by total_usd; null with a reason when no posted-list venue lists the model',
+  savings_percent: 'savings_percent = (most_expensive.total_usd - cheapest.total_usd) / most_expensive.total_usd x 100, 1 decimal, across the priced venues (the ask included); null with a reason when fewer than two venues price the model',
+  diem: '1 staked DIEM buys about $1 a day of Venice inference credit, and credit refills daily without rolling over, so diem_to_stake_per_day = ceil(cheapest daily_usd) is the whole-DIEM stake that covers the cheapest venue\'s daily bill',
+  source: 'the stored day snapshots only (D1 table snapshots) — the same rows GET /api/prices?snapshot=<day>&read_at=<ISO> serves; no fresh upstream read',
+};
+
+/** v37: the assumptions as an ordered list of strings (`assumptions_list` in the payload), so a
+ *  reader or an agent can quote one line without parsing the object. */
+export const COST_ASSUMPTIONS_LIST = [
+  COST_ASSUMPTIONS.unit,
+  COST_ASSUMPTIONS.formula,
+  COST_ASSUMPTIONS.cache_hit,
+  'no cached-input price published by a venue means every input token is billed at the posted list input price, flagged cache_rate_available:false — never an assumed discount',
+  COST_PRICING_RULE.antseed,
+  COST_PRICING_RULE.spot_ask,
+  COST_PRICING_RULE.missing,
+  COST_PRICING_RULE.total,
+  COST_PRICING_RULE.diem,
+];
+
+const v37DaysOf = (a) => (a && typeof a.days === 'number' && Number.isFinite(a.days) && a.days >= 1 && a.days <= COST_V37_DAYS_MAX ? a.days : COST_V37_DAYS_DEFAULT);
+const ceilStake = (usd) => (typeof usd === 'number' && Number.isFinite(usd) && usd > 0 ? Math.max(1, Math.ceil(usd - 1e-9)) : null);
+
+/** v37: parse the documented cost arguments — model, calls_per_day, tokens_in, tokens_out (per
+ *  call), cache_hit, days, optional pinned day. `tokens_in`/`tokens_out` are the canonical names
+ *  and the v35 `tokens_in_per_call`/`tokens_out_per_call` still work; `days` is the horizon
+ *  (default 30, 1..365). Returns { ok } or { err, extra? }. Pure. */
+export function parseCostV37Args(raw = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const given = (v) => v !== null && v !== undefined && String(v).trim() !== '';
+  const daysRaw = numArg(r.days);
+  if (Number.isNaN(daysRaw) || (daysRaw !== null && !(daysRaw >= 1 && daysRaw <= COST_V37_DAYS_MAX))) {
+    return {
+      err: `days must be a number from 1 to ${COST_V37_DAYS_MAX} (got "${String(r.days).slice(0, 40)}")`,
+      extra: { hint: `default ${COST_V37_DAYS_DEFAULT}` },
+    };
+  }
+  const p = parseCostArgs({
+    model: r.model,
+    calls_per_day: r.calls_per_day,
+    tokens_in_per_call: given(r.tokens_in) ? r.tokens_in : r.tokens_in_per_call,
+    tokens_out_per_call: given(r.tokens_out) ? r.tokens_out : r.tokens_out_per_call,
+    cache_hit: r.cache_hit,
+    day: r.day,
+  });
+  if (p.err) return p;
+  return { ok: { ...p.ok, days: daysRaw === null ? COST_V37_DAYS_DEFAULT : daysRaw } };
+}
+
 const round6 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 1e6) / 1e6 : null);
 const round1 = (n) => (typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 10) / 10 : null);
 const labelOf = (venue) => COST_VENUE_LABELS[venue] ?? venue;
@@ -216,13 +282,20 @@ export function costVenue(venue, row, wl, a) {
     : null;
   const prices = venuePrices(row);
   const p = prices[venue];
+  const days = v37DaysOf(a);
+  const pricing = venue === 'antseed' ? 'ask' : 'posted_list';
   if (!p) {
     return {
-      venue, label, listed: false, rank: null,
+      venue, label, listed: false, rank: null, pricing, cheapest: false,
       input_usd_per_1m: null, output_usd_per_1m: null,
-      cached_input_usd_per_1m: null, cached_input_published: false, input_basis: null,
+      input: null, output: null,
+      cached_input_usd_per_1m: null, cached_input_price: null,
+      cached_input_published: false, cache_rate_available: false,
+      cache_rate_note: 'not listed: the venue posts no price for this model on the stored day',
+      input_basis: null,
       input_cost_daily_usd: null, output_cost_daily_usd: null,
-      daily_usd: null, monthly_usd: null,
+      daily_usd: null, monthly_usd: null, total_usd: null, days,
+      reason: 'not listed',
       tied_with: [], saving_vs_priciest_monthly_usd: null, saving_vs_priciest_pct: null,
       note: antNote ? `not listed — ${antNote}` : 'not listed',
     };
@@ -239,17 +312,29 @@ export function costVenue(venue, row, wl, a) {
   const inputDaily = inputUnits / 1e12;
   const outputDaily = outputUnits / 1e12;
   const daily = inputDaily + outputDaily;
+  const cacheNote = cached !== null
+    ? null
+    : (a.cache_hit > 0
+      ? `no cached-input price is published for this venue on the stored day: cache_hit ${a.cache_hit} bills every input token at the posted input price (no assumed discount)`
+      : 'no cached-input price is published for this venue on the stored day');
   return {
-    venue, label, listed: true, rank: null,
+    venue, label, listed: true, rank: null, pricing, cheapest: false,
     input_usd_per_1m: round6(input),
     output_usd_per_1m: round6(output),
+    input: round6(input),
+    output: round6(output),
     cached_input_usd_per_1m: cached,
+    cached_input_price: cached,
     cached_input_published: cached !== null,
+    cache_rate_available: cached !== null,
+    cache_rate_note: cacheNote,
     input_basis: useCache ? 'cached' : 'list',
     input_cost_daily_usd: money6(inputDaily),
     output_cost_daily_usd: money6(outputDaily),
     daily_usd: money6(daily),
     monthly_usd: money6(daily * COST_DAYS),
+    total_usd: money6(daily * days),
+    days,
     tied_with: [],
     saving_vs_priciest_monthly_usd: null,
     saving_vs_priciest_pct: null,
@@ -337,22 +422,29 @@ export function rankCostVenues(entries) {
   const cheapGroup = listed.filter((v) => v.rank === 1);
   const maxRank = listed.length ? listed[listed.length - 1].rank : 0;
   const priceGroup = listed.filter((v) => v.rank === maxRank);
+  // v37: the per-venue cheapest flag (true for every venue tied at rank 1), and the priced-venue
+  // objects carry the flat v37 fields too (pricing: posted_list | ask, total_usd for `days`).
+  for (const v of entries) v.cheapest = v.listed === true && v.rank === 1;
+  const flat = (v) => ({
+    venue: v.venue,
+    label: v.label,
+    pricing: v.pricing,
+    monthly_usd: v.monthly_usd,
+    daily_usd: v.daily_usd,
+    total_usd: v.total_usd ?? null,
+    tied: undefined,
+    tied_with: undefined,
+  });
   const cheapest = cheapGroup.length
     ? {
-      venue: cheapGroup[0].venue,
-      label: cheapGroup[0].label,
-      monthly_usd: cheapGroup[0].monthly_usd,
-      daily_usd: cheapGroup[0].daily_usd,
+      ...flat(cheapGroup[0]),
       tied: cheapGroup.length > 1,
       tied_with: cheapGroup.slice(1).map((v) => v.venue),
     }
     : null;
   const priciest = priceGroup.length
     ? {
-      venue: priceGroup[0].venue,
-      label: priceGroup[0].label,
-      monthly_usd: priceGroup[0].monthly_usd,
-      daily_usd: priceGroup[0].daily_usd,
+      ...flat(priceGroup[0]),
       tied: priceGroup.length > 1,
       tied_with: priceGroup.slice(1).map((v) => v.venue),
     }
@@ -378,30 +470,30 @@ export function rankCostVenues(entries) {
  *  { error, status, extra? } — 400 for a missing model / bad number / unknown model (with the
  *  known slugs as a hint), 503 when no snapshot is stored, 404 for a pinned day that is not stored.
  *  Never zeros. */
-export function costEstimate(snapshots, { model, calls_per_day, tokens_in_per_call, tokens_out_per_call, cache_hit, day = null, origin = '', generatedAt = null } = {}) {
+export function costEstimate(snapshots, { model, calls_per_day, tokens_in_per_call, tokens_out_per_call, tokens_in, tokens_out, cache_hit, days = null, day = null, origin = '', generatedAt = null } = {}) {
   const base = String(origin ?? '').replace(/\/+$/, '');
-  const parsed = parseCostArgs({ model, calls_per_day, tokens_in_per_call, tokens_out_per_call, cache_hit, day });
+  const parsed = parseCostV37Args({ model, calls_per_day, tokens_in_per_call, tokens_out_per_call, tokens_in, tokens_out, cache_hit, days, day });
   if (parsed.err) return { error: parsed.err, status: 400, extra: parsed.extra ?? null };
   const a = parsed.ok;
-  const days = (Array.isArray(snapshots) ? snapshots : [])
+  const snapsByDay = (Array.isArray(snapshots) ? snapshots : [])
     .filter((s) => s && typeof s.day === 'string' && Array.isArray(s.rows))
     .slice()
     .sort(byDay);
-  if (!days.length) {
+  if (!snapsByDay.length) {
     return { error: 'no snapshot: the cost estimate is computed from the stored daily snapshots and no day snapshot is stored', status: 503 };
   }
-  let idx = days.length - 1;
+  let idx = snapsByDay.length - 1;
   if (a.day) {
-    idx = days.findIndex((s) => s.day === a.day);
+    idx = snapsByDay.findIndex((s) => s.day === a.day);
     if (idx < 0) {
       return {
         error: `no stored snapshot for day ${a.day}: the cost estimate is computed from stored snapshots only`,
         status: 404,
-        extra: { available: days.slice(-10).map((s) => ({ day: s.day, read_at: s.fetched_at ?? null })) },
+        extra: { available: snapsByDay.slice(-10).map((s) => ({ day: s.day, read_at: s.fetched_at ?? null })) },
       };
     }
   }
-  const cur = days[idx];
+  const cur = snapsByDay[idx];
   const found = resolveCostModel(cur.rows, a.model);
   if (!found) {
     const known = knownSlugs(cur.rows);
@@ -422,18 +514,89 @@ export function costEstimate(snapshots, { model, calls_per_day, tokens_in_per_ca
   const qs = [];
   if (a.cache_hit !== COST_DEFAULTS.cache_hit) qs.push(`cache_hit=${a.cache_hit}`);
   if (a.calls_per_day !== COST_DEFAULTS.calls_per_day) qs.push(`calls_per_day=${a.calls_per_day}`);
-  if (a.tokens_in_per_call !== COST_DEFAULTS.tokens_in_per_call) qs.push(`tokens_in_per_call=${a.tokens_in_per_call}`);
-  if (a.tokens_out_per_call !== COST_DEFAULTS.tokens_out_per_call) qs.push(`tokens_out_per_call=${a.tokens_out_per_call}`);
+  if (a.tokens_in_per_call !== COST_DEFAULTS.tokens_in_per_call) qs.push(`tokens_in=${a.tokens_in_per_call}`);
+  if (a.tokens_out_per_call !== COST_DEFAULTS.tokens_out_per_call) qs.push(`tokens_out=${a.tokens_out_per_call}`);
+  if (a.days !== COST_V37_DAYS_DEFAULT) qs.push(`days=${a.days}`);
   if (a.day) qs.push(`day=${a.day}`);
   const q = qs.length ? `?${qs.join('&')}` : '';
   const withCache = ranked.venues.filter((v) => v.cached_input_published).map((v) => v.venue);
   const freeRow = found.row.f === 1;
+  // v37: the cheapest POSTED LIST venue (AntSeed is an ask and is excluded), the most expensive
+  // priced venue, savings_percent and the DIEM stake the cheapest daily bill needs.
+  const postedListed = ranked.venues.filter((v) => v.listed && v.pricing === 'posted_list');
+  const cheapestPosted = postedListed.length ? postedListed[0] : null;
+  const cheapest_posted_list = cheapestPosted
+    ? {
+      venue: cheapestPosted.venue,
+      label: cheapestPosted.label,
+      pricing: 'posted_list',
+      daily_usd: cheapestPosted.daily_usd,
+      monthly_usd: cheapestPosted.monthly_usd,
+      total_usd: cheapestPosted.total_usd,
+      tied_with: cheapestPosted.tied_with ?? [],
+      excludes: 'AntSeed (its row is a seller ask, not a posted list price)',
+    }
+    : {
+      venue: null, label: null, pricing: 'posted_list', daily_usd: null, monthly_usd: null, total_usd: null,
+      tied_with: [],
+      reason: 'no posted-list venue (Venice, OpenRouter, DeepInfra, Surplus) lists this model on the stored day',
+    };
+  const most_expensive = ranked.priciest
+    ? {
+      venue: ranked.priciest.venue,
+      label: ranked.priciest.label,
+      pricing: ranked.priciest.pricing,
+      daily_usd: ranked.priciest.daily_usd,
+      monthly_usd: ranked.priciest.monthly_usd,
+      total_usd: ranked.priciest.total_usd,
+      tied: ranked.priciest.tied,
+      tied_with: ranked.priciest.tied_with,
+    }
+    : null;
+  const savings_percent = ranked.saving?.pct ?? null;
+  const diem_to_stake_per_day = ranked.cheapest ? ceilStake(ranked.cheapest.daily_usd) : null;
   const payload = {
     generated_at: generatedAt ?? new Date().toISOString(),
     day: cur.day,
     read_at: cur.fetched_at ?? null,
     snapshot_url: snapshot.snapshot_url,
     pinned: Boolean(a.day),
+    // v37: the documented contract — slug, the arguments echoed with their defaults, the pinned
+    // snapshot block, the horizon, and the pricing rule.
+    slug: found.slug,
+    params: {
+      model: found.slug,
+      requested_model: a.model,
+      calls_per_day: a.calls_per_day,
+      tokens_in: a.tokens_in_per_call,
+      tokens_out: a.tokens_out_per_call,
+      tokens_in_per_call: a.tokens_in_per_call,
+      tokens_out_per_call: a.tokens_out_per_call,
+      cache_hit: a.cache_hit,
+      days: a.days,
+      day: a.day,
+    },
+    snapshot: {
+      day: cur.day,
+      read_at: cur.fetched_at ?? null,
+      snapshot_url: snapshot.snapshot_url,
+      pinned: Boolean(a.day),
+    },
+    days: a.days,
+    assumptions_list: [...COST_ASSUMPTIONS_LIST, `days ${a.days}: total_usd = daily_usd x ${a.days}; monthly_usd stays daily_usd x 30`],
+    pricing_rule: COST_PRICING_RULE,
+    cheapest_posted_list,
+    most_expensive,
+    savings_percent,
+    diem_to_stake_per_day,
+    diem: {
+      rule: COST_PRICING_RULE.diem,
+      per_day: diem_to_stake_per_day,
+      basis: ranked.cheapest ? { venue: ranked.cheapest.venue, daily_usd: ranked.cheapest.daily_usd } : null,
+      note: diem_to_stake_per_day === null
+        ? 'no venue prices this model on the stored day, so there is no daily bill to stake against'
+        : `about ${diem_to_stake_per_day} staked DIEM covers the cheapest venue's daily bill of ${ranked.cheapest.daily_usd} USD (ceil of the daily cost; 1 staked DIEM buys about $1 a day of inference credit)`,
+    },
     model: {
       slug: found.slug,
       name: found.name,
@@ -532,7 +695,8 @@ export function costRowsHtml(payload) {
     }
     const cheap = payload.cheapest && v.venue === payload.cheapest.venue && v.rank === 1;
     const tie = v.tied_with && v.tied_with.length ? ` (tied with ${esc(v.tied_with.join(', '))})` : '';
-    return `<tr class="${cheap ? 'cf-cheap' : ''}"><td class="left cf-num">${esc(String(v.rank ?? '—'))}</td><td class="left"><span class="pill ${v.venue === 'venice' ? 'v' : v.venue === 'openrouter' ? 'o' : v.venue === 'antseed' ? 'a' : v.venue === 'deepinfra' ? 'd' : 's'}">${esc(v.venue)}</span>${cheap ? ' <b>cheapest</b>' : ''}${tie}</td><td class="cf-num">${esc(p1m(v.input_usd_per_1m))}</td><td class="cf-num">${esc(p1m(v.output_usd_per_1m))}</td><td class="cf-num">${esc(v.cached_input_usd_per_1m === null ? 'not published' : p1m(v.cached_input_usd_per_1m))}</td><td class="left cf-num">${esc(v.input_basis)}</td><td class="cf-num">${esc(usd(v.daily_usd))}</td><td class="cf-num cf-big">${esc(usd(v.monthly_usd))}</td></tr>`;
+    const bill = v.total_usd === undefined || v.total_usd === null ? v.monthly_usd : v.total_usd;
+    return `<tr class="${cheap ? 'cf-cheap' : ''}"><td class="left cf-num">${esc(String(v.rank ?? '—'))}</td><td class="left"><span class="pill ${v.venue === 'venice' ? 'v' : v.venue === 'openrouter' ? 'o' : v.venue === 'antseed' ? 'a' : v.venue === 'deepinfra' ? 'd' : 's'}">${esc(v.venue)}</span>${cheap ? ' <b>cheapest</b>' : ''}${tie}</td><td class="cf-num">${esc(p1m(v.input_usd_per_1m))}</td><td class="cf-num">${esc(p1m(v.output_usd_per_1m))}</td><td class="cf-num">${esc(v.cached_input_usd_per_1m === null ? 'not published' : p1m(v.cached_input_usd_per_1m))}</td><td class="left cf-num">${esc(v.input_basis)}</td><td class="cf-num">${esc(usd(v.daily_usd))}</td><td class="cf-num cf-big">${esc(usd(bill))}</td></tr>`;
   }).join('\n');
 }
 
@@ -549,6 +713,9 @@ export const COST_PAGE_SCRIPT = `<script>
   var inEl = document.getElementById('cost-in');
   var outEl = document.getElementById('cost-out');
   var hitEl = document.getElementById('cost-hit');
+  var daysEl = document.getElementById('cost-days');
+  var totalHead = document.getElementById('cost-total-head');
+  var diemEl = document.getElementById('cost-diem');
   var tbody = document.getElementById('cost-tbody');
   var sum = document.getElementById('cost-summary');
   var card = document.getElementById('cost-card-link');
@@ -573,7 +740,7 @@ export const COST_PAGE_SCRIPT = `<script>
   }
   function pill(v) { var c = v === 'venice' ? 'v' : v === 'openrouter' ? 'o' : v === 'antseed' ? 'a' : v === 'deepinfra' ? 'd' : 's'; return '<span class="pill ' + c + '">' + (LABELS[v] || v) + '</span>'; }
   function esc(s) { return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
-  function compute(model, calls, tin, tout, hit) {
+  function compute(model, calls, tin, tout, hit, days) {
     var inDay = calls * tin, outDay = calls * tout;
     var cachedTok = inDay * hit, freshTok = inDay - cachedTok;
     var out = [];
@@ -585,7 +752,7 @@ export const COST_PAGE_SCRIPT = `<script>
       var outCost = (outDay * p.output) / 1e6;
       var daily = inCost + outCost;
       out.push({ venue: v, listed: true, input: p.input, output: p.output, cached: p.cached_input === undefined ? null : p.cached_input,
-        basis: useCache ? 'cached' : 'list', daily: r6(daily), monthly: r6(daily * DAYS) });
+        basis: useCache ? 'cached' : 'list', daily: r6(daily), monthly: r6(daily * days) });
     }
     var listed = out.filter(function (x) { return x.listed; });
     listed.sort(function (a, b) { return (a.monthly - b.monthly) || (VENUES.indexOf(a.venue) - VENUES.indexOf(b.venue)); });
@@ -613,8 +780,11 @@ export const COST_PAGE_SCRIPT = `<script>
     var tin = Math.max(0, num(inEl && inEl.value, DATA.defaults.tokens_in_per_call));
     var tout = Math.max(0, num(outEl && outEl.value, DATA.defaults.tokens_out_per_call));
     var hit = Math.min(1, Math.max(0, num(hitEl && hitEl.value, DATA.defaults.cache_hit)));
-    var res = compute(model, calls, tin, tout, hit);
+    var days = Math.min(365, Math.max(1, Math.round(num(daysEl && daysEl.value, DATA.days || 30))));
+    var per = days === 30 ? 'a month' : 'for ' + days + ' days';
+    var res = compute(model, calls, tin, tout, hit, days);
     var cheapVenue = res.cheap.length ? res.cheap[0].venue : null;
+    if (totalHead) totalHead.textContent = 'total (' + days + 'd)';
     var html = '';
     for (var r = 0; r < res.rows.length; r++) {
       var v = res.rows[r];
@@ -629,19 +799,28 @@ export const COST_PAGE_SCRIPT = `<script>
     if (tbody) tbody.innerHTML = html;
     if (sum) {
       if (!res.cheap.length) sum.textContent = 'No venue lists a posted price for this model on the stored day.';
-      else if (!res.pricey.length || res.listed.length < 2) sum.textContent = 'Cheapest: ' + LABELS[res.cheap[0].venue] + ' ' + money(res.cheap[0].monthly) + ' a month. Only one venue lists this model on the stored day, so there is no pricier venue to compare against.';
+      else if (!res.pricey.length || res.listed.length < 2) sum.textContent = 'Cheapest: ' + LABELS[res.cheap[0].venue] + ' ' + money(res.cheap[0].monthly) + ' ' + per + '. Only one venue lists this model on the stored day, so there is no pricier venue to compare against.';
       else {
         var c = res.cheap[0], p = res.pricey[0];
         var save = r6(p.monthly - c.monthly);
         var pct = p.monthly > 0 ? Math.round((save / p.monthly) * 1000) / 10 : null;
-        sum.textContent = 'Cheapest: ' + LABELS[c.venue] + ' ' + money(c.monthly) + ' a month' + (res.cheap.length > 1 ? ' (tied with ' + res.cheap.slice(1).map(function (x) { return LABELS[x.venue]; }).join(', ') + ')' : '') + '. Saves ' + money(save) + ' a month (' + (pct === null ? '—' : pct + '%') + ') against ' + LABELS[p.venue] + ' at ' + money(p.monthly) + '.';
+        sum.textContent = 'Cheapest: ' + LABELS[c.venue] + ' ' + money(c.monthly) + ' ' + per + (res.cheap.length > 1 ? ' (tied with ' + res.cheap.slice(1).map(function (x) { return LABELS[x.venue]; }).join(', ') + ')' : '') + '. Saves ' + money(save) + ' ' + per + ' (' + (pct === null ? '—' : pct + '%') + ') against ' + LABELS[p.venue] + ' at ' + money(p.monthly) + '.';
+      }
+    }
+    if (diemEl) {
+      if (!res.cheap.length) diemEl.textContent = 'No venue prices this model on the stored day, so there is no daily bill to stake against.';
+      else {
+        var cd = res.cheap[0].daily;
+        var stake = Math.max(1, Math.ceil(cd - 1e-9));
+        diemEl.textContent = 'About ' + stake + ' staked DIEM covers the cheapest venue\\'s daily bill of ' + money(cd) + ' (ceil of the daily cost; 1 staked DIEM buys about $1 a day of inference credit).';
       }
     }
     var q = [];
     if (hit !== DATA.defaults.cache_hit) q.push('cache_hit=' + hit);
     if (calls !== DATA.defaults.calls_per_day) q.push('calls_per_day=' + calls);
-    if (tin !== DATA.defaults.tokens_in_per_call) q.push('tokens_in_per_call=' + tin);
-    if (tout !== DATA.defaults.tokens_out_per_call) q.push('tokens_out_per_call=' + tout);
+    if (tin !== DATA.defaults.tokens_in_per_call) q.push('tokens_in=' + tin);
+    if (tout !== DATA.defaults.tokens_out_per_call) q.push('tokens_out=' + tout);
+    if (days !== (DATA.days || 30)) q.push('days=' + days);
     var qs = q.length ? '?' + q.join('&') : '';
     if (card) card.href = '/card/cost/' + encodeURIComponent(model.slug) + '.png' + qs;
     if (api) api.href = '/api/cost?model=' + encodeURIComponent(model.slug) + (q.length ? '&' + q.join('&') : '');
@@ -653,7 +832,7 @@ export const COST_PAGE_SCRIPT = `<script>
         : 'No cached-input price is recorded for this model on the stored day, so every venue is priced on its list input price.';
     }
   }
-  var inputs = [sel, callsEl, inEl, outEl, hitEl];
+  var inputs = [sel, callsEl, inEl, outEl, hitEl, daysEl];
   for (var i = 0; i < inputs.length; i++) if (inputs[i]) { inputs[i].addEventListener('input', render); inputs[i].addEventListener('change', render); }
   render();
 })();
@@ -667,6 +846,9 @@ export function costPageHtml({ cost = null, data = null, model = null, origin = 
   const when = (iso) => (iso ? String(iso).replace('T', ' ').slice(0, 16) : '—');
   const d = data && Array.isArray(data.models) && data.models.length ? data : null;
   const sel = model && d && d.models.some((m) => m.slug === model) ? model : (d ? d.models[0].slug : null);
+  // v37: the horizon (days) and how the page words a bill: "a month" at 30 days, else "for N days".
+  const cdays = Number.isFinite(Number(cost?.days)) && Number(cost?.days) >= 1 ? Math.min(COST_V37_DAYS_MAX, Math.round(Number(cost.days))) : COST_V37_DAYS_DEFAULT;
+  const per = cdays === 30 ? 'a month' : `for ${cdays} days`;
   const blob = d ? JSON.stringify(d).replace(/</g, '\\u003c') : '{}';
   const body = err
     ? `<main class="wrap"><header class="pagehead"><h1>What a model costs to run, <em>cache included.</em></h1>
@@ -686,19 +868,21 @@ export function costPageHtml({ cost = null, data = null, model = null, origin = 
     <div><label for="cost-in">Tokens in / call</label><input id="cost-in" type="number" min="0" step="100" value="${esc(String(cost.workload.tokens_in_per_call))}" inputmode="numeric"></div>
     <div><label for="cost-out">Tokens out / call</label><input id="cost-out" type="number" min="0" step="100" value="${esc(String(cost.workload.tokens_out_per_call))}" inputmode="numeric"></div>
     <div><label for="cost-hit">Cache hit (0–1)</label><input id="cost-hit" type="number" min="0" max="1" step="0.05" value="${esc(String(cost.workload.cache_hit))}" inputmode="decimal"></div>
+    <div><label for="cost-days">Days</label><input id="cost-days" type="number" min="1" max="365" step="1" value="${esc(String(cost.days ?? COST_V37_DAYS_DEFAULT))}" inputmode="numeric"></div>
   </div>
   <p class="tiny muted" id="cost-cache-note">${esc((cost.cache?.venues_with_cached_price ?? []).length
     ? `Cached-input price published on this stored day: ${(cost.cache.venues_with_cached_price ?? []).map((v) => `${COST_VENUE_LABELS[v] ?? v} ${p1m((cost.venues.find((x) => x.venue === v) ?? {}).cached_input_usd_per_1m)}`).join(', ')} per 1M tokens. AntSeed and Surplus publish none, so they are priced on list input.`
     : 'No cached-input price is recorded for this model on the stored day, so every venue is priced on its list input price.')}</p>
 </section>
 <section class="panel" id="result">
-  <h2 style="margin-top:0">Monthly bill, cheapest first <span class="tiny muted">— 30 days, USD</span></h2>
+  <h2 style="margin-top:0">The bill, cheapest first <span class="tiny muted">— ${esc(String(cost.days ?? 30))} days, USD</span></h2>
   <p class="sub" id="cost-summary">${esc(cost.cheapest
     ? (cost.venues_listed < 2
-      ? `Cheapest: ${cost.cheapest.label} ${usd(cost.cheapest.monthly_usd)} a month. Only one venue lists this model on the stored day, so there is no pricier venue to compare against.`
-      : `Cheapest: ${cost.cheapest.label} ${usd(cost.cheapest.monthly_usd)} a month${cost.cheapest.tied ? ` (tied with ${cost.cheapest.tied_with.map((v) => COST_VENUE_LABELS[v] ?? v).join(', ')})` : ''}. Saves ${usd(cost.saving?.monthly_usd)} a month (${cost.saving?.pct === null || cost.saving?.pct === undefined ? '—' : `${cost.saving.pct}%`}) against ${cost.priciest?.label ?? '—'} at ${usd(cost.priciest?.monthly_usd)}.`)
+      ? `Cheapest: ${cost.cheapest.label} ${usd(cost.cheapest.monthly_usd)} ${per}. Only one venue lists this model on the stored day, so there is no pricier venue to compare against.`
+      : `Cheapest: ${cost.cheapest.label} ${usd(cost.cheapest.monthly_usd)} ${per}${cost.cheapest.tied ? ` (tied with ${cost.cheapest.tied_with.map((v) => COST_VENUE_LABELS[v] ?? v).join(', ')})` : ''}. Saves ${usd(cost.saving?.monthly_usd)} ${per} (${cost.saving?.pct === null || cost.saving?.pct === undefined ? '—' : `${cost.saving.pct}%`}) against ${cost.priciest?.label ?? '—'} at ${usd(cost.priciest?.monthly_usd)}.`)
     : 'No venue lists a posted price for this model on the stored day.')}</p>
-  <div class="scroll"><table class="cf-table" id="cost-table"><thead><tr><th>#</th><th class="left">venue</th><th>in / 1M</th><th>out / 1M</th><th>cached in</th><th class="left">input basis</th><th>daily</th><th>monthly (30d)</th></tr></thead>
+  <p class="sub" id="cost-diem">${esc(cost.diem?.note ?? 'no venue prices this model on the stored day, so there is no daily bill to stake against')}</p>
+  <div class="scroll"><table class="cf-table" id="cost-table"><thead><tr><th>#</th><th class="left">venue</th><th>in / 1M</th><th>out / 1M</th><th>cached in</th><th class="left">input basis</th><th>daily</th><th id="cost-total-head">total (${esc(String(cdays))}d)</th></tr></thead>
 <tbody id="cost-tbody">
 ${costRowsHtml(cost)}
 </tbody></table></div>
@@ -711,6 +895,7 @@ ${costRowsHtml(cost)}
   <p class="tiny muted">${esc(COST_BASIS.cached_input)}. ${esc(COST_BASIS.input_basis)}.</p>
   <p class="tiny muted">${esc(COST_BASIS.ties)}. ${esc(COST_BASIS.saving)}.</p>
   <p class="tiny muted">${esc(COST_BASIS.missing)}. ${esc(COST_BASIS.spot_ask)}. Source: ${esc(COST_BASIS.source)}.</p>
+  <p class="tiny muted" id="cost-rule-v37">${esc(COST_PRICING_RULE.posted_list)}. ${esc(COST_PRICING_RULE.antseed)}. ${esc(COST_PRICING_RULE.cache)}. ${esc(COST_PRICING_RULE.cheapest_posted_list)}. ${esc(COST_PRICING_RULE.savings_percent)}. ${esc(COST_PRICING_RULE.diem)}.</p>
   <p class="tiny muted">JSON: <a href="/api/cost?model=${esc(sel ?? '')}" class="mono">/api/cost</a> · <a href="/api-docs">/api-docs</a> · MCP tool <span class="mono">cost_to_run</span> on <a href="/mcp">/mcp</a> · <a href="/calculator">the workload calculator</a> · <a href="/finding">the day's finding</a>.</p>
 </section>
 </main>

@@ -37,7 +37,14 @@
 //                                  stored day snapshots only (no upstream read); ?day pins a stored day
 //   GET /finding                   v33: the same finding as a mobile-first page (card, venues, change,
 //                                  runners and the deterministic picking rule)
-//   GET /api/history?slug=<id>     price per source by day, from snapshots
+//   GET /api/history?model=<slug>&days=N  v38: one named model's price history day by day, from the
+//                                  stored day snapshots only (per-venue input/output with a
+//                                  missing_reason never $0, cheapest_posted_list vs
+//                                  cheapest_including_asks, coverage, change over the window, the day
+//                                  the cheapest venue last changed, spread now); days default 30,
+//                                  clamped 7..90; /history is the same as a mobile-first page with a
+//                                  code-drawn SVG chart; MCP tool price_history
+//   GET /api/history?slug=<id>     price per source by day, from snapshots (legacy shape)
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
 //   GET /api/antseed               AntSeed network summary (antseedstats.com, CC BY 4.0)
@@ -102,7 +109,10 @@ import { dailyFinding, findingPageHtml, parseFindingDay, FINDING_BASIS, FINDING_
 // v35: the agent cost estimator (cache-aware) — /api/cost, /cost, /card/cost/<slug>.png, MCP
 // cost_to_run. Computed from the stored day snapshots only; cached-input prices from the v35
 // snapshot keys (vc, oc, dc), null where a venue publishes none.
-import { costEstimate, costPageData, costPageHtml, parseCostArgs } from './cost.js';
+import { costEstimate, costPageData, costPageHtml, parseCostArgs, parseCostV37Args } from './cost.js';
+// v38: the price history behind the daily finding — /api/history?model=&days=, /history, MCP
+// price_history. Computed from the stored day snapshots only; no fresh read, no snapshot write.
+import { historySeries, historyPageHtml, parseHistoryArgs, HISTORY_DAYS_DEFAULT, HISTORY_DAYS_MIN, HISTORY_DAYS_MAX, HISTORY_BASIS } from './history.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -1588,6 +1598,7 @@ async function mcpInstallPage(env, url) {
       inference_index: await mcpToolInferenceIndex({}, env, board),
       daily_finding: await mcpToolDailyFinding({}, env, board),
       cost_to_run: await mcpToolCostToRun({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon', calls_per_day: 100, cache_hit: 0.5 }, env, board),
+      price_history: await mcpToolPriceHistory({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon', days: HISTORY_DAYS_DEFAULT }, env, board),
     };
     examples = {};
     for (const name of MCP_TOOL_NAMES) {
@@ -2310,12 +2321,58 @@ async function findingResponse(env, url) {
   return json({ fetched_at, ...out.finding }, 200, { 'cache-control': 'public, max-age=300' });
 }
 
+// ── v38: the price history behind the daily finding (GET /api/history?model=&days=, /history, MCP
+// price_history) ────────────────────────────────────────────────────────────────────────────────
+// Routed AHEAD of the /api/ catch-all and computed ONLY from the stored day snapshots (D1 table
+// `snapshots`, read up to HISTORY_DAYS_MAX = 90 stored days) — no upstream source read and no
+// snapshot write here, so the series can only say what the stored days recorded.
+// Returns { history } or { error, status, extra? }.
+async function historyPayload(env, { model = null, days = null, origin = '', generatedAt = null } = {}) {
+  const snaps = await readSnapshotsStrict(env, HISTORY_DAYS_MAX);
+  if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+  const out = historySeries(snaps, { model, days, origin, generatedAt });
+  if (out.error) return { error: out.error, status: out.status ?? 503, extra: out.extra ?? null };
+  return { history: out };
+}
+
+async function mcpToolPriceHistory(args, env, board) {
+  // v38: the same payload GET /api/history?model=&days= serves, from the same stored snapshots. A
+  // missing model, a bad days, an unknown model or no snapshot is an honest tool error, never zeros.
+  const out = await historyPayload(env, {
+    model: args?.model ?? args?.slug ?? null,
+    days: args?.days ?? null,
+    origin: BOARD_CANONICAL_ORIGIN,
+    generatedAt: nowIso(),
+  });
+  if (out.error) return { err: out.error, extra: { unavailable: true, ...(out.extra ?? {}) } };
+  return { ok: { fetched_at: board.fetched_at, ...out.history } };
+}
+
+/** v38: GET /api/history?model=<slug>&days=<N> — the price history of one named model. Routed AHEAD
+ *  of the /api/ catch-all when `model` is given (or when neither `model` nor the legacy `slug` is):
+ *  no board read, no upstream source fetch and no snapshot write. The legacy `?slug=` read keeps
+ *  its old shape and its live board. */
+async function historyResponse(env, url) {
+  const fetched_at = nowIso();
+  const out = await historyPayload(env, {
+    model: url.searchParams.get('model'),
+    days: url.searchParams.get('days'),
+    origin: url.origin,
+    generatedAt: fetched_at,
+  });
+  if (out.error) {
+    return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+  }
+  return json({ fetched_at, ...out.history }, 200, { 'cache-control': 'public, max-age=300' });
+}
+
 // ── v35: the agent cost estimator (GET /api/cost, /cost, /card/cost/<slug>.png, MCP cost_to_run) ──
 // Computed ONLY from the stored day snapshots (D1 table `snapshots`) — no upstream source read and
 // no snapshot write here: the estimate can only say what the stored day recorded.
 // Returns { cost } or { error, status, extra? }.
 async function costPayload(env, args = {}, { origin = '', generatedAt = null } = {}) {
-  const parsed = parseCostArgs(args);
+  // v37: the documented arguments (tokens_in, tokens_out, days) plus the v35 aliases.
+  const parsed = parseCostV37Args(args);
   if (parsed.err) return { error: parsed.err, status: 400, extra: parsed.extra ?? null };
   const snaps = await readSnapshotsStrict(env, 60);
   if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
@@ -2330,13 +2387,18 @@ async function mcpToolCostToRun(args, env, board) {
   return { ok: { fetched_at: board.fetched_at, ...out.cost } };
 }
 
-/** The cost query args off a URL: the five numbers plus the optional pinned day. */
+/** The cost query args off a URL (v37): model, calls_per_day, tokens_in, tokens_out, cache_hit,
+ *  days and the optional pinned day. The v35 spellings (tokens_in_per_call / tokens_out_per_call)
+ *  still resolve. */
 const costArgsFromUrl = (url, model = undefined) => ({
   model: model !== undefined ? model : url.searchParams.get('model'),
   calls_per_day: url.searchParams.get('calls_per_day'),
+  tokens_in: url.searchParams.get('tokens_in'),
+  tokens_out: url.searchParams.get('tokens_out'),
   tokens_in_per_call: url.searchParams.get('tokens_in_per_call'),
   tokens_out_per_call: url.searchParams.get('tokens_out_per_call'),
   cache_hit: url.searchParams.get('cache_hit'),
+  days: url.searchParams.get('days'),
   day: url.searchParams.get('day'),
 });
 
@@ -2422,6 +2484,7 @@ const MCP_RUNNERS = {
   inference_index: mcpToolInferenceIndex,
   daily_finding: mcpToolDailyFinding,
   cost_to_run: mcpToolCostToRun,
+  price_history: mcpToolPriceHistory,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -2895,7 +2958,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/cost?model=&calls_per_day=&tokens_in_per_call=&tokens_out_per_call=&cache_hit=', '/cost', '/card/cost/<slug>.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -3292,6 +3355,37 @@ async function routeRequest(request, env, ctx) {
       // the stored snapshot's basket prices + an inline script; no fetch, no external script). Reads
       // the stored day snapshots only (no upstream read, no snapshot write). No stored day renders
       // the unavailable panel, never a table of zeros.
+      // v38: the price history page — mobile-first, server-rendered (no script, no fetch): the
+      // plain-words summary, the code-drawn inline SVG chart and the table of the days, from the
+      // stored day snapshots only. ?model= picks the model; with none it is the model /api/finding
+      // picks today. No stored snapshot renders the unavailable panel, never a table of zeros.
+      if (p === '/history' || p === '/history/') {
+        const snaps = await readSnapshotsStrict(env, HISTORY_DAYS_MAX);
+        let payload = null;
+        let error = null;
+        if (snaps === null) {
+          error = { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+        } else if (!snaps.length) {
+          error = { error: 'no snapshot: the price history is computed from the stored daily snapshots and no day snapshot is stored', status: 503 };
+        } else {
+          let model = url.searchParams.get('model');
+          if (!model) {
+            // default: the model the day's named finding picks (same picker, same stored snapshots)
+            const f = dailyFinding(snaps, { origin: url.origin, generatedAt: nowIso() });
+            if (f.error) error = { error: f.error, status: f.status ?? 503 };
+            // v39: with no pick today (pick null), the top-ranked basket candidate is used instead —
+            // clearly labelled on the page as not a pick.
+            else model = f.model?.slug ?? f.fallback_model?.slug ?? f.runners?.[0]?.slug ?? null;
+            if (!error && !model) error = { error: 'no model to show: no popular basket model is in the stored snapshots', status: 503 };
+          }
+          if (!error) {
+            const out = historySeries(snaps, { model, days: url.searchParams.get('days'), origin: url.origin, generatedAt: nowIso() });
+            if (out.error) error = { error: out.error, status: out.status ?? 503, extra: out.extra ?? null };
+            else payload = out;
+          }
+        }
+        return html(historyPageHtml({ payload, error, origin: url.origin, fetchedAt: payload?.snapshot?.read_at ?? nowIso() }));
+      }
       if (p === '/cost' || p === '/cost/') {
         const snaps = await readSnapshotsStrict(env, 60);
         const day = url.searchParams.get('day');
@@ -3454,6 +3548,12 @@ async function routeRequest(request, env, ctx) {
       // cache_hit and day are optional. A missing/unknown model or a bad number is 400 {"error"}.
       if (p === '/api/cost' || p === '/api/cost/') {
         return await costResponse(env, url);
+      }
+      // v38: the price history of one named model — routed ahead of the /api/ catch-all when `model`
+      // is given (or when neither `model` nor the legacy `slug` is): no upstream read, no snapshot
+      // write. ?slug= alone keeps the legacy per-source series further down.
+      if ((p === '/api/history' || p === '/api/history/') && (url.searchParams.has('model') || !url.searchParams.has('slug'))) {
+        return await historyResponse(env, url);
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once

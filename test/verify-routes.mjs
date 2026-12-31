@@ -227,7 +227,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   push({ label: 'MCP POST initialize', path: '/mcp', status: init.status, ct: 'json', ok: init.status === 200 && initOk, notes: initOk ? 'serverInfo present' : 'NO serverInfo' });
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   let tools = []; try { tools = JSON.parse(list.text)?.result?.tools ?? []; } catch { /* noop */ }
-  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 9, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
+  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 10, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
   const argsFor = { inference_prices: { model: 'gemini-4-carbon' }, price_changes: {}, diem_stats: {}, list_models: {}, price_gap: {} };
   let id = 3;
   for (const t of tools) {
@@ -700,8 +700,13 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
 {
   const fr = await get('/api/finding');
   let fb = null; try { fb = JSON.parse(fr.text); } catch { /* noop */ }
-  const okF = fr.status === 200 && !!fb?.model?.slug && !!fb?.model?.card_url && Array.isArray(fb.venues) && fb.venues.length === 5 && !!fb?.cheapest?.venue && typeof fb?.headline === 'string' && fb.headline.length > 0 && fb.headline.length < 280 && fb?.change?.vs_day !== undefined && !!fb?.basis && Array.isArray(fb?.runners);
-  push({ label: 'v33 GET /api/finding', path: '/api/finding', status: fr.status, ct: 'application/json', ok: okF, notes: okF ? `${fb.model.name} cheapest ${fb.cheapest.venue} $${fb.cheapest.input_usd} in; ${fb.venues_listed} venues; headline ${fb.headline.length} chars` : 'MISSING model/venues/cheapest/headline/change/basis' });
+  // v39: either a genuine both-day move was picked (model + headline), or pick/headline/change are
+  // null with reasons[] and the coverage block — never a model with an invented change
+  const picked33 = !!fb?.model?.slug;
+  const okF = fr.status === 200 && !!fb?.basis && Array.isArray(fb?.runners) && Array.isArray(fb?.reasons) && !!fb?.coverage?.venues && 'pick' in fb && 'baseline_day' in fb && (picked33
+    ? (!!fb.model.card_url && Array.isArray(fb.venues) && fb.venues.length === 5 && !!fb?.cheapest?.venue && typeof fb?.headline === 'string' && fb.headline.length > 0 && fb.headline.length < 280 && fb?.change?.vs_day !== undefined)
+    : (fb.pick === null && fb.headline === null && fb.change === null && fb.venues.length === 0 && fb.reasons.length > 0 && typeof fb?.coverage?.venues?.venice?.rows_today === 'number'));
+  push({ label: 'v33 GET /api/finding', path: '/api/finding', status: fr.status, ct: 'application/json', ok: okF, notes: okF ? (picked33 ? `${fb.model.name} cheapest ${fb.cheapest.venue} ${fb.cheapest.input_usd} in; ${fb.venues_listed} venues; headline ${fb.headline.length} chars` : `pick null (v39): reasons ${fb.reasons.join(', ')}`) : 'MISSING model/venues/cheapest/headline/change/basis or the v39 pick-null contract' });
   const fpg = await get('/finding');
   const okFp = fpg.status === 200 && fpg.ct.includes('text/html') && fpg.text.includes('id="finding"') && fpg.text.includes('id="rule"') && fpg.text.includes('name="viewport"');
   push({ label: 'v33 GET /finding (page)', path: '/finding', status: fpg.status, ct: 'text/html', ok: okFp, notes: okFp ? `${fpg.text.length}b, venues + change + runners + picking rule` : 'MISSING finding page sections' });
@@ -712,7 +717,11 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const fmcpRes = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }) }), env, ctx);
   const fmcp = { status: fmcpRes.status, text: await fmcpRes.text() };
   let okFm = false; let fn = '';
-  try { const p = JSON.parse(JSON.parse(fmcp.text).result.content[0].text); okFm = !!p?.model?.slug && !!p?.cheapest?.venue && typeof p?.headline === 'string'; fn = `${p.model.name} cheapest ${p.cheapest.venue}`; } catch { okFm = false; }
+  try {
+    const p = JSON.parse(JSON.parse(fmcp.text).result.content[0].text);
+    okFm = Array.isArray(p?.reasons) && !!p?.coverage?.venues && 'pick' in p && (p.model ? (!!p.model.slug && !!p.cheapest?.venue && typeof p.headline === 'string') : (p.pick === null && p.headline === null && p.reasons.length > 0));
+    fn = p.model ? `${p.model.name} cheapest ${p.cheapest.venue}` : `pick null: ${p.reasons.join(', ')}`;
+  } catch { okFm = false; }
   push({ label: 'v33 MCP daily_finding', path: '/mcp', status: fmcp.status, ct: 'json', ok: okFm, notes: okFm ? fn : 'MCP tool failed' });
 }
 
@@ -833,6 +842,130 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const dt = await docs36.text();
   const okD = docs36.status === 200 && dt.includes('cheapest_posted_list') && dt.includes('cheapest_including_asks') && dt.includes('power_of_10_scan') && dt.includes('moved_venue');
   push({ label: 'v36 /api-docs names the split claims and the guard', path: '/api-docs', status: docs36.status, ct: 'text/html', ok: okD, notes: okD ? 'docs updated' : 'MISSING v36 docs' });
+}
+
+// ---------------- v37: the documented /api/cost contract (tokens_in / tokens_out / days, pricing ask vs posted list, cache_rate_available, snapshot block, diem_to_stake_per_day) ----------------
+{
+  const cr37 = await get('/api/cost?model=gemini-4-carbon&calls_per_day=200&tokens_in=2000&tokens_out=500&cache_hit=0.5&days=7');
+  let b = null; try { b = JSON.parse(cr37.text); } catch { /* failed below */ }
+  const listed37 = (b?.venues ?? []).filter((v) => v.listed);
+  const ok37 = cr37.status === 200 && b?.slug === 'gemini-4-carbon' && b?.days === 7 && b?.params?.tokens_in === 2000 && b?.params?.tokens_out === 500 && b?.params?.cache_hit === 0.5 && b?.snapshot?.day && typeof b?.snapshot?.snapshot_url === 'string' && Array.isArray(b?.assumptions_list) && b?.pricing_rule
+    && listed37.length >= 1 && listed37.every((v) => v.days === 7 && v.total_usd === Math.round(v.daily_usd * 7 * 1e6) / 1e6 && ['posted_list', 'ask'].includes(v.pricing) && typeof v.cache_rate_available === 'boolean' && typeof v.cheapest === 'boolean')
+    && b?.cheapest_posted_list?.pricing === 'posted_list' && b.cheapest_posted_list.venue !== 'antseed' && !!b?.most_expensive && typeof b?.diem_to_stake_per_day === 'number' && b.diem_to_stake_per_day === Math.max(1, Math.ceil(b.cheapest.daily_usd - 1e-9));
+  push({ label: 'v37 /api/cost documented args + v37 payload', path: '/api/cost?model=gemini-4-carbon&calls_per_day=200&tokens_in=2000&tokens_out=500&cache_hit=0.5&days=7', status: cr37.status, ct: cr37.ct, ok: ok37, notes: ok37 ? `cheapest ${b.cheapest.venue} (${b.cheapest.pricing}) $${b.cheapest.total_usd}/7d; posted list ${b.cheapest_posted_list.venue}; ${b.diem_to_stake_per_day} staked DIEM/day; savings ${b.savings_percent}%` : 'MISSING v37 fields (params/snapshot/days/pricing/total_usd/diem)' });
+  const ask37 = (b?.venues ?? []).find((v) => v.venue === 'antseed');
+  const noCache37 = listed37.filter((v) => v.cache_rate_available === false);
+  const okAsk = !!ask37 && ask37.pricing === 'ask' && noCache37.every((v) => v.cached_input_price === null && v.input_basis === 'list');
+  push({ label: 'v37 AntSeed is an ask; no cached rate means no discount', path: '/api/cost', status: cr37.status, ct: cr37.ct, ok: okAsk, notes: okAsk ? `antseed pricing=ask (${ask37.listed ? 'listed' : 'not listed'}); ${noCache37.length} listed venue(s) without a cached price billed on list input` : 'AntSeed not labelled ask, or a venue without a cached price claimed a discount' });
+  const bad37 = await get('/api/cost?model=gemini-4-carbon&days=0');
+  let bb = null; try { bb = JSON.parse(bad37.text); } catch { /* failed below */ }
+  push({ label: 'v37 /api/cost days out of range is 400', path: '/api/cost?model=gemini-4-carbon&days=0', status: bad37.status, ct: bad37.ct, ok: bad37.status === 400 && /days must be a number from 1 to 365/.test(bb?.error ?? ''), notes: bad37.status === 400 ? 'days=0 -> 400 with the range' : 'NOT 400' });
+  const cp37 = await get('/cost?model=gemini-4-carbon&days=7');
+  const okCp37 = cp37.status === 200 && cp37.text.includes('id="cost-days"') && cp37.text.includes('id="cost-diem"') && cp37.text.includes('id="cost-rule-v37"') && cp37.text.includes('total (7d)');
+  push({ label: 'v37 GET /cost (days input, DIEM line, pricing caveats)', path: '/cost?model=gemini-4-carbon&days=7', status: cp37.status, ct: cp37.ct, ok: okCp37, notes: okCp37 ? `${cp37.text.length}b, horizon + diem + v37 rule` : 'MISSING days input / diem line / v37 caveats' });
+  const mcp37 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 96, method: 'tools/call', params: { name: 'cost_to_run', arguments: { model: 'gemini-4-carbon', calls_per_day: 200, tokens_in: 2000, tokens_out: 500, cache_hit: 0.5, days: 7 } } }) }), env, ctx);
+  let okM37 = false; let m37n = '';
+  try {
+    const p = JSON.parse(JSON.parse(await mcp37.text()).result.content[0].text);
+    okM37 = p?.params?.days === 7 && p?.days === 7 && p?.params?.tokens_in === 2000 && !!p?.snapshot?.day && typeof p?.diem_to_stake_per_day === 'number' && p?.cheapest_posted_list?.pricing === 'posted_list' && p?.venues?.find((v) => v.venue === 'antseed')?.pricing === 'ask';
+    m37n = okM37 ? `days 7, tokens_in 2000, ${p.diem_to_stake_per_day} staked DIEM/day` : '';
+  } catch { okM37 = false; }
+  push({ label: 'v37 MCP cost_to_run (tokens_in/tokens_out/days)', path: '/mcp', status: mcp37.status, ct: 'json', ok: okM37, notes: okM37 ? m37n : 'MCP tool failed or missing v37 fields' });
+  const docs37 = await get('/api-docs');
+  const llms37 = await get('/llms.txt');
+  const okD37 = docs37.status === 200 && docs37.text.includes('diem_to_stake_per_day') && docs37.text.includes('cache_rate_available') && llms37.status === 200 && llms37.text.includes('diem_to_stake_per_day') && llms37.text.includes('days=30');
+  push({ label: 'v37 /api-docs + /llms.txt name the v37 contract', path: '/api-docs', status: docs37.status, ct: docs37.ct, ok: okD37, notes: okD37 ? 'docs + llms.txt updated' : 'MISSING v37 docs' });
+}
+
+// ---------------- v38: the price history behind the daily finding (GET /api/history?model=&days=, /history, MCP price_history) ----------------
+{
+  const db38 = fakeD1();
+  const env38 = { DB: db38 };
+  const mk = (slug, vv, o, a, d, p, x = null, f = 0) => ({ k: slug.replace(/[^a-z0-9]/g, ''), s: slug, v: vv, o, a, d, p, x, f });
+  const days38 = [
+    { day: '2026-12-26', fetched_at: '2026-12-26T05:00:00.000Z', rows: [mk('gemini-4-carbon', [5, 25], null, null, null, null)] },
+    { day: '2026-12-27', fetched_at: '2026-12-27T05:00:00.000Z', rows: [mk('gemini-4-carbon', [5, 25], [4, 20], [0.045, 0.18], null, null)] },
+    // 2026-12-28: no stored snapshot (a gap inside the window)
+    { day: '2026-12-29', fetched_at: '2026-12-29T05:00:00.000Z', rows: [mk('gemini-4-carbon', [3, 15], [4, 20], [0.045, 0.18], [4, 20], [5, 25])] },
+    { day: '2026-12-30', fetched_at: '2026-12-30T05:00:00.000Z', rows: [mk('gemini-4-carbon', [3, 15], [2, 10], [0.045, 0.18], [4, 20], [5, 25])] },
+  ];
+  for (const d of days38) db38.rows.set(d.day, { day: d.day, json: JSON.stringify(d), created_at: d.fetched_at });
+  const hr = await worker.fetch(new Request('https://app-runway.example/api/history?model=gemini-4-carbon&days=30'), env38, ctx);
+  let hb = null; try { hb = JSON.parse(await hr.text()); } catch { /* noop */ }
+  const okH = hr.status === 200 && hb?.slug === 'gemini-4-carbon' && hb.days?.length === 5 && hb.days[2].day === '2026-12-28' && hb.days[2].stored === false && hb.days[2].venues.venice.input === null && /no snapshot/.test(hb.days[2].venues.venice.missing_reason || '') && hb.days[2].cheapest_posted_list === null && hb.summary?.cheapest_posted_list_change_over_window?.pct === -60 && hb.summary?.venue_that_changed_cheapest?.day === '2026-12-30' && hb.summary?.venue_days_cheapest_posted_list?.venice === 2 && hb.summary?.spread_now?.pct === 150 && hb.snapshot?.fresh_read === false;
+  push({ label: 'v38 /api/history?model= (series, gap null never 0, summary)', path: '/api/history?model=gemini-4-carbon&days=30', status: hr.status, ct: (hr.headers.get('content-type') || '-'), ok: okH, notes: okH ? `${hb.days.length} days (${hb.summary.stored_days} stored + ${hb.summary.gap_days} gap), change ${hb.summary.cheapest_posted_list_change_over_window.pct}%, venue changed ${hb.summary.venue_that_changed_cheapest.day}, spread ${hb.summary.spread_now.pct}%` : 'MISSING series / gap null / summary' });
+  const hclamp = await worker.fetch(new Request('https://app-runway.example/api/history?model=gemini-4-carbon&days=2'), env38, ctx);
+  let cb = null; try { cb = JSON.parse(await hclamp.text()); } catch { /* noop */ }
+  const hunk = await worker.fetch(new Request('https://app-runway.example/api/history?model=no-such-model-xyz'), env38, ctx);
+  const hempty = await worker.fetch(new Request('https://app-runway.example/api/history?model=gemini-4-carbon'), { DB: fakeD1() }, ctx);
+  const okHe = hclamp.status === 200 && cb?.params?.days === 7 && cb?.params?.clamped === true && hunk.status === 404 && hempty.status === 503;
+  push({ label: 'v38 /api/history days clamped 7..90, unknown 404, no snapshot 503', path: '/api/history?model=gemini-4-carbon&days=2', status: `${hclamp.status}/${hunk.status}/${hempty.status}`, ct: (hclamp.headers.get('content-type') || '-'), ok: okHe, notes: okHe ? `days=2 -> ${cb.params.days} (clamped), unknown 404, no snapshot 503` : 'CLAMP / 404 / 503 mismatch' });
+  const hp = await worker.fetch(new Request('https://app-runway.example/history?model=gemini-4-carbon&days=30'), env38, ctx);
+  const hpt = await hp.text();
+  const okHp = hp.status === 200 && (hp.headers.get('content-type') || '').includes('text/html') && hpt.includes('id="history-lines"') && hpt.includes('id="history-chart"') && hpt.includes('id="history-table"') && hpt.includes('id="history-legend"') && hpt.includes('<svg') && /<div class="scroll"><table/.test(hpt) && hpt.includes('cheapest posted list:') && !/\bfetch\s*\(/.test(hpt);
+  push({ label: 'v38 GET /history (plain words, SVG chart, table in .scroll, no fetch)', path: '/history?model=gemini-4-carbon&days=30', status: hp.status, ct: (hp.headers.get('content-type') || '-'), ok: okHp, notes: okHp ? `${hpt.length}b, server-rendered, chart + table + legend` : 'MISSING lines / chart / table / legend' });
+  const mres38 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 97, method: 'tools/call', params: { name: 'price_history', arguments: { model: 'gemini-4-carbon', days: 30 } } }) }), env38, ctx);
+  let okM38 = false; let m38n = '';
+  try {
+    const p = JSON.parse(JSON.parse(await mres38.text()).result.content[0].text);
+    okM38 = p?.slug === 'gemini-4-carbon' && Array.isArray(p.days) && p.days.length >= 4 && p.days.some((d) => d.day === '2026-12-28' && d.stored === false && d.venues?.venice?.input === null) && typeof p.summary?.spread_now?.pct === 'number' && p.snapshot?.fresh_read === false;
+    m38n = okM38 ? `${p.days.length} days, gap day null, spread ${p.summary.spread_now.pct}%` : '';
+  } catch { okM38 = false; }
+  push({ label: 'v38 MCP price_history', path: '/mcp', status: mres38.status, ct: 'json', ok: okM38, notes: okM38 ? m38n : 'MCP tool failed or missing v38 fields' });
+  const docs38 = await get('/api-docs');
+  const llms38 = await get('/llms.txt');
+  const okD38 = docs38.status === 200 && docs38.text.includes('/api/history?model=') && docs38.text.includes('/history') && docs38.text.includes('price_history') && llms38.status === 200 && llms38.text.includes('/api/history?model=<slug>') && llms38.text.includes('price_history {model, days?}');
+  push({ label: 'v38 /api-docs + /llms.txt name /api/history?model=, /history and price_history', path: '/api-docs', status: docs38.status, ct: docs38.ct, ok: okD38, notes: okD38 ? 'docs + llms.txt updated' : 'MISSING v38 docs' });
+}
+
+// ---------------- v39: the both-days rule — the 12-30 (0 DeepInfra, 0 Surplus rows) vs 12-31 pair ----------------
+{
+  const db39 = fakeD1();
+  const env39 = { DB: db39 };
+  const row39 = (slug, v = null, o = null, a = null, d = null, p = null) => ({ k: slug.replace(/[^a-z0-9]/g, ''), s: slug, v, o, a, d, p, x: null, f: 0 });
+  const snap39 = (day, rows) => ({ day, fetched_at: `${day}T05:00:00.000Z`, rows });
+  const prev39 = snap39('2026-12-30', [
+    row39('deepseek-v4-flash-0731', [0.14, 0.28], [0.14, 0.28], [0.12, 0.24]),
+    row39('gpt-4o-mini', [0.15, 0.6], [0.15, 0.6], [0.1, 0.4]),
+  ]);
+  const cur39 = snap39('2026-12-31', [
+    row39('deepseek-v4-flash-0731', [0.14, 0.28], [0.14, 0.28], [0.12, 0.24], [0.098, 0.39], [0.098, 0.48]),
+    row39('gpt-4o-mini', [0.15, 0.6], [0.15, 0.6], [0.1, 0.4], [0.2, 0.8], [0.13, 0.52]),
+  ]);
+  for (const sn of [prev39, cur39]) db39.rows.set(sn.day, { day: sn.day, json: JSON.stringify(sn), created_at: sn.fetched_at });
+  const res39 = await worker.fetch(new Request('https://app-runway.example/api/finding'), env39, ctx);
+  let b39 = null; try { b39 = JSON.parse(await res39.text()); } catch { /* noop */ }
+  const cov39 = b39?.coverage?.venues;
+  const ok39 = res39.status === 200 && b39?.pick === null && b39?.model === null && b39?.headline === null && b39?.change === null && Array.isArray(b39?.reasons)
+    && b39.reasons.includes('no_both_day_venue_cheapest_move') && b39.reasons.includes('venues_added_unpriced') && b39.reasons.includes('coverage_growth')
+    && !!cov39 && cov39.deepinfra.rows_prev_day === 0 && cov39.deepinfra.rows_today === 2 && cov39.deepinfra.rows_both_days === 0 && cov39.deepinfra.appeared_today === true
+    && cov39.surplus.rows_prev_day === 0 && cov39.surplus.rows_today === 2 && cov39.venice.rows_prev_day === 2 && cov39.venice.rows_today === 2 && cov39.venice.rows_both_days === 2;
+  push({ label: 'v39 /api/finding: appearing venues are not a change (pick null + reasons + coverage)', path: '/api/finding', status: res39.status, ct: 'application/json', ok: ok39, notes: ok39 ? `pick null; reasons ${b39.reasons.join(', ')}; deepinfra prev ${cov39.deepinfra.rows_prev_day} today ${cov39.deepinfra.rows_today} both ${cov39.deepinfra.rows_both_days}` : 'MISSING pick null / reasons / venues_added / coverage' });
+  const pg39 = await worker.fetch(new Request('https://app-runway.example/finding'), env39, ctx);
+  const pgt39 = await pg39.text();
+  const okPg39 = pg39.status === 200 && pgt39.includes('id="nopick"') && pgt39.includes('no_both_day_venue_cheapest_move') && pgt39.includes('id="coverage"') && pgt39.includes('appeared today') && !pgt39.includes('id="fd-headline"');
+  push({ label: 'v39 GET /finding (no-pick page: reasons + coverage)', path: '/finding', status: pg39.status, ct: 'text/html', ok: okPg39, notes: okPg39 ? `${pgt39.length}b` : 'MISSING the no-pick page or the coverage panel' });
+  // a genuine both-day move on the same pair is still picked and named
+  const cur39b = snap39('2026-12-31', [
+    row39('deepseek-v4-flash-0731', [0.09, 0.28], [0.14, 0.28], [0.12, 0.24], [0.098, 0.39], [0.098, 0.48]),
+    row39('gpt-4o-mini', [0.15, 0.6], [0.15, 0.6], [0.1, 0.4], [0.2, 0.8], [0.13, 0.52]),
+  ]);
+  db39.rows.set('2026-12-31', { day: '2026-12-31', json: JSON.stringify(cur39b), created_at: cur39b.fetched_at });
+  const res39b = await worker.fetch(new Request('https://app-runway.example/api/finding'), env39, ctx);
+  let b39b = null; try { b39b = JSON.parse(await res39b.text()); } catch { /* noop */ }
+  const ok39b = res39b.status === 200 && b39b?.pick?.slug === 'deepseek-v4-flash-0731' && b39b?.model?.slug === 'deepseek-v4-flash-0731' && b39b?.change?.moved_venue?.venue === 'venice'
+    && b39b?.change?.cheapest_posted_list_change_kind === 'moved' && (b39b?.change?.venues_added ?? []).includes('deepinfra') && (b39b?.change?.venues_added ?? []).includes('surplus')
+    && typeof b39b?.headline === 'string' && /Venice cut deepseek-v4-flash-0731/.test(b39b.headline);
+  push({ label: 'v39 /api/finding: a genuine both-day move is picked and the mover named', path: '/api/finding', status: res39b.status, ct: 'application/json', ok: ok39b, notes: ok39b ? `${b39b.model.name} picked; moved ${b39b.change.moved_venue.label}; venues_added ${b39b.change.venues_added.join(', ')}` : 'MISSING the v39 pick or moved venue' });
+  const m39 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 98, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }) }), env39, ctx);
+  let okM39 = false; let n39 = '';
+  try { const t = JSON.parse(JSON.parse(await m39.text()).result.content[0].text); okM39 = t?.pick?.slug === 'deepseek-v4-flash-0731' && t?.change?.cheapest_posted_list_change_kind === 'moved' && !!t?.coverage?.venues && Array.isArray(t?.reasons) && t.reasons.length === 0; n39 = okM39 ? `${t.pick.slug} picked, reasons []` : ''; } catch { okM39 = false; }
+  push({ label: 'v39 MCP daily_finding (both-day contract)', path: '/mcp', status: m39.status, ct: 'json', ok: okM39, notes: okM39 ? n39 : 'MCP tool failed or missing v39 fields' });
+  const docs39 = await worker.fetch(new Request('https://app-runway.example/api-docs'), env39, ctx);
+  const llms39 = await worker.fetch(new Request('https://app-runway.example/llms.txt'), env39, ctx);
+  const dt39 = await docs39.text(); const lt39 = await llms39.text();
+  const okD39 = docs39.status === 200 && dt39.includes('tie_added') && dt39.includes('rows_both_days') && dt39.includes('no_both_day_venue_cheapest_move') && llms39.status === 200 && lt39.includes('tie_added') && lt39.includes('rows_both_days') && lt39.includes('no_both_day_venue_cheapest_move');
+  push({ label: 'v39 /api-docs + /llms.txt name the both-days rule, reasons and coverage', path: '/api-docs', status: docs39.status, ct: 'text/html', ok: okD39, notes: okD39 ? 'docs + llms.txt updated' : 'MISSING v39 docs' });
 }
 
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------
