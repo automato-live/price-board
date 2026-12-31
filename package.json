@@ -1,11 +1,11 @@
 {
   "name": "price-board",
-  "version": "33.0.0",
+  "version": "36.0.0",
   "private": true,
   "type": "module",
-  "description": "The inference price board: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, with daily snapshots and diffs, the venue leaderboard (v30), the inference price index of a fixed popular-model basket (v31), the day's named finding (v33: /api/finding, /finding, MCP daily_finding), per-model pages and finding cards, a workload calculator, a keyless read-only MCP server and a daily brief card. Cloudflare Worker (app-runway). Full version history in README.md.",
+  "description": "The inference price board: live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, with daily snapshots and diffs, the venue leaderboard (v30/v32/v34: pricing rule written down and computed, recount block), the inference price index of a fixed popular-model basket (v31), the day's named finding (v33: /api/finding, /finding, MCP daily_finding; v36: the power-of-10 move guard, the venue that moved named, cheapest_posted_list split from cheapest_including_asks), the cache-aware agent cost estimator (v35: /api/cost, /cost, MCP cost_to_run, /card/cost/<slug>.png), per-model pages and finding cards, a workload calculator, a keyless read-only MCP server and a daily brief card. Cloudflare Worker (app-runway). Full version history in README.md.",
   "scripts": {
-    "test": "node test/lib.test.mjs && node test/stats.test.mjs && node test/draw.test.mjs && node test/worker.test.mjs && node test/page.test.mjs && node test/calculator.test.mjs && node test/mcp.test.mjs && node test/usage.test.mjs && node test/chart.test.mjs && node test/brief.test.mjs && node test/model-card.test.mjs && node test/v28.test.mjs && node test/v29.test.mjs && node test/v30.test.mjs && node test/v31.test.mjs && node test/v32.test.mjs && node test/v33.test.mjs",
+    "test": "node test/lib.test.mjs && node test/stats.test.mjs && node test/draw.test.mjs && node test/worker.test.mjs && node test/page.test.mjs && node test/calculator.test.mjs && node test/mcp.test.mjs && node test/usage.test.mjs && node test/chart.test.mjs && node test/brief.test.mjs && node test/model-card.test.mjs && node test/v28.test.mjs && node test/v29.test.mjs && node test/v30.test.mjs && node test/v31.test.mjs && node test/v32.test.mjs && node test/v33.test.mjs && node test/v34.test.mjs && node test/v35.test.mjs && node test/v36.test.mjs",
     "smoke": "node test/smoke.mjs",
     "verify": "node test/verify-routes.mjs",
     "sim": "node test/mcp-session-sim.mjs",

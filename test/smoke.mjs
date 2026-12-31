@@ -828,7 +828,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   assert.equal(notif.res.status, 202, 'notifications/initialized 202');
   assert.equal(notif.text, '', 'no body on a notification');
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(list.json.result.tools.length, 8, '8 tools');
+  assert.equal(list.json.result.tools.length, 9, '9 tools');
   const callRes = await post({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
   const payload = JSON.parse(callRes.json.result.content[0].text);
   assert.ok(['venice', 'openrouter', 'antseed', 'surplus'].includes(payload.model.cheapest.source), 'get_model_price names the cheapest venue');
@@ -996,7 +996,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   for (const s of ['npx -y mcp-remote https://app-price-board.example/mcp', '"type": "http"', '"url": "https://app-price-board.example/mcp"', 'claude mcp add --transport http inference-price-board', 'curl -s https://app-price-board.example/mcp', '"method":"initialize"', '"method":"tools/call"', 'keyless', 'read-only', 'Example output', 'Arguments:']) {
     assert.ok(dec.includes(s), 'the install page has ' + s);
   }
-  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index', 'daily_finding']) assert.ok(dec.includes('>' + name + '</h2>'), 'install page panel for ' + name);
+  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index', 'daily_finding', 'cost_to_run']) assert.ok(dec.includes('>' + name + '</h2>'), 'install page panel for ' + name);
   assert.ok(!/<script/i.test(instText) && !/src="https?:/.test(instText), 'no script, no external asset');
   // a real example output came from the live (stubbed) read, not a made-up number
   assert.ok(dec.includes('"median_gap_pct"') || dec.includes('"returned"'), 'an example output is a real payload');
@@ -1014,7 +1014,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
     assert.equal(c.url, 'https://app-price-board.example/mcp');
     assert.equal(c.transport, 'streamable-http');
     assert.deepEqual(c.auth, { type: 'none', required: false });
-    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index', 'daily_finding']);
+    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index', 'daily_finding', 'cost_to_run']);
   }
   // the manifest file in the repo matches the code
   const { readFileSync } = await import('node:fs');

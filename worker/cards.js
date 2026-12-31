@@ -1070,6 +1070,96 @@ export async function modelCardPng(row, opts = {}) {
   return { png, width: list.width, height: list.height, title: list.title, slug: opts.slug ?? row?.slug ?? null };
 }
 
+/** v35: a token count as a short label: 20000 -> 20k, 2000 -> 2k, 750 -> 750. */
+const kfmt = (n) => {
+  if (n === null || n === undefined || !Number.isFinite(Number(n))) return '—';
+  const v = Number(n);
+  if (Math.abs(v) >= 1000) return `${Math.round((v / 1000) * 10) / 10}k`;
+  return String(v);
+};
+
+/** v35: the cost-estimator card (GET /card/cost/<slug>.png|svg): one model's workload and the top
+ *  three venue rows ranked by monthly cost (30 days), the cheapest row highlighted, drawn from the
+ *  same costEstimate() payload GET /api/cost serves — code-rendered by the same draw list + PNG
+ *  encoder as /card/model/<slug>.png (no image model). `cost` is the cost payload; a null or
+ *  malformed payload draws an honest "no cost estimate" card, never a $0. */
+export function costCardDrawList(cost, { at = null, over = null } = {}) {
+  const stamp = at ?? cost?.read_at ?? null;
+  const foot = `${MODEL_CARD_HOST} · ${modelCardDate(stamp)} · monthly = 30 days · posted list prices · antseed = seller ask`;
+  const base = { accent: C.blue, at: null, over, foot };
+  if (!cost || typeof cost !== 'object' || !cost.workload) {
+    return frame({
+      ...base,
+      title: 'Cost to run a model',
+      subtitle: 'monthly bill per venue, cache-aware',
+      body: [T(56, 300, 'No cost estimate to draw.', 30, { color: C.dim, maxW: W - 112 })],
+    });
+  }
+  const wl = cost.workload ?? {};
+  const name = cost.model?.name ?? cost.model?.slug ?? 'Model cost';
+  const hitPct = Math.round((Number(wl.cache_hit) || 0) * 100);
+  const subtitle = `${fmtNum(wl.calls_per_day, 0)} calls/day · ${kfmt(wl.tokens_in_per_call)} in / ${kfmt(wl.tokens_out_per_call)} out per call · cache hit ${hitPct}% · ${wl.days ?? 30} days`;
+  const cheap = cost.cheapest ?? null;
+  const accent = cheap ? (SRC[cheap.venue] ?? C.blue) : C.blue;
+  const rows = (Array.isArray(cost.venues) ? cost.venues : []).slice(0, 3);
+  const body = [];
+  rows.forEach((v, i) => {
+    const y = 258 + i * 76;
+    const col = SRC[v.venue] ?? C.blue;
+    const isCheap = Boolean(cheap && v.listed && v.venue === cheap.venue && v.rank === 1);
+    if (isCheap) body.push(R(44, y - 44, 1112, 66, col, { r: 14, opacity: 0.14, stroke: col, strokeWidth: 1 }));
+    body.push(T(64, y, v.listed ? String(v.rank ?? i + 1) : '—', 22, { color: C.dim2, maxW: 34 }));
+    body.push(T(112, y, v.label ?? v.venue, 26, { weight: 600, color: v.listed ? col : C.dim2, maxW: 300 }));
+    if (isCheap) body.push(T(300, y, cheap.tied ? 'cheapest (tied)' : 'cheapest', 17, { color: col, maxW: 180 }));
+    if (!v.listed) {
+      body.push(T(500, y, 'not listed', 24, { color: C.dim2, maxW: 240 }));
+      return;
+    }
+    body.push(T(500, y, `${price(v.input_usd_per_1m)} in / ${price(v.output_usd_per_1m)} out`, 20, { color: C.dim, maxW: 250 }));
+    const basis = v.input_basis === 'cached' && v.cached_input_usd_per_1m !== null && v.cached_input_usd_per_1m !== undefined
+      ? `cached in ${price(v.cached_input_usd_per_1m)}`
+      : 'list input';
+    body.push(T(770, y, basis, 16, { color: C.dim2, maxW: 190 }));
+    body.push(T(1144, y, money(v.monthly_usd), 32, { weight: 700, color: C.txt, anchor: 'end' }));
+  });
+  if (!rows.length) body.push(T(64, 280, 'No venue lists a posted price for this model on the stored day.', 26, { color: C.dim, maxW: W - 128 }));
+  // the summary line: the cheapest venue and what it saves against the priciest
+  let summary = '';
+  if (cheap && cost.venues_listed >= 2 && cost.saving && cost.saving.monthly_usd !== null && cost.saving.monthly_usd !== undefined) {
+    summary = `cheapest ${cheap.label} ${money(cheap.monthly_usd)}/mo${cheap.tied ? ` (tied with ${(cheap.tied_with ?? []).join(', ')})` : ''} · saves ${money(cost.saving.monthly_usd)}/mo (${pct1(cost.saving.pct)}) vs ${cost.priciest?.label ?? '—'}`;
+  } else if (cheap) {
+    summary = `cheapest ${cheap.label} ${money(cheap.monthly_usd)}/mo · one venue lists this model on the stored day`;
+  } else {
+    summary = 'no venue lists a posted price for this model on the stored day';
+  }
+  body.push({ t: 'line', x1: 44, y1: 486, x2: 1156, y2: 486, color: C.line, width: 1 });
+  body.push(T(64, 520, summary, 21, { color: C.txt, weight: 600, maxW: W - 128 }));
+  const withCache = (cost.cache?.venues_with_cached_price ?? []);
+  const cacheLine = withCache.length
+    ? `cached-input price published: ${withCache.join(', ')} · antseed and surplus publish none (list input)`
+    : 'no cached-input price recorded on this stored day: every venue priced on list input';
+  body.push(T(64, 556, cacheLine, 16, { color: C.dim2, maxW: W - 128 }));
+  return frame({
+    ...base,
+    title: name,
+    subtitle,
+    accent,
+    body,
+  });
+}
+
+/** v35: the cost-estimator card as a standalone SVG string (GET /card/cost/<slug>.svg). */
+export function costCardSvg(cost, opts = {}) {
+  return drawListToSvg(costCardDrawList(cost, opts));
+}
+
+/** v35: the cost-estimator card as PNG bytes ({ png, width, height, title, slug }). */
+export async function costCardPng(cost, opts = {}) {
+  const list = costCardDrawList(cost, opts);
+  const png = await pngFromDrawList(list, { compress: opts.compress });
+  return { png, width: list.width, height: list.height, title: list.title, slug: opts.slug ?? cost?.model?.slug ?? null };
+}
+
 /** The gallery page listing every card with its preview (HTML, self-contained), plus the v13
  *  embeddable section: the badges and the two live SVG charts with copy-paste Markdown + HTML
  *  snippets that link back to the board (absolute URLs from `origin` when given). */

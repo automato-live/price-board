@@ -528,13 +528,13 @@ await test('MCP: inference_index is registered, returns the same JSON as /api/in
 });
 
 await test('wiring: the version is 31.0.0 (package.json + server card), the docs, the 404 list, the sitemap, llms.txt and the install page name the index', async () => {
-  assert.equal(BOARD_VERSION, '33.0.0');
-  assert.equal(PKG.version, '33.0.0');
+  assert.equal(BOARD_VERSION, '36.0.0');
+  assert.equal(PKG.version, '36.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'inference_index'));
   const apiDocs = await get('/api-docs');
   assert.ok(apiDocs.text.includes('/api/index'), '/api-docs documents /api/index');
   assert.ok(apiDocs.text.includes('inference_index'), '/api-docs names the MCP tool');
-  assert.ok(/Eight tools/.test(apiDocs.text), '/api-docs says eight tools');
+  assert.ok(/Nine tools/.test(apiDocs.text), '/api-docs says nine tools');
   const llms = await get('/llms.txt');
   for (const s of ['/api/index', '/index', 'inference_index']) assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
   const nf = await get('/api/nope');
@@ -549,7 +549,7 @@ await test('wiring: the version is 31.0.0 (package.json + server card), the docs
   const card = await get('/.well-known/mcp.json');
   assert.ok(card.body.tools.some((t) => t.name === 'inference_index'), '/.well-known/mcp.json lists inference_index');
   const sc = await get('/mcp/server-card');
-  assert.ok(sc.body.version === '33.0.0', 'the v1 server card carries the board version');
+  assert.ok(sc.body.version === '36.0.0', 'the v1 server card carries the board version');
 });
 
 await test('usage: /index is a page view under its own name and /api/index keeps its own API name', () => {

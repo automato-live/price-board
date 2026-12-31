@@ -17,6 +17,21 @@
 // The Surplus LIVE SPOT ASK (snapshot `x`) is never a rank input: it is a per-offer spot ask, not a
 // posted list price (the v25 rule), so it is left out of the set, the denominators and the cheapest.
 //
+// v34: THE RULE WRITTEN DOWN, COMPUTED NOT INFERRED (from Ines's recount on New Eden #6392, who
+// matched the leaderboard exactly from /api/prices?snapshot=2026-12-31 but had to infer the Surplus
+// and AntSeed rules):
+//   - makeSnapshot v34 stores the two inputs behind `p` apart: `pl` = surplus.lowest, `pr` =
+//     surplus.reference, so the payload can COUNT the rows where lowest < reference
+//     (surplusLowestBelowReference(rows) → pricing_rule.surplus_lowest_below_reference; null with a
+//     reason on a snapshot stored before v34, never 0).
+//   - pricing_rule carries the full rule: per-venue rules, the Surplus lowest→reference fallback,
+//     AntSeed = one seller's ask (not a list price), posted_list_only, ties counted, missing never
+//     $0, spot excluded, the share formula and min_venues.
+//   - `recount` (leaderboardRecount) carries the exact pinned request (GET /api/prices?snapshot=<day>
+//     &read_at=<ISO>), the fields to compare (venue, basis, cheapest_count, models_listed aka
+//     models_with_price, share_cheapest_pct), the tie rule and the denominators; the /leaderboard
+//     page prints the same steps in a "How to recount" section.
+//
 // v32: TWO TABLES, computed from the same rows:
 //   tables.all_venues       all five venues (the v30 table; also the top-level `venues` / `bases`)
 //   tables.posted_list_only the same leaderboard WITHOUT AntSeed — posted list prices only
@@ -69,7 +84,13 @@ export const LEADERBOARD_PRICING_RULE = {
   surplus: 'Surplus is priced by surplus.lowest (the cheapest provider behind it: the lowest provider Surplus\'s reference matrix lists for the model, snapshot key p), falling back to surplus.reference (the reference price) when no lowest provider is listed; the Surplus live spot ask (snapshot key x) is never in the rank',
   antseed: 'AntSeed counts as a venue, but its row is ONE SELLER\'S ASK (the cheapest paid, trusted AntSeed listing for the model at that read, snapshot key a) — not a posted list price; the posted_list_only table ranks the same leaderboard without AntSeed',
   ties: 'the cheapest is the lowest price across the venues that list the model; an exact tie counts for every tied venue',
-  missing: 'a missing, empty, zero or negative price is not a price (never $0)',
+  missing: 'a missing, empty, zero or negative price is not a price (never $0); a venue that does not list a model shows "not listed", never 0%',
+  // v34: the rest of the rule, written down so a checker never has to infer it (Ines #6392)
+  posted_list_only: 'the same leaderboard computed with AntSeed excluded: posted list prices only (Venice, OpenRouter, DeepInfra, Surplus priced by surplus.lowest falling back to surplus.reference) — tables.posted_list_only',
+  spot: 'the Surplus live spot ask (snapshot key x) is never a rank input, never in the compared set and never in a denominator',
+  share: 'share_cheapest_pct = cheapest_count / models_listed * 100, rounded to 1 decimal; models_listed is the denominator (the models in the compared set where that venue has a finite positive price for the basis)',
+  min_venues: 'a canonical model is compared on a basis (input, output — separately) only when at least min_venues venues carry a finite positive price for it (default 2; posted_list_only clamps min_venues to its four venues)',
+  surplus_lowest_below_reference_rule: 'per basis: of = the rows carrying a Surplus posted price (p) on that basis; lowest_recorded = the rows where surplus.lowest and surplus.reference are both recorded; lowest_lt_reference = the rows among them where lowest < reference. Computed from the stored snapshot rows (pl = surplus.lowest, pr = surplus.reference); recorded:false with a reason on a snapshot stored before v34 recorded them (never 0)',
 };
 export const LEADERBOARD_NOTE =
   'posted list prices only: Venice, OpenRouter and DeepInfra posted list prices; Surplus priced by surplus.lowest (the cheapest provider behind it), falling back to surplus.reference when no lowest provider is listed; AntSeed counts as a venue, but its row is one seller\'s ask (the cheapest paid trusted listing), not a posted list price, so tables.posted_list_only ranks the same leaderboard without AntSeed; the Surplus live spot ask is never in the rank; a model is compared on a basis when at least min_venues venues list a finite positive price for it (min_venues is clamped to the venues a table has); a missing price is never $0; exact ties all count as cheapest; share_cheapest_pct = cheapest_count / models_listed';
@@ -195,6 +216,111 @@ export function leaderboardSnapshotBlock(snapshot, { origin = '', snapshotUrl = 
   return { day, read_at: readAt, snapshot_url: url, stored: true, rows: Array.isArray(snapshot?.rows) ? snapshot.rows.length : 0 };
 }
 
+/** v34: how many Surplus rows on this snapshot had surplus.lowest BELOW surplus.reference, per
+ *  basis, computed from the stored snapshot rows (pl = surplus.lowest, pr = surplus.reference —
+ *  makeSnapshot v34). Pure.
+ *  Per basis:  of                 rows carrying a Surplus posted price (p) for that basis — the
+ *                                 same rows the leaderboard's surplus denominator counts (f=0 only)
+ *              lowest_recorded    rows where BOTH pl and pr carry a finite positive price
+ *              lowest_lt_reference rows among them where lowest < reference
+ *  so lowest_lt_reference <= lowest_recorded <= of. A snapshot stored before v34 recorded pl/pr is
+ *  recorded:false with null counts and a reason (never 0: an unrecorded count is not a count of 0). */
+export function surplusLowestBelowReference(rows) {
+  const list = Array.isArray(rows) ? rows.filter((r) => r && typeof r === 'object') : [];
+  const recorded = list.some((r) => 'pl' in r || 'pr' in r);
+  if (!recorded) {
+    return {
+      recorded: false,
+      basis: 'per basis: of = rows with a Surplus posted price on that basis; lowest_lt_reference = rows where surplus.lowest and surplus.reference are both recorded and lowest < reference',
+      rows: list.length,
+      surplus_rows_with_posted_price: null,
+      input: null,
+      output: null,
+      note: 'this snapshot was stored before v34 recorded surplus.lowest (pl) and surplus.reference (pr) separately: the count is unavailable here and is computed from the next stored day — never reported as 0',
+    };
+  }
+  const acc = {
+    input: { lowest_lt_reference: 0, of: 0, lowest_recorded: 0 },
+    output: { lowest_lt_reference: 0, of: 0, lowest_recorded: 0 },
+  };
+  let withPosted = 0;
+  for (const r of list) {
+    if (r.f === 1) continue; // a free listing is never ranked
+    const p = Array.isArray(r.p) ? r.p : null;
+    const pl = Array.isArray(r.pl) ? r.pl : null;
+    const pr = Array.isArray(r.pr) ? r.pr : null;
+    let anyPosted = false;
+    for (const [basis, i] of [['input', 0], ['output', 1]]) {
+      const posted = p ? priceMicro(p[i]) : null;
+      if (posted !== null) { acc[basis].of += 1; anyPosted = true; }
+      const lo = pl ? priceMicro(pl[i]) : null;
+      const ref = pr ? priceMicro(pr[i]) : null;
+      if (lo === null || ref === null) continue;
+      acc[basis].lowest_recorded += 1;
+      if (lo < ref) acc[basis].lowest_lt_reference += 1;
+    }
+    if (anyPosted) withPosted += 1;
+  }
+  return {
+    recorded: true,
+    basis: 'per basis: of = rows with a Surplus posted price on that basis (the same rows the leaderboard\'s surplus denominator counts, f=0 only); lowest_recorded = rows where surplus.lowest and surplus.reference are both recorded on that basis; lowest_lt_reference = rows among them where lowest < reference',
+    rows: list.length,
+    surplus_rows_with_posted_price: withPosted,
+    input: acc.input,
+    output: acc.output,
+    note: 'computed from the stored snapshot rows (pl = surplus.lowest, pr = surplus.reference): lowest_lt_reference <= lowest_recorded <= of; a row whose Surplus price came from the reference fallback (no lowest provider) is in of but never counts as lowest < reference',
+  };
+}
+
+/** v34: HOW TO RECOUNT — the exact steps, request, fields, tie rule and denominators a checker needs
+ *  to get the same venue leaderboard numbers from the pinned snapshot, without inferring anything
+ *  (Ines #6392 recounted /api/leaderboard from /api/prices?snapshot=2026-12-31 and matched exactly,
+ *  but had to infer the Surplus rule and the AntSeed rule). Built from the same snapshot block the
+ *  leaderboard response carries, so the URL, the day and the read_at are always the ranked ones. */
+export function leaderboardRecount(snapshot, { origin = '', snapshotUrl = null, minVenues = LEADERBOARD_MIN_VENUES, basis = 'input' } = {}) {
+  const snap = leaderboardSnapshotBlock(snapshot, { origin, snapshotUrl });
+  const url = snap.snapshot_url;
+  const plMin = Math.min(minVenues, LEADERBOARD_POSTED_LIST_VENUES.length);
+  return {
+    snapshot_day: snap.day,
+    read_at: snap.read_at,
+    snapshot_url: url,
+    leaderboard_url: '/api/leaderboard',
+    request: { method: 'GET', url, snapshot: snap.day, read_at: snap.read_at },
+    rows_to_use: 'snapshot_rows from the pinned read (f=0 priced rows only; f=1 free rows are never ranked), or rows[].posted (the same five pairs by venue name)',
+    price_keys: { ...LEADERBOARD_SNAPSHOT_KEYS },
+    compare_paths: {
+      all_venues: { input: 'bases.input.venues[]', output: 'bases.output.venues[]' },
+      posted_list_only: { input: 'tables.posted_list_only.bases.input.venues[]', output: 'tables.posted_list_only.bases.output.venues[]' },
+    },
+    compare_fields: [
+      { field: 'venue', means: 'the venue id: venice, openrouter, antseed, deepinfra, surplus (posted_list_only: the same four without antseed)' },
+      { field: 'basis', means: 'input or output — each scored separately; compare input with input and output with output' },
+      { field: 'cheapest_count', means: 'how many compared models this venue is (tied) cheapest on for that basis', aka: 'wins' },
+      { field: 'models_listed', means: 'the denominator: how many compared models this venue carries a finite positive posted price for on that basis', aka: 'models_with_price' },
+      { field: 'share_cheapest_pct', means: 'cheapest_count / models_listed * 100, rounded to 1 decimal; null (never 0) when models_listed is 0' },
+    ],
+    denominators: {
+      models_listed: 'models_listed = the models in the compared set where this venue has a finite positive posted price for that basis — the share\'s denominator (a missing, empty, zero or negative price is not a price: the venue is not listed on that model and stays out of its own denominator)',
+      models_compared: 'models_compared = canonical models where at least min_venues venues carry a finite positive posted price for that basis (all_venues: min_venues of the five; posted_list_only: min_venues clamped to its four venues)',
+      share_cheapest_pct: 'share_cheapest_pct = cheapest_count / models_listed * 100, rounded to 1 decimal (null, never 0, when models_listed is 0)',
+    },
+    tie_rule: 'cheapest = the lowest posted price across the venues that list the model for that basis, compared as integer micro-dollars (prices rounded to 6 decimals); an exact tie counts for EVERY tied venue — ties are counted, never split or broken',
+    venue_sets: { all_venues: LEADERBOARD_VENUES.slice(), posted_list_only: LEADERBOARD_POSTED_LIST_VENUES.slice() },
+    min_venues: { all_venues: minVenues, posted_list_only: plMin },
+    basis,
+    steps: [
+      `1. GET ${url} — the pinned read of the stored day snapshot the leaderboard ranked (one read_at, no fresh source read).`,
+      '2. Take snapshot_rows with f=0 only (f=1 is a free $0 listing and is never ranked), or the same rows as rows[].posted; each row\'s five posted pairs are venice = v, openrouter = o, antseed = a, deepinfra = d, surplus = p (p is already surplus.lowest, falling back to surplus.reference; the spot ask x is never used).',
+      '3. For each basis separately (input = pair[0], output = pair[1]): keep a model when at least min_venues of that table\'s venues carry a finite positive price for it; convert prices to integer micro-dollars (round to 6 decimals); cheapest = the minimum; every venue at the minimum gets cheapest_count +1; every venue with a price gets models_listed +1.',
+      '4. share_cheapest_pct = cheapest_count / models_listed * 100, rounded to 1 decimal (null, never 0, when models_listed is 0).',
+      '5. Compare venue by venue and basis by basis: bases.input.venues / bases.output.venues for all_venues, tables.posted_list_only.bases.input.venues / .output.venues for posted_list_only.',
+      '6. Every field must match exactly (venue, basis, cheapest_count, models_listed, share_cheapest_pct). A mismatch means a different snapshot, basis, min_venues or venue set — check the pinned URL, ?basis= and ?min_venues= first.',
+    ],
+    note: 'recount block (v34): the exact request, rows, fields, tie rule and denominators behind the venue leaderboard, so a checker gets the same numbers without inferring any rule',
+  };
+}
+
 /** The whole leaderboard payload from a STORED snapshot ({day, fetched_at, rows}). Either the
  *  payload or { error, status: 503 } when there is no snapshot or no comparable model (never
  *  zeros). `basis` picks which basis the top-level `models_compared` and `venues` mirror (default
@@ -206,6 +332,9 @@ export function leaderboardSnapshotBlock(snapshot, { origin = '', snapshotUrl = 
  *                 (posted list prices only: Venice, OpenRouter, DeepInfra, Surplus)
  *    pricing_rule LEADERBOARD_PRICING_RULE (Surplus = surplus.lowest falling back to reference;
  *                 AntSeed counts as a venue but its row is one seller's ask)
+ *  v34: pricing_rule also carries surplus_lowest_below_reference (the computed count of Surplus rows
+ *  where lowest < reference on this snapshot), and the payload carries `recount` (the exact pinned
+ *  request, fields, tie rule and denominators). No existing number changes.
  *  The top-level `models_compared`, `venues` and `bases` are unchanged (the all_venues table). */
 export function venueLeaderboard(snapshot, { minVenues = LEADERBOARD_MIN_VENUES, basis = 'input', generatedAt = null, origin = '', snapshotUrl = null } = {}) {
   const mv = parseMinVenues(minVenues);
@@ -272,7 +401,14 @@ export function venueLeaderboard(snapshot, { minVenues = LEADERBOARD_MIN_VENUES,
     bases: basesOf(input, output),
     snapshot: leaderboardSnapshotBlock(snapshot, { origin, snapshotUrl }),
     tables: { all_venues: allVenuesTable, posted_list_only: postedTable },
-    pricing_rule: LEADERBOARD_PRICING_RULE,
+    // v34: the static rule strings PLUS the computed Surplus count on this snapshot (surplus.lowest
+    // below surplus.reference), so the rule is checked, not inferred.
+    pricing_rule: {
+      ...LEADERBOARD_PRICING_RULE,
+      surplus_lowest_below_reference: surplusLowestBelowReference(snapshot.rows),
+    },
+    // v34: how to recount: the exact pinned request, fields, tie rule and denominators.
+    recount: leaderboardRecount(snapshot, { origin, snapshotUrl, minVenues: mv.value, basis }),
     note: LEADERBOARD_NOTE,
   };
 }
@@ -343,6 +479,13 @@ ${bar}
   const snap = lb?.snapshot ?? null;
   const snapPath = snap?.snapshot_url ? String(snap.snapshot_url).replace(base, '') : null;
   const rule = lb?.pricing_rule ?? LEADERBOARD_PRICING_RULE;
+  // v34: the computed Surplus lowest-vs-reference count on this snapshot (never a made-up 0)
+  const sbr = rule && typeof rule.surplus_lowest_below_reference === 'object' && rule.surplus_lowest_below_reference !== null
+    ? rule.surplus_lowest_below_reference : null;
+  const surplusCountLine = sbr && sbr.recorded
+    ? `on this snapshot <b>${esc(String(sbr.input?.lowest_lt_reference ?? 0))}</b> of <b>${esc(String(sbr.input?.of ?? 0))}</b> Surplus rows had surplus.lowest below surplus.reference on input (${esc(String(sbr.input?.lowest_recorded ?? 0))} recorded both) and <b>${esc(String(sbr.output?.lowest_lt_reference ?? 0))}</b> of <b>${esc(String(sbr.output?.of ?? 0))}</b> on output (${esc(String(sbr.output?.lowest_recorded ?? 0))} recorded both); <b>${esc(String(sbr.surplus_rows_with_posted_price ?? 0))}</b> rows carry a Surplus posted price. ${esc(String(sbr.note ?? ''))}`
+    : (sbr && sbr.note ? esc(String(sbr.note)) : 'not recorded on this snapshot');
+  const rc = lb?.recount ?? null;
 
   const body = `<main class="wrap">
 <header class="pagehead">
@@ -366,12 +509,26 @@ ${posted ? basisBlock('output', 'Output prices', 'USD per 1M output tokens', pos
 <section class="panel" id="pricing-rule">
 <h2 style="margin-top:0">Pricing rule</h2>
 <ul class="tiny muted">
-<li><b>Surplus</b>: priced by <span class="mono">surplus.lowest</span> (the cheapest provider behind it), falling back to <span class="mono">surplus.reference</span> when no lowest provider is listed. ${esc(rule.surplus ?? '')}</li>
-<li><b>AntSeed</b>: counts as a venue, but its row is one seller's ask, not a posted list price. ${esc(rule.antseed ?? '')}</li>
+<li><b>Surplus</b>: ${esc(rule.surplus ?? '')}</li>
+<li><b>AntSeed</b>: ${esc(rule.antseed ?? '')}</li>
 <li><b>Venice / OpenRouter / DeepInfra</b>: each venue's posted list price (snapshot keys v, o, d).</li>
+<li><b>Posted list prices only</b>: ${esc(rule.posted_list_only ?? '')}.</li>
+<li><b>Spot ask excluded</b>: ${esc(rule.spot ?? '')}.</li>
 <li><b>Ties and missing prices</b>: ${esc(rule.ties ?? '')}; ${esc(rule.missing ?? '')}.</li>
+<li><b>Denominator</b>: ${esc(rule.share ?? '')}.</li>
+<li><b>Compared set</b>: ${esc(rule.min_venues ?? '')}.</li>
+<li><b>Surplus lowest vs reference</b>: ${surplusCountLine}</li>
 </ul>
-</section>`}
+</section>
+${rc ? `<section class="panel" id="recount">
+<h2 style="margin-top:0">How to recount</h2>
+<p class="tiny muted">Every number above is computed from one stored day snapshot, and the exact request, rows, fields, tie rule and denominators are written down here (also in the JSON as <span class="mono">recount</span>) — nothing has to be inferred.</p>
+<ol class="tiny muted">
+${(rc.steps ?? []).map((s) => `<li>${esc(s)}</li>`).join('\n')}
+</ol>
+<p class="tiny muted"><b>Request</b>: <span class="mono">${esc(rc.request?.method ?? 'GET')} ${esc(rc.snapshot_url ?? '')}</span> · <b>snapshot day</b> ${esc(rc.snapshot_day ?? '—')} · <b>read_at</b> ${esc(when(rc.read_at))} UTC · <b>fields to compare</b>: ${esc((rc.compare_fields ?? []).map((f) => f.field).join(', '))} · <b>tie rule</b>: ${esc(rc.tie_rule ?? '')}.</p>
+<p class="tiny muted"><b>Denominators</b>: <span class="mono">models_listed</span> (models priced on that venue, per basis) = ${esc(rc.denominators?.models_listed ?? '')}. <span class="mono">models_compared</span> = ${esc(rc.denominators?.models_compared ?? '')}. <span class="mono">share_cheapest_pct</span> = ${esc(rc.denominators?.share_cheapest_pct ?? '')}.</p>
+</section>` : ''}`}
 <section class="panel" id="method">
 <h2 style="margin-top:0">Methodology</h2>
 <ul class="tiny muted">
@@ -383,7 +540,7 @@ ${posted ? basisBlock('output', 'Output prices', 'USD per 1M output tokens', pos
 <li><b>Shares and premiums</b>: share_cheapest_pct = cheapest_count / models_listed × 100 (1 decimal). Median premium over the cheapest = the median, over the models the venue lists, of price / cheapest − 1 as a percentage (null when none). Over 2× counts the venue's listed models that cost more than twice the cheapest.</li>
 <li><b>Source = the stored day snapshot</b>: every number is computed by the board's own code from a stored day snapshot (<span class="mono">makeSnapshot</span>, canonical row keys), the exact matrix served again at <span class="mono">GET /api/prices?snapshot=&lt;day&gt;</span> or <span class="mono">?read_at=&lt;ISO&gt;</span> (one read_at, no fresh source read). Read at ${esc(when(readAt))} UTC.</li>
 </ul>
-<p class="tiny muted">JSON: <a href="/api/leaderboard" class="mono">/api/leaderboard</a> · per model: <a href="/prices">/prices</a> · per venue: <a href="/venues">/venues</a> · API docs: <a href="/api-docs">/api-docs</a> · MCP for agents: <a href="/mcp">/mcp</a> · code: <a href="${esc(repo)}">github.com/automato-live/price-board</a>.</p>
+<p class="tiny muted">JSON: <a href="/api/leaderboard" class="mono">/api/leaderboard</a> · per model: <a href="/prices">/prices</a> · per venue: <a href="/venues">/venues</a> · what a named model costs to run: <a href="/cost">/cost</a> · API docs: <a href="/api-docs">/api-docs</a> · MCP for agents: <a href="/mcp">/mcp</a> · code: <a href="${esc(repo)}">github.com/automato-live/price-board</a>.</p>
 </section>
 </main>`;
 

@@ -77,7 +77,7 @@ import {
   biggestGaps, sourceWins, diemTrend, antseedTrend, surplusTrend, historySparks, surplusStats, inferenceStats,
   priceIndex, mergePriceIndex, indexDelta, biggestMovers, dayChanges,
 } from './stats.js';
-import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml, modelCardPng, modelCardSvg } from './cards.js';
+import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml, modelCardPng, modelCardSvg, costCardPng, costCardSvg } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
 import {
   parseDays, parseTheme, gapSeries, changesSeries, gapChartSvg, changesChartSvg, unavailableChartSvg,
@@ -92,13 +92,17 @@ import {
 import { dailyBrief, checkTextAgainstBrief, moveDirection as moveDirectionOf, BRIEF_CACHE_SECONDS, BRIEF_TEXT_MAX, BRIEF_BOARD_URL } from './brief.js';
 // v30: the venue leaderboard — /api/leaderboard, /leaderboard, MCP venue_leaderboard. Computed from
 // the same day snapshot /api/prices's rows come from (makeSnapshot, canonical row keys); no new fetch.
-import { venueLeaderboard, leaderboardPageHtml, leaderboardSnapshotBlock, parseMinVenues, LEADERBOARD_MIN_VENUES, LEADERBOARD_VENUES, LEADERBOARD_PRICING_RULE } from './leaderboard.js';
+import { venueLeaderboard, leaderboardPageHtml, leaderboardSnapshotBlock, parseMinVenues, LEADERBOARD_MIN_VENUES, LEADERBOARD_VENUES, LEADERBOARD_PRICING_RULE, surplusLowestBelowReference } from './leaderboard.js';
 // v31: the inference price index — /api/index, /index, MCP inference_index. A fixed basket of
 // popular models priced from the stored daily snapshots (posted list prices only); no new fetch.
 import { inferenceIndex, indexPageHtml, indexChartSvg, parseIndexArgs, INDEX_BASKET_ID, INDEX_MIN_VENUES } from './basket-index.js';
 // v33: the day's named finding — /api/finding, /finding, MCP daily_finding. One popular model's
 // cheapest posted-list venue, its five-venue prices and what changed, from the stored day snapshots.
 import { dailyFinding, findingPageHtml, parseFindingDay, FINDING_BASIS, FINDING_PICK_RULE } from './finding.js';
+// v35: the agent cost estimator (cache-aware) — /api/cost, /cost, /card/cost/<slug>.png, MCP
+// cost_to_run. Computed from the stored day snapshots only; cached-input prices from the v35
+// snapshot keys (vc, oc, dc), null where a venue publishes none.
+import { costEstimate, costPageData, costPageHtml, parseCostArgs } from './cost.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -1475,14 +1479,34 @@ async function storeSnapshotOnce(env, board) {
         const pByKey = new Map(cur.rows.filter((r) => r && r.k !== undefined).map((r) => [r.k, 'p' in r ? r.p : null]));
         rowsFilled = prev.rows.map((r) => (r && typeof r === 'object' && !('p' in r) ? { ...r, p: pByKey.has(r.k) ? pByKey.get(r.k) : null } : r));
       }
-      const needPosted = rowsFilled !== null;
+      // v34: the same one-time fill for the two inputs behind `p` (pl = surplus.lowest,
+      // pr = surplus.reference), so a snapshot stored before v34 can still be counted
+      // (pricing_rule.surplus_lowest_below_reference). Only these two fields are filled: no stored
+      // price is ever rewritten.
+      let rowsSplit = null;
+      if (Array.isArray(prev.rows) && prev.rows.length > 0 && !prev.rows.some((r) => r && typeof r === 'object' && 'pl' in r)
+        && Array.isArray(cur.rows) && cur.rows.some((r) => r && typeof r === 'object' && 'pl' in r)) {
+        const baseRows = rowsFilled ?? prev.rows;
+        const splitByKey = new Map(cur.rows.filter((r) => r && r.k !== undefined).map((r) => [r.k, { pl: r.pl ?? null, pr: r.pr ?? null }]));
+        rowsSplit = baseRows.map((r) => {
+          if (!r || typeof r !== 'object') return r;
+          const s = splitByKey.get(r.k);
+          return { ...r, pl: 'pl' in r ? r.pl : (s ? s.pl : null), pr: 'pr' in r ? r.pr : (s ? s.pr : null) };
+        });
+      }
+      const needSplit = rowsSplit !== null;
+      const needPosted = rowsFilled !== null || needSplit;
       if (needDiem || needAnt || needSp || needSpot || needPosted) {
         const merged = {
           ...prev,
           diem: needDiem ? cur.diem : prev.diem,
           antseed: needAnt ? cur.antseed : prev.antseed,
           surplus: (needSp || needSpot) ? spMerge.surplus : prev.surplus,
-          ...(needPosted ? { rows: rowsFilled, surplus_posted_filled_at: nowIso() } : {}),
+          ...(needPosted ? {
+            rows: rowsSplit ?? rowsFilled,
+            ...(rowsFilled !== null ? { surplus_posted_filled_at: nowIso() } : {}),
+            ...(needSplit ? { surplus_split_filled_at: nowIso() } : {}),
+          } : {}),
         };
         await env.DB.prepare('UPDATE snapshots SET json = ? WHERE day = ?').bind(JSON.stringify(merged), day).run();
         return { stored: false, updated: true, day };
@@ -1563,6 +1587,7 @@ async function mcpInstallPage(env, url) {
       venue_leaderboard: await mcpToolVenueLeaderboard({}, env, board),
       inference_index: await mcpToolInferenceIndex({}, env, board),
       daily_finding: await mcpToolDailyFinding({}, env, board),
+      cost_to_run: await mcpToolCostToRun({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon', calls_per_day: 100, cache_hit: 0.5 }, env, board),
     };
     examples = {};
     for (const name of MCP_TOOL_NAMES) {
@@ -2141,8 +2166,13 @@ export const SNAPSHOT_ROW_KEYS = {
   a: "AntSeed ONE SELLER'S ASK [input, output]: the cheapest paid trusted listing at that read, not a posted list price",
   d: 'DeepInfra posted list price [input, output]',
   p: 'Surplus posted list price [input, output]: surplus.lowest (the cheapest provider behind it), falling back to surplus.reference',
+  pl: 'v34: surplus.lowest [input, output] as recorded at the snapshot (the first input behind p); null when no lowest provider was listed',
+  pr: 'v34: surplus.reference [input, output] as recorded at the snapshot (the fallback input behind p); null when none was listed',
   x: 'Surplus live spot ask [input, output] — never a leaderboard rank input',
   f: '1 = a free ($0) listing (never ranked), 0 = a priced row',
+  vc: 'v35: Venice cached-input price, USD per 1M tokens, or null when Venice publishes none (never 0); read by the cost estimator (/api/cost)',
+  oc: 'v35: OpenRouter cached-input price (input_cache_read), USD per 1M tokens, or null',
+  dc: 'v35: DeepInfra cached-input price (input x rate_per_input_token_cached), USD per 1M tokens, or null',
 };
 const snapshotPair = (p) => (Array.isArray(p) && p.length === 2 && (p[0] !== null && p[0] !== undefined || p[1] !== null && p[1] !== undefined)
   ? { input: p[0] ?? null, output: p[1] ?? null } : null);
@@ -2182,7 +2212,13 @@ export function pinnedPricesPayload(snapshot, { origin = '', requestedBy = 'snap
     source: SOURCES,
     blend_basis: BLEND_BASIS,
     spot_note: SPOT_NOTE,
-    pricing_rule: LEADERBOARD_PRICING_RULE,
+    // v34: the full pricing rule plus the computed Surplus lowest-vs-reference count on this
+    // snapshot (the same block /api/leaderboard carries), so a checker reading the pinned rows has
+    // the rule and the count beside them.
+    pricing_rule: {
+      ...LEADERBOARD_PRICING_RULE,
+      surplus_lowest_below_reference: surplusLowestBelowReference(snapshot?.rows ?? []),
+    },
     row_keys: SNAPSHOT_ROW_KEYS,
     counts: snapshot?.counts ?? null,
     diem: snapshot?.diem ?? null,
@@ -2191,7 +2227,7 @@ export function pinnedPricesPayload(snapshot, { origin = '', requestedBy = 'snap
     rows,
     free_rows: freeRows,
     snapshot_rows: snapRows,
-    note: 'pinned read: the stored day snapshot the venue leaderboard ranked — the same numbers the leaderboard used (snapshot_rows: k, s, v, o, a, d, p, x, f), one read_at, and no live source read. Recount GET /api/leaderboard from rows / snapshot_rows with the same rule. read_at_by_source / stale_by_source are null: a stored snapshot has one read_at, not per-source read times. rows are the priced rows (f=0) and free_rows the free ones (f=1), which the leaderboard never ranks.',
+    note: 'pinned read: the stored day snapshot the venue leaderboard ranked — the same numbers the leaderboard used (snapshot_rows: k, s, v, o, a, d, p, pl, pr, x, f), one read_at, and no live source read. v34: pl = surplus.lowest and pr = surplus.reference are stored apart so pricing_rule.surplus_lowest_below_reference is computed from them, not guessed. Recount GET /api/leaderboard from rows / snapshot_rows with the same rule. read_at_by_source / stale_by_source are null: a stored snapshot has one read_at, not per-source read times. rows are the priced rows (f=0) and free_rows the free ones (f=1), which the leaderboard never ranks.',
   };
 }
 
@@ -2274,6 +2310,49 @@ async function findingResponse(env, url) {
   return json({ fetched_at, ...out.finding }, 200, { 'cache-control': 'public, max-age=300' });
 }
 
+// ── v35: the agent cost estimator (GET /api/cost, /cost, /card/cost/<slug>.png, MCP cost_to_run) ──
+// Computed ONLY from the stored day snapshots (D1 table `snapshots`) — no upstream source read and
+// no snapshot write here: the estimate can only say what the stored day recorded.
+// Returns { cost } or { error, status, extra? }.
+async function costPayload(env, args = {}, { origin = '', generatedAt = null } = {}) {
+  const parsed = parseCostArgs(args);
+  if (parsed.err) return { error: parsed.err, status: 400, extra: parsed.extra ?? null };
+  const snaps = await readSnapshotsStrict(env, 60);
+  if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+  const out = costEstimate(snaps, { ...parsed.ok, origin, generatedAt });
+  if (out.error) return { error: out.error, status: out.status ?? 503, extra: out.extra ?? null };
+  return { cost: out };
+}
+
+async function mcpToolCostToRun(args, env, board) {
+  const out = await costPayload(env, args ?? {}, { origin: BOARD_CANONICAL_ORIGIN, generatedAt: nowIso() });
+  if (out.error) return { err: out.error, extra: { unavailable: true, ...(out.extra ?? {}) } };
+  return { ok: { fetched_at: board.fetched_at, ...out.cost } };
+}
+
+/** The cost query args off a URL: the five numbers plus the optional pinned day. */
+const costArgsFromUrl = (url, model = undefined) => ({
+  model: model !== undefined ? model : url.searchParams.get('model'),
+  calls_per_day: url.searchParams.get('calls_per_day'),
+  tokens_in_per_call: url.searchParams.get('tokens_in_per_call'),
+  tokens_out_per_call: url.searchParams.get('tokens_out_per_call'),
+  cache_hit: url.searchParams.get('cache_hit'),
+  day: url.searchParams.get('day'),
+});
+
+/** v35: GET /api/cost — the cache-aware cost estimate. Routed AHEAD of the /api/ catch-all: no
+ *  board read, no upstream source fetch and no snapshot write, so the answer can only be what the
+ *  stored day snapshots already recorded. A missing model, a bad number or an unknown model is 400
+ *  {"error"} (an unknown model carries the known slugs as a hint); no stored snapshot is 503. */
+async function costResponse(env, url) {
+  const fetched_at = nowIso();
+  const out = await costPayload(env, costArgsFromUrl(url), { origin: url.origin, generatedAt: fetched_at });
+  if (out.error) {
+    return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+  }
+  return json({ fetched_at, ...out.cost }, 200, { 'cache-control': 'public, max-age=300' });
+}
+
 /** Parse the leaderboard query/args into { basis, minVenues } or { err, extra }. */
 function leaderboardArgs(basisRaw, minVenuesRaw) {
   const mv = parseMinVenues(minVenuesRaw === undefined || minVenuesRaw === null ? '' : minVenuesRaw);
@@ -2342,6 +2421,7 @@ const MCP_RUNNERS = {
   venue_leaderboard: mcpToolVenueLeaderboard,
   inference_index: mcpToolInferenceIndex,
   daily_finding: mcpToolDailyFinding,
+  cost_to_run: mcpToolCostToRun,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -2815,7 +2895,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/cost?model=&calls_per_day=&tokens_in_per_call=&tokens_out_per_call=&cache_hit=', '/cost', '/card/cost/<slug>.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -3011,6 +3091,40 @@ async function routeRequest(request, env, ctx) {
       // "spot", a venue with no price as "not listed" (never $0), footer board host · UTC date ·
       // posted list prices. Code-rendered by the same draw list + PNG encoder as /card/brief.png
       // (no image model). An unknown slug is 404 JSON; every hit is counted in /api/usage card_hits.
+      // v35: /card/cost/<slug>.png|svg — the cost-estimator card: one model's workload and the top
+      // three venue rows ranked by monthly cost (30 days), the cheapest row highlighted. Drawn from
+      // the same costEstimate() payload GET /api/cost serves (stored day snapshot only, no upstream
+      // read) by the same draw list + PNG encoder as /card/model/<slug>.png. Optional query args
+      // cache_hit, calls_per_day, tokens_in_per_call, tokens_out_per_call and day are passed through.
+      const costCardMatch = /^\/card\/cost\/([^/]+?)(?:\.(png|svg))?\/?$/i.exec(p);
+      if (costCardMatch) {
+        let slug = costCardMatch[1];
+        try { slug = decodeURIComponent(slug); } catch { /* keep the raw segment */ }
+        const out = await costPayload(env, costArgsFromUrl(url, slug), { origin: url.origin, generatedAt: nowIso() });
+        if (out.error) {
+          return json({ error: out.error, slug, fetched_at: nowIso(), ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+        }
+        const cost = out.cost;
+        const format = (costCardMatch[2] ?? 'png').toLowerCase();
+        if (format === 'png') {
+          const memKey = `cost:${cost.model.slug}:${cost.workload.cache_hit}:${cost.workload.calls_per_day}:${cost.workload.tokens_in_per_call}:${cost.workload.tokens_out_per_call}:${cost.day}:${cost.read_at}`;
+          const hit = pngMem.get(memKey);
+          let pngBytes = hit && Date.now() - hit.at < CACHE_MS ? hit.bytes : null;
+          if (!pngBytes) {
+            const png = await costCardPng(cost, { at: cost.read_at, slug: cost.model.slug });
+            pngBytes = png.png;
+            pngMem.set(memKey, { at: Date.now(), bytes: pngBytes });
+            if (pngMem.size > PNG_MEM_MAX) pngMem.delete(pngMem.keys().next().value);
+          }
+          return new Response(pngBytes, {
+            headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=600', 'access-control-allow-origin': '*' },
+          });
+        }
+        const svg = costCardSvg(cost, { at: cost.read_at, slug: cost.model.slug });
+        return new Response(svg, {
+          headers: { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=600', 'access-control-allow-origin': '*' },
+        });
+      }
       const modelCardMatch = /^\/card\/model\/([^/]+?)(?:\.(png|svg))?\/?$/i.exec(p);
       if (modelCardMatch) {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
@@ -3174,6 +3288,44 @@ async function routeRequest(request, env, ctx) {
         const f = out.error ? { error: out.error, status: out.status ?? 503 } : out.finding;
         return html(findingPageHtml({ f, origin: url.origin, fetchedAt: f.read_at ?? nowIso() }));
       }
+      // v35: the agent cost estimator page — mobile-first, self-contained (one embedded JSON blob of
+      // the stored snapshot's basket prices + an inline script; no fetch, no external script). Reads
+      // the stored day snapshots only (no upstream read, no snapshot write). No stored day renders
+      // the unavailable panel, never a table of zeros.
+      if (p === '/cost' || p === '/cost/') {
+        const snaps = await readSnapshotsStrict(env, 60);
+        const day = url.searchParams.get('day');
+        let cost = null;
+        let data = null;
+        let snapshot = null;
+        if (snaps === null) {
+          cost = { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+        } else if (!snaps.length) {
+          cost = { error: 'no snapshot: the cost estimate is computed from the stored daily snapshots and no day snapshot is stored', status: 503 };
+        } else {
+          const sorted = snaps.slice().sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+          snapshot = day ? (sorted.find((s) => s.day === day) ?? null) : sorted[sorted.length - 1];
+          if (!snapshot) {
+            cost = { error: `no stored snapshot for day ${day}: the cost estimate is computed from stored snapshots only`, status: 404 };
+          } else {
+            data = costPageData(snapshot);
+            const want = url.searchParams.get('model');
+            const slugs = data.models.map((m) => m.slug);
+            const pick = want && slugs.includes(want) ? want : slugs[0];
+            const out = pick
+              ? costEstimate([snapshot], { ...costArgsFromUrl(url, pick), day: null, origin: url.origin, generatedAt: nowIso() })
+              : { error: `no popular basket model is listed in the stored snapshot of ${snapshot.day}`, status: 503 };
+            cost = out.error ? { error: out.error, status: out.status ?? 503 } : out;
+          }
+        }
+        return html(costPageHtml({
+          cost,
+          data,
+          model: snapshot ? (url.searchParams.get('model') ?? null) : null,
+          origin: url.origin,
+          fetchedAt: snapshot?.fetched_at ?? nowIso(),
+        }));
+      }
       if (p === '/venues' || p === '/venues/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
@@ -3295,6 +3447,13 @@ async function routeRequest(request, env, ctx) {
       // stored day; no stored snapshot is 503 {"error"}, never zeros.
       if (p === '/api/finding' || p === '/api/finding/') {
         return await findingResponse(env, url);
+      }
+      // v35: the agent cost estimator — routed ahead of the /api/ catch-all so NO upstream source
+      // read and no snapshot write happens: the estimate can only say what the stored day snapshots
+      // recorded. ?model=<slug> is required; calls_per_day, tokens_in_per_call, tokens_out_per_call,
+      // cache_hit and day are optional. A missing/unknown model or a bad number is 400 {"error"}.
+      if (p === '/api/cost' || p === '/api/cost/') {
+        return await costResponse(env, url);
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once

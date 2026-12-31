@@ -754,6 +754,7 @@ ${siteNav({ active: 'calculator', search: false })}
   </div>
   <div class="presets" aria-label="quick presets">${presetBtns}</div>
   <p class="tiny muted">Tokens are in millions per day. The bill is 30 days. Shareable URL: <span class="mono">/calculator?model=&lt;slug&gt;&amp;in=2&amp;out=0.3</span> — a link restores the same result on load.</p>
+  <p class="tiny muted">Cache-aware, from the stored day snapshot, with a code-made PNG card? <a href="/cost">/cost</a> prices calls per day, tokens per call and the share of input tokens served from cache.</p>
 </section>
 
 <section id="calc-result" aria-live="polite"><p class="muted">Loading the live price board…</p></section>

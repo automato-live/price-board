@@ -17,11 +17,11 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '33.0.0';
+export const BOARD_VERSION = '36.0.0';
 
 /** v29: the one-line description shared by the AI Catalog entry and the v1 server card. */
 export const BOARD_CATALOG_DESCRIPTION =
-  'Live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus, which venue is cheapest most often (venue leaderboard), the inference price index of a fixed popular-model basket day by day, the day\'s named finding (one popular model, its cheapest venue and what changed), daily price changes, DIEM staked counts. Read-only, keyless, free.';
+  'Live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus, which venue is cheapest most often (venue leaderboard), the inference price index of a fixed popular-model basket day by day, the day\'s named finding (one popular model, its cheapest venue and what changed), the cache-aware cost estimator (what a model costs to run per month, per venue), daily price changes, DIEM staked counts. Read-only, keyless, free.';
 
 /** v29: the AI Catalog (GET /.well-known/ai-catalog.json) and the v1 MCP server card
  *  (GET /mcp/server-card) — the discovery pair MCP directories such as PulseMCP read. */
@@ -49,8 +49,9 @@ export const RPC_INTERNAL_ERROR = -32603;
 export const MCP_INSTRUCTIONS =
   'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
-/** The tools an MCP client sees at tools/list. 8 tools (v30 added venue_leaderboard, v31 added
- *  inference_index, v33 adds daily_finding), each with a JSON Schema inputSchema. */
+/** The tools an MCP client sees at tools/list. 9 tools (v30 added venue_leaderboard, v31 added
+ *  inference_index, v33 added daily_finding, v35 adds cost_to_run), each with a JSON Schema
+ *  inputSchema. */
 export const MCP_TOOLS = [
   {
     name: 'get_model_price',
@@ -110,7 +111,7 @@ export const MCP_TOOLS = [
   {
     name: 'venue_leaderboard',
     description:
-      "Which AI inference venue is cheapest most often, across the board's whole model list, computed from a STORED day snapshot (no live source read). The set: canonical models with a posted list price on at least min_venues (default 2) of Venice, OpenRouter, AntSeed, DeepInfra and Surplus — the Surplus LIVE SPOT ASK is never in the rank. Pricing rule: Surplus is priced by surplus.lowest (the cheapest provider behind it), falling back to surplus.reference when no lowest provider is listed; AntSeed counts as a venue, but its row is ONE SELLER'S ASK (its cheapest paid trusted listing), not a posted list price. Input and output prices are scored separately (basis, default input: whichever basis you pick is what the top-level models_compared and venues mirror; bases always carries both). For each basis: cheapest = the lowest positive price across the venues that list the model (rounded to 6 decimals; an exact tie counts as tied and every tied venue gets the cheapest). Per venue: models_listed (denominator = models in the set where that venue has a finite positive price; a missing price is never $0), cheapest_count, share_cheapest_pct (1 decimal), median_premium_over_cheapest_pct (median of price/cheapest - 1 as a percentage, null when none), over_2x_count, where_it_wins (up to 5 models where it is cheapest). Top level: generated_at, read_at (the snapshot timestamp), snapshot_day, min_venues, basis, models_compared, venues ranked by share_cheapest_pct desc, bases, snapshot {day, read_at, snapshot_url} (GET snapshot_url — /api/prices?snapshot=<day>&read_at=<ISO> — serves the exact stored rows ranked, so a checker can recount), tables {all_venues, posted_list_only} (posted_list_only is the same leaderboard WITHOUT AntSeed: posted list prices only, Venice, OpenRouter, DeepInfra, Surplus), pricing_rule, note. Optional: basis (input | output), min_venues (1-5). No snapshot or no comparable model is an error, never a payload of zeros. Same JSON as GET /api/leaderboard.",
+      "Which AI inference venue is cheapest most often, across the board's whole model list, computed from a STORED day snapshot (no live source read). The set: canonical models with a posted list price on at least min_venues (default 2) of Venice, OpenRouter, AntSeed, DeepInfra and Surplus — the Surplus LIVE SPOT ASK is never in the rank. Pricing rule: Surplus is priced by surplus.lowest (the cheapest provider behind it), falling back to surplus.reference when no lowest provider is listed; AntSeed counts as a venue, but its row is ONE SELLER'S ASK (its cheapest paid trusted listing), not a posted list price. Input and output prices are scored separately (basis, default input: whichever basis you pick is what the top-level models_compared and venues mirror; bases always carries both). For each basis: cheapest = the lowest positive price across the venues that list the model (rounded to 6 decimals; an exact tie counts as tied and every tied venue gets the cheapest). Per venue: models_listed (denominator = models in the set where that venue has a finite positive price; a missing price is never $0), cheapest_count, share_cheapest_pct (1 decimal), median_premium_over_cheapest_pct (median of price/cheapest - 1 as a percentage, null when none), over_2x_count, where_it_wins (up to 5 models where it is cheapest). Top level: generated_at, read_at (the snapshot timestamp), snapshot_day, min_venues, basis, models_compared, venues ranked by share_cheapest_pct desc, bases, snapshot {day, read_at, snapshot_url} (GET snapshot_url — /api/prices?snapshot=<day>&read_at=<ISO> — serves the exact stored rows ranked, so a checker can recount), tables {all_venues, posted_list_only} (posted_list_only is the same leaderboard WITHOUT AntSeed: posted list prices only, Venice, OpenRouter, DeepInfra, Surplus), pricing_rule (the full rule written down: per-venue rules; Surplus priced by surplus.lowest falling back to surplus.reference; AntSeed = one seller's ask, not a list price; posted_list_only; ties counted for every tied venue; a missing or not-listed price is never $0; the Surplus spot ask excluded; share_cheapest_pct = cheapest_count / models_listed * 100; min_venues; plus surplus_lowest_below_reference = the computed count of Surplus rows on this snapshot where lowest < reference, per basis, or recorded:false with a reason on a snapshot stored before v34), recount (the exact steps, the pinned request GET /api/prices?snapshot=<day>&read_at=<ISO>, the fields to compare — venue, basis, cheapest_count, models_listed aka models_with_price, share_cheapest_pct — the tie rule and the denominators, so a checker gets the same numbers without inferring anything), note. tables.posted_list_only is the same leaderboard computed with AntSeed excluded (posted list prices only: Venice, OpenRouter, DeepInfra, Surplus). Optional: basis (input | output), min_venues (1-5). No snapshot or no comparable model is an error, never a payload of zeros. Same JSON as GET /api/leaderboard.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -134,12 +135,29 @@ export const MCP_TOOLS = [
   {
     name: 'daily_finding',
     description:
-      "The day's named finding — one popular model, ready to post, computed ONLY from the board's stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves; no fresh upstream read). Returns: day, read_at, snapshot_url (the pinned URL that serves the exact rows used), model {name, slug, card_url (a code-made 1200x630 PNG of the model's five-venue prices), card_svg_url, model_page_url}, venues (all five venues in board order: {venue, label, listed, posted_list, input_usd, output_usd}; a venue that does not list the model is listed:false with input_usd/output_usd null and note 'not listed', never $0), cheapest {venue, label, input_usd, output_usd, tied, tied_with} (the lowest posted input price; an exact tie counts for every tied venue), next_cheapest, priciest, spread_pct (cheapest vs the next cheapest distinct posted input; 0 when every listing venue posts the same input price), spread_max_pct (cheapest vs the most expensive posted input), change {vs_day, cheapest_venue_changed, previous_cheapest, moves [{venue, label, field, from, to}], venues_added, venues_removed, reason?} (cheapest_venue_changed is null with a reason when there is no earlier stored day or the model is not listed then), headline (a one-line, under-280-char, voice-safe string ready to post), basis (the pricing rule: posted list prices only, ties counted, the Surplus live spot ask excluded, a missing venue never $0), pick_rule (how the model was picked: the fixed popular basket, then (1) cheapest venue changed vs the previous stored day, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order), runners (the next 5 models in the same order), models_ranked, note. Optional: day (YYYY-MM-DD) pins a stored day; the stored day before it is the change baseline. No stored snapshot is an error (503), a pinned day that is not stored is an error (404) — never zeros. Same JSON as GET /api/finding.",
+      "The day's named finding — one popular model, ready to post, computed ONLY from the board's stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves; no fresh upstream read). Returns: day, read_at, snapshot_url (the pinned URL that serves the exact rows used), pinned (true when ?day asked for a stored day) + pinned_note (which snapshot day and read_at the finding was computed from), model {name, slug, card_url (a code-made 1200x630 PNG of the model's five-venue prices), card_svg_url, model_page_url}, venues (all five venues in board order: {venue, label, listed, posted_list, kind, input_usd, output_usd}; kind is 'posted_list' for Venice, OpenRouter, DeepInfra and Surplus and 'ask' for AntSeed — ONE SELLER'S ASK, never a posted list price; a venue that does not list the model is listed:false with input_usd/output_usd null and note 'not listed', never $0), cheapest (the lowest input across all five venues, AntSeed's ask included: {venue, label, input_usd, output_usd, tied, tied_with, kind}), cheapest_posted_list (v36: the lowest POSTED LIST input among Venice, OpenRouter, DeepInfra and Surplus ONLY — AntSeed excluded; kind 'posted_list'; null when no posted-list venue lists the model), cheapest_including_asks (v36: the lowest input across all five venues with AntSeed's seller ask included: {venue, label, input_usd, output_usd, tied, tied_with, kind: 'ask'|'posted_list', includes_asks: true, venues_considered}), next_cheapest, next_posted_list, priciest, spread_pct (cheapest vs the next cheapest distinct input; 0 when every listing venue posts the same input price), spread_max_pct (cheapest vs the most expensive input), spread_posted_list_pct (the same gap over the posted-list venues), venues_listed, change {vs_day, cheapest_venue_changed, cheapest_posted_list_changed, previous_cheapest, previous_cheapest_posted_list, moved_venue (v36: the venue that moved that best explains the day: {venue, label, input {from, to, pct, direction}|null, output {...}|null, cheapest_set_change}), moved_venues (every venue that moved, board order), moved_venue_rule, moves [{venue, label, field, from, to}], venues_added, venues_removed, reason?} (the change flags are null with a reason when there is no earlier stored day or the model is not listed then), skipped (v36: candidates the power-of-10 guard skipped: [{slug, model_name, venue, venue_label, prev {input, output}, cur {input, output}, k_in, k_out, same_k, reason: 'exact_power_of_10_both_sides', rank}]), power_of_10_guard {rule, reasons, skipped_entries, candidates_skipped, all_candidates_skipped, tolerance, days, note?} (a candidate is skipped when any venue's input AND output both moved by an exact power of ten between the two stored days — cur / prev = 10^k, k a non-zero integer, relative tolerance 1e-6 — a decimal slip or unit mismatch in one stored row, not a repricing; the picker falls back to the next candidate in the same order), power_of_10_scan {days, rows_compared, count (null with a reason when there is no earlier stored day), listed (capped at 25), capped, cap} (every model x venue row across ALL models in the two stored days that moved the same way), headline (a one-line, under-280-char, voice-safe string ready to post: names the venue that moved and the move, says 'posted list' only for posted-list venues and 'seller ask' for AntSeed; AntSeed is never called a posted list), pricing_rule (v36: the rule in words — AntSeed = seller asks, excluded from posted-list comparisons; Surplus = surplus.lowest falling back to surplus.reference; missing = 'not listed', never $0; prices USD per 1M tokens), basis, pick_rule (how the model was picked: the fixed popular basket, then (1) cheapest venue changed vs the previous stored day, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order, with the power-of-10 guard before a candidate is picked), runners (the next 5 models in the same order, guard-skipped candidates left out), models_ranked, note. Optional: day (YYYY-MM-DD) pins a stored day; the stored day before it is the change baseline. No stored snapshot is an error (503), a pinned day that is not stored is an error (404) — never zeros. Same JSON as GET /api/finding.",
     inputSchema: {
       type: 'object',
       properties: {
         day: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'a stored UTC day YYYY-MM-DD to pin; default the latest stored day (the stored day before it is the change baseline)' },
       },
+    },
+  },
+  {
+    name: 'cost_to_run',
+    description:
+      "What a named model costs to run for a workload, cache-aware, on each of the five venues — computed ONLY from the board's stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves; no fresh upstream read). Give model (a slug in the stored snapshot; popular basket spellings resolve too) plus optional calls_per_day (default 100), tokens_in_per_call (default 20000), tokens_out_per_call (default 2000) and cache_hit (0..1, default 0: the share of INPUT tokens served from the venue's prompt cache). Returns: day, read_at, snapshot_url (the pinned read of the exact rows used), pinned, model {slug, name, key, model_page_url, card_url (a code-made 1200x630 PNG of the estimate: /card/cost/<slug>.png, with cache_hit and calls_per_day in its query when non-default), card_svg_url, price_card_url}, workload {calls_per_day, tokens_in_per_call, tokens_out_per_call, cache_hit, days: 30, tokens_in_per_day, tokens_out_per_day, cached_input_tokens_per_day, fresh_input_tokens_per_day}, assumptions, venues (all five, ranked cheapest to most expensive by monthly_usd, unlisted venues last: {venue, label, listed, rank, input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m (the cached-input price the venue's posted list publishes, or null — never $0; Venice, OpenRouter and DeepInfra publish one; AntSeed and Surplus publish none), cached_input_published, input_basis ('cached' when a cached-input price is applied to cache_hit of the input tokens, else 'list'), input_cost_daily_usd, output_cost_daily_usd, daily_usd, monthly_usd (30 days), tied_with, saving_vs_priciest_monthly_usd, saving_vs_priciest_pct, note?}), ranking (listed venues cheapest first), venues_listed, cheapest {venue, label, monthly_usd, daily_usd, tied, tied_with} (ties counted: venues with the same monthly_usd share a rank), priciest, saving {monthly_usd, pct, vs, basis} (cheapest vs the most expensive listed venue; null with a reason when fewer than two venues list the model), cache {hit, venues_with_cached_price, venues_without_cached_price, cached_input_keys, note}, basis (the pricing rule: posted list prices only, the Surplus live spot ask excluded, AntSeed = one seller's ask, a cached-input price only where published, a missing venue never $0, ties counted), note. A venue that does not list the model is listed:false with null prices and costs (never $0). Optional day (YYYY-MM-DD) pins a stored day. A missing model, a bad number or an unknown model is a tool error (400 with the known slugs as a hint on the HTTP route), no stored snapshot is an error (503) — never zeros. Same JSON as GET /api/cost.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        model: { type: 'string', description: 'the model slug to price, e.g. "gemini-4-carbon" (a popular basket spelling such as "gpt-4o-mini" resolves too)' },
+        calls_per_day: { type: 'number', minimum: 1, maximum: 1000000000, default: 100, description: 'calls per day (default 100)' },
+        tokens_in_per_call: { type: 'number', minimum: 0, maximum: 10000000, default: 20000, description: 'input tokens per call (default 20000)' },
+        tokens_out_per_call: { type: 'number', minimum: 0, maximum: 10000000, default: 2000, description: 'output tokens per call (default 2000)' },
+        cache_hit: { type: 'number', minimum: 0, maximum: 1, default: 0, description: 'share of INPUT tokens served from the venue prompt cache, 0..1 (default 0)' },
+        day: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'a stored UTC day YYYY-MM-DD to pin; default the latest stored day' },
+      },
+      required: ['model'],
     },
   },
 ];
@@ -764,6 +782,34 @@ export function exampleExcerpt(tool, payload) {
       models_ranked: p.models_ranked ?? null,
     };
   }
+  if (tool === 'cost_to_run') {
+    const v = (x) => ({
+      venue: x.venue, label: x.label, listed: x.listed === true, rank: x.rank ?? null,
+      input_usd_per_1m: x.input_usd_per_1m ?? null, output_usd_per_1m: x.output_usd_per_1m ?? null,
+      cached_input_usd_per_1m: x.cached_input_usd_per_1m ?? null,
+      input_basis: x.input_basis ?? null, daily_usd: x.daily_usd ?? null, monthly_usd: x.monthly_usd ?? null,
+      ...(x.note ? { note: x.note } : {}),
+    });
+    return {
+      generated_at: p.generated_at ?? null,
+      day: p.day ?? null,
+      read_at: p.read_at ?? null,
+      snapshot_url: p.snapshot_url ?? null,
+      pinned: p.pinned === true,
+      model: p.model ?? null,
+      workload: p.workload ?? null,
+      assumptions: p.assumptions ?? null,
+      venues: (p.venues ?? []).map(v),
+      ranking: p.ranking ?? [],
+      venues_listed: p.venues_listed ?? null,
+      cheapest: p.cheapest ?? null,
+      priciest: p.priciest ?? null,
+      saving: p.saving ?? null,
+      cache: p.cache ?? null,
+      basis: p.basis ?? null,
+      note: p.note ?? null,
+    };
+  }
   return p;
 }
 
@@ -807,6 +853,7 @@ const TOOL_ARGS_EXAMPLE = {
   venue_leaderboard: { basis: 'input', min_venues: 2 },
   inference_index: { basket: 'popular', min_venues: 3 },
   daily_finding: {},
+  cost_to_run: { model: 'gemini-4-carbon', calls_per_day: 100, cache_hit: 0.5 },
 };
 
 /** GET /mcp for a browser (Accept: text/html): the install page — how to put the board's prices

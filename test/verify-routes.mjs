@@ -227,7 +227,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   push({ label: 'MCP POST initialize', path: '/mcp', status: init.status, ct: 'json', ok: init.status === 200 && initOk, notes: initOk ? 'serverInfo present' : 'NO serverInfo' });
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   let tools = []; try { tools = JSON.parse(list.text)?.result?.tools ?? []; } catch { /* noop */ }
-  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 8, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
+  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 9, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
   const argsFor = { inference_prices: { model: 'gemini-4-carbon' }, price_changes: {}, diem_stats: {}, list_models: {}, price_gap: {} };
   let id = 3;
   for (const t of tools) {
@@ -714,6 +714,125 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   let okFm = false; let fn = '';
   try { const p = JSON.parse(JSON.parse(fmcp.text).result.content[0].text); okFm = !!p?.model?.slug && !!p?.cheapest?.venue && typeof p?.headline === 'string'; fn = `${p.model.name} cheapest ${p.cheapest.venue}`; } catch { okFm = false; }
   push({ label: 'v33 MCP daily_finding', path: '/mcp', status: fmcp.status, ct: 'json', ok: okFm, notes: okFm ? fn : 'MCP tool failed' });
+}
+
+// ---------------- v34: the leaderboard pricing rule written down + computed, and the recount block ----------------
+{
+  const lr = await get('/api/leaderboard');
+  let l = null; try { l = JSON.parse(lr.text); } catch { /* noop */ }
+  const pr34 = l?.pricing_rule;
+  const sbr = pr34?.surplus_lowest_below_reference;
+  const okRule = lr.status === 200 && !!pr34 && /surplus\.lowest/.test(pr34.surplus ?? '') && /surplus\.reference/.test(pr34.surplus ?? '') && /one seller'?s ask/i.test(pr34.antseed ?? '') && /posted_list_only/.test(pr34.posted_list_only ?? '') && /every tied venue/i.test(pr34.ties ?? '') && /never \$0/.test(pr34.missing ?? '') && /never a rank input/.test(pr34.spot ?? '') && /cheapest_count \/ models_listed/.test(pr34.share ?? '') && !!sbr && (sbr.recorded === true ? !!sbr.input && typeof sbr.input.lowest_lt_reference === 'number' && typeof sbr.input.of === 'number' : typeof sbr.note === 'string');
+  push({ label: 'v34 GET /api/leaderboard pricing_rule + computed Surplus count', path: '/api/leaderboard', status: lr.status, ct: 'application/json', ok: okRule, notes: okRule ? (sbr.recorded ? `surplus lowest < reference: input ${sbr.input.lowest_lt_reference} of ${sbr.input.of} (${sbr.input.lowest_recorded} recorded both), output ${sbr.output.lowest_lt_reference} of ${sbr.output.of}` : 'count not recorded on this snapshot (recorded:false with a reason, never 0)') : 'MISSING the full pricing rule or the computed count' });
+  const rc = l?.recount;
+  const okRc = !!rc && rc.request?.method === 'GET' && !!rc.request?.url && rc.request?.url === l?.snapshot?.snapshot_url && rc.read_at === l?.snapshot?.read_at && Array.isArray(rc.compare_fields) && ['venue', 'basis', 'cheapest_count', 'models_listed', 'share_cheapest_pct'].every((f) => rc.compare_fields.some((x) => x.field === f)) && /every tied venue/i.test(rc.tie_rule ?? '') && /models_listed/.test(rc.denominators?.models_listed ?? '') && Array.isArray(rc.steps) && rc.steps.length >= 5;
+  push({ label: 'v34 recount block (request, fields, tie rule, denominators)', path: '/api/leaderboard', status: lr.status, ct: 'application/json', ok: okRc, notes: okRc ? `GET ${new URL(rc.request.url).pathname}${new URL(rc.request.url).search.slice(0, 60)}… · ${rc.compare_fields.length} fields · ${rc.steps.length} steps` : 'MISSING recount request/fields/tie rule/denominators' });
+  if (rc?.request?.url) {
+    try {
+      const u = new URL(rc.request.url);
+      const pin34 = await get(u.pathname + u.search);
+      let p34 = null; try { p34 = JSON.parse(pin34.text); } catch { /* noop */ }
+      const okPin34 = pin34.status === 200 && !!p34?.row_keys?.pl && !!p34?.row_keys?.pr && !!p34?.pricing_rule?.surplus_lowest_below_reference;
+      push({ label: 'v34 pinned read carries pl/pr + the computed count', path: u.pathname + u.search, status: pin34.status, ct: 'application/json', ok: okPin34, notes: okPin34 ? 'row_keys pl/pr + pricing_rule.surplus_lowest_below_reference' : 'MISSING pl/pr row keys or the computed count' });
+    } catch { /* the recount URL was unreadable: already failed above */ }
+  }
+  const lpg34 = await get('/leaderboard');
+  const okPg34 = lpg34.status === 200 && lpg34.text.includes('id="recount"') && lpg34.text.includes('How to recount') && lpg34.text.includes('Surplus lowest vs reference') && lpg34.text.includes('models_listed') && /every tied venue/i.test(lpg34.text) && !/NaN|undefined/.test(lpg34.text);
+  push({ label: 'v34 /leaderboard How to recount + computed count', path: '/leaderboard', status: lpg34.status, ct: 'text/html', ok: okPg34, notes: okPg34 ? 'How to recount section, computed Surplus count, denominators, tie rule' : 'MISSING the recount section or the computed count' });
+  const mcp34Res = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 93, method: 'tools/call', params: { name: 'venue_leaderboard', arguments: {} } }) }), env, ctx);
+  let okM34 = false; let m34n = '';
+  try {
+    const p = JSON.parse(JSON.parse(await mcp34Res.text()).result.content[0].text);
+    okM34 = !!p?.recount?.snapshot_url && !!p?.pricing_rule?.surplus_lowest_below_reference && Array.isArray(p?.recount?.compare_fields);
+    m34n = okM34 ? `recount ${p.recount.compare_fields.length} fields, surplus count recorded ${p.pricing_rule.surplus_lowest_below_reference.recorded}` : '';
+  } catch { okM34 = false; }
+  push({ label: 'v34 MCP venue_leaderboard carries the rule + recount', path: '/mcp', status: mcp34Res.status, ct: 'json', ok: okM34, notes: okM34 ? m34n : 'MCP tool missing pricing_rule/recount' });
+  const docs34 = await get('/api-docs');
+  const llms34 = await get('/llms.txt');
+  const okDoc34 = docs34.status === 200 && docs34.text.includes('surplus_lowest_below_reference') && docs34.text.includes('recount') && llms34.status === 200 && llms34.text.includes('surplus_lowest_below_reference') && llms34.text.includes('pl=surplus.lowest');
+  push({ label: 'v34 /api-docs + /llms.txt name the rule, the count and the recount', path: '/api-docs', status: docs34.status, ct: 'text/html', ok: okDoc34, notes: okDoc34 ? 'docs + llms.txt updated' : 'MISSING v34 docs' });
+}
+
+// ---------------- v35: the agent cost estimator (GET /api/cost, /cost, /card/cost/<slug>.png, MCP cost_to_run) ----------------
+{
+  const cr = await get('/api/cost?model=gemini-4-carbon');
+  let cb = null; try { cb = JSON.parse(cr.text); } catch { /* failed below */ }
+  const okC = cr.status === 200 && !!cb && cb.venues?.length === 5 && !!cb.cheapest && cb.cheapest.monthly_usd > 0
+    && cb.venues.every((v) => v.listed || (v.monthly_usd === null && v.daily_usd === null)) && typeof cb.workload?.cache_hit === 'number'
+    && cb.basis && cb.assumptions && cb.model?.card_url;
+  push({ label: 'v35 GET /api/cost (stored snapshot, 5 venues ranked)', path: '/api/cost?model=gemini-4-carbon', status: cr.status, ct: cr.ct, ok: okC, notes: okC ? `${cb.model.slug}: cheapest ${cb.cheapest.venue} $${cb.cheapest.monthly_usd}/mo (${cb.venues_listed} venues listed); card ${new URL(cb.model.card_url).pathname}` : 'MISSING venues/cheapest/workload/basis' });
+  const cr80 = await get('/api/cost?model=gemini-4-carbon&cache_hit=0.8');
+  let c80 = null; try { c80 = JSON.parse(cr80.text); } catch { /* failed below */ }
+  const vz0 = cb?.venues?.find((v) => v.venue === 'venice');
+  const vz8 = c80?.venues?.find((v) => v.venue === 'venice');
+  const okC80 = cr80.status === 200 && !!vz8 && vz8.input_basis === 'cached' && vz0 && vz0.input_basis === 'list' && vz8.monthly_usd < vz0.monthly_usd;
+  push({ label: 'v35 cache_hit 0.8 applies the cached input price', path: '/api/cost?model=gemini-4-carbon&cache_hit=0.8', status: cr80.status, ct: cr80.ct, ok: okC80, notes: okC80 ? `venice list $${vz0.monthly_usd}/mo -> cached $${vz8.monthly_usd}/mo` : 'cache_hit did not change the bill or input_basis' });
+  const cmiss = await get('/api/cost');
+  const cunk = await get('/api/cost?model=no-such-model-xyz');
+  let ub = null; try { ub = JSON.parse(cunk.text); } catch { /* failed below */ }
+  const okCerr = cmiss.status === 400 && cunk.status === 400 && Array.isArray(ub?.known_slugs) && ub.known_slugs.length >= 2 && !!ub?.hint;
+  push({ label: 'v35 /api/cost missing + unknown model are 400 with a hint', path: '/api/cost?model=no-such-model-xyz', status: cunk.status, ct: cunk.ct, ok: okCerr, notes: okCerr ? `missing model 400; unknown model 400 with ${ub.known_slugs.length} known slugs` : 'NOT 400 with known_slugs/hint' });
+  const cpage = await get('/cost');
+  const okCp = cpage.status === 200 && cpage.ct.includes('text/html') && cpage.text.includes('id="cost-model"') && cpage.text.includes('id="cost-data"') && cpage.text.includes('id="cost-tbody"') && cpage.text.includes('name="viewport"') && cpage.text.includes('/card/cost/');
+  push({ label: 'v35 GET /cost (page: form + embedded data + table)', path: '/cost', status: cpage.status, ct: cpage.ct, ok: okCp, notes: okCp ? `${cpage.text.length}b, self-contained (embedded JSON + inline script), card link` : 'MISSING the form, the embedded data or the table' });
+  const res = await worker.fetch(new Request('https://app-runway.example/card/cost/gemini-4-carbon.png?cache_hit=0.8', { headers: {} }), env, ctx);
+  const pngBytes = new Uint8Array(await res.arrayBuffer());
+  const okPng = res.status === 200 && (res.headers.get('content-type') ?? '').includes('image/png') && pngBytes.length > 2000 && pngBytes[0] === 137 && pngBytes[1] === 80;
+  push({ label: 'v35 GET /card/cost/<slug>.png (code-drawn PNG)', path: '/card/cost/gemini-4-carbon.png', status: res.status, ct: res.headers.get('content-type') ?? '', ok: okPng, notes: okPng ? `${pngBytes.length}b PNG` : 'NOT a PNG' });
+  const mcp35Res = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 94, method: 'tools/call', params: { name: 'cost_to_run', arguments: { model: 'gemini-4-carbon', cache_hit: 0.5 } } }) }), env, ctx);
+  let okM35 = false; let m35n = '';
+  try {
+    const p = JSON.parse(JSON.parse(await mcp35Res.text()).result.content[0].text);
+    okM35 = !!p?.cheapest?.monthly_usd && p.venues?.length === 5 && p.workload?.cache_hit === 0.5 && !!p.model?.card_url;
+    m35n = okM35 ? `${p.model.slug}: cheapest ${p.cheapest.venue} $${p.cheapest.monthly_usd}/mo at cache_hit 0.5` : '';
+  } catch { okM35 = false; }
+  push({ label: 'v35 MCP cost_to_run', path: '/mcp', status: mcp35Res.status, ct: 'json', ok: okM35, notes: okM35 ? m35n : 'MCP tool failed or missing fields' });
+  const docs35 = await get('/api-docs');
+  const llms35 = await get('/llms.txt');
+  const okDoc35 = docs35.status === 200 && docs35.text.includes('/api/cost') && docs35.text.includes('cost_to_run') && llms35.status === 200 && llms35.text.includes('/api/cost') && llms35.text.includes('cost_to_run') && llms35.text.includes('/card/cost/<slug>.png');
+  push({ label: 'v35 /api-docs + /llms.txt name /api/cost, /cost and cost_to_run', path: '/api-docs', status: docs35.status, ct: docs35.ct, ok: okDoc35, notes: okDoc35 ? 'docs + llms.txt updated' : 'MISSING v35 docs' });
+}
+
+// ---------------- v36: the power-of-10 guard, the moved venue named, the posted list split from the ask ----------------
+{
+  const db36 = fakeD1();
+  const env36 = { DB: db36 };
+  const mk = (slug, v, o, a, d, p) => ({ k: slug.replace(/[^a-z0-9]/g, ''), s: slug, v, o, a, d, p, x: null, f: 0 });
+  const s1 = { day: '2026-12-30', fetched_at: '2026-12-30T05:00:00.000Z', rows: [
+    mk('gemini-4-carbon', [0.1, 0.4], [0.015, 0.06], [0.045, 0.18], [0.098, 0.39], null),
+    mk('gpt-4o-mini', [1, 2], [2, 4], null, [4, 8], null),
+    mk('acme-llm-9', [0.5, 2], null, null, null, null),
+  ] };
+  const s2 = { day: '2026-12-31', fetched_at: '2026-12-31T05:00:00.000Z', rows: [
+    mk('gemini-4-carbon', [0.1, 0.4], [0.15, 0.6], [0.045, 0.18], [0.098, 0.39], null),
+    mk('gpt-4o-mini', [3, 6], [2, 4], null, [4, 8], null),
+    mk('acme-llm-9', [5, 20], null, null, null, null),
+  ] };
+  db36.rows.set(s1.day, { day: s1.day, json: JSON.stringify(s1), created_at: s1.fetched_at });
+  db36.rows.set(s2.day, { day: s2.day, json: JSON.stringify(s2), created_at: s2.fetched_at });
+  const res = await worker.fetch(new Request('https://app-runway.example/api/finding'), env36, ctx);
+  const text = await res.text();
+  let b = null; try { b = JSON.parse(text); } catch { /* noop */ }
+  const okG = res.status === 200 && Array.isArray(b?.skipped) && b.skipped.length === 1 && b.skipped[0].slug === 'gemini-4-carbon' && b.skipped[0].venue === 'openrouter' && b.skipped[0].reason === 'exact_power_of_10_both_sides' && b.model?.name === 'gpt-4o-mini' && !!b.power_of_10_guard && b.power_of_10_scan?.count === 2;
+  push({ label: 'v36 /api/finding power-of-10 guard skips the 10x move', path: '/api/finding', status: res.status, ct: 'application/json', ok: okG, notes: okG ? `${b.model.name} picked; skipped ${b.skipped[0].slug}/${b.skipped[0].venue} (10^${b.skipped[0].k_in} both sides); scan ${b.power_of_10_scan.count}/${b.power_of_10_scan.rows_compared}` : 'MISSING skipped/model/guard/scan' });
+  const okS = !!b?.cheapest_posted_list && b.cheapest_posted_list.venue !== 'antseed' && !!b.cheapest_including_asks && !!b.pricing_rule && /USD per 1M tokens/.test(b.pricing_rule) && (b.cheapest_posted_list.venues_considered ?? []).every((v) => v !== 'antseed') && typeof b.pinned === 'boolean' && !!b.pinned_note && b.change?.moved_venue?.label === 'Venice' && /Venice raised/.test(b.headline || '');
+  push({ label: 'v36 cheapest_posted_list vs cheapest_including_asks + moved venue', path: '/api/finding', status: res.status, ct: 'application/json', ok: okS, notes: okS ? `posted list ${b.cheapest_posted_list.label} $${b.cheapest_posted_list.input_usd}; headline names ${b.change.moved_venue.label}` : 'MISSING split claims / moved_venue / pinned_note' });
+  const pin = await worker.fetch(new Request('https://app-runway.example/api/finding?day=2026-12-30'), env36, ctx);
+  let pb = null; try { pb = JSON.parse(await pin.text()); } catch { /* noop */ }
+  const okPin = pin.status === 200 && pb?.pinned === true && /pinned: true/.test(pb?.pinned_note ?? '');
+  push({ label: 'v36 ?day pins + pinned_note', path: '/api/finding?day=2026-12-30', status: pin.status, ct: 'application/json', ok: okPin, notes: okPin ? pb.pinned_note.slice(0, 70) : 'MISSING pinned_note' });
+  const pg = await worker.fetch(new Request('https://app-runway.example/finding'), env36, ctx);
+  const pgt = await pg.text();
+  const okPg = pg.status === 200 && pgt.includes('id="claims"') && pgt.includes('id="skipped"') && pgt.includes('exact_power_of_10_both_sides') && pgt.includes('Power-of-10 scan') && pgt.includes('seller ask');
+  push({ label: 'v36 GET /finding (claims, skipped moves, scan)', path: '/finding', status: pg.status, ct: 'text/html', ok: okPg, notes: okPg ? `${pgt.length}b` : 'MISSING claims/skipped/scan' });
+  const mres = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 95, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }) }), env36, ctx);
+  let okM = false; let mn = '';
+  try { const p = JSON.parse(JSON.parse(await mres.text()).result.content[0].text); okM = Array.isArray(p.skipped) && p.skipped.length === 1 && !!p.cheapest_posted_list && !!p.cheapest_including_asks && !!p.pricing_rule && !!p.pinned_note && p.power_of_10_scan?.count === 2; mn = okM ? `skipped ${p.skipped.length}, scan ${p.power_of_10_scan.count}` : ''; } catch { okM = false; }
+  push({ label: 'v36 MCP daily_finding', path: '/mcp', status: mres.status, ct: 'json', ok: okM, notes: okM ? mn : 'MCP tool failed or missing v36 fields' });
+  const docs36 = await worker.fetch(new Request('https://app-runway.example/api-docs'), env36, ctx);
+  const dt = await docs36.text();
+  const okD = docs36.status === 200 && dt.includes('cheapest_posted_list') && dt.includes('cheapest_including_asks') && dt.includes('power_of_10_scan') && dt.includes('moved_venue');
+  push({ label: 'v36 /api-docs names the split claims and the guard', path: '/api-docs', status: docs36.status, ct: 'text/html', ok: okD, notes: okD ? 'docs updated' : 'MISSING v36 docs' });
 }
 
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------

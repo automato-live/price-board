@@ -43,7 +43,7 @@ await test('findingVenues: all five venues in board order; a venue that does not
   const v = findingVenues(r);
   assert.deepEqual(v.map((x) => x.venue), ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus']);
   assert.deepEqual(v.map((x) => x.listed), [true, true, false, true, false]);
-  assert.deepEqual(v[0], { venue: 'venice', label: 'Venice', listed: true, posted_list: true, input_usd: 5, output_usd: 25 });
+  assert.deepEqual(v[0], { venue: 'venice', label: 'Venice', listed: true, posted_list: true, kind: 'posted_list', input_usd: 5, output_usd: 25 });
   const ant = v.find((x) => x.venue === 'antseed');
   assert.equal(ant.listed, false);
   assert.equal(ant.input_usd, null, 'a missing venue is null, never 0');
@@ -332,7 +332,7 @@ await test('dailyFinding: the payload carries the documented shape (model, venue
 await test('findingPageHtml: renders the finding, its venues, the change, the runners and the picking rule; an error renders the unavailable panel, never zeros', () => {
   const out = dailyFinding(twoDays(), { origin: 'https://x.example', generatedAt: 't' });
   const html = findingPageHtml({ f: out, origin: 'https://x.example' });
-  for (const s of ['id="finding"', 'id="fd-headline"', 'id="venues"', 'id="change"', 'id="runners"', 'id="rule"', 'not listed', 'card/model/', 'Cheapest posted input', 'How the day\'s finding is picked', 'Ties:', 'spot ask']) {
+  for (const s of ['id="finding"', 'id="fd-headline"', 'id="venues"', 'id="change"', 'id="runners"', 'id="rule"', 'not listed', 'card/model/', 'Cheapest posted list', 'How the day\'s finding is picked', 'Ties:', 'spot ask']) {
     assert.ok(html.includes(s), `page has ${s}`);
   }
   assert.ok(html.includes(out.headline.slice(0, 40).replace(/&/g, '&amp;')), 'page shows the headline');
@@ -458,7 +458,8 @@ await test('worker: two stored days give a real change; a cheapest venue that ch
   assert.equal(b.change.cheapest_venue_changed, true, `yesterday ${other} at 0.000001, today ${b.cheapest.venue} at ${b.cheapest.input_usd}`);
   assert.equal(b.change.previous_cheapest.venue, other);
   assert.ok(b.change.previous_cheapest.input_usd === 0.000001);
-  assert.ok(b.headline.includes('was'), b.headline);
+  assert.ok(b.change.moved_venue && b.change.moved_venue.label, 'v36: the venue that moved is named');
+  assert.ok(b.headline.includes(b.change.moved_venue.label), `v36: the headline names the venue that moved (${b.change.moved_venue.label}): ${b.headline}`);
   assert.ok(headlineSafe(b.headline), b.headline);
   assert.ok(b.change.moves.length >= 1, 'the repricing is listed as a move');
   // the pinned read of yesterday answers yesterday's finding with no baseline
@@ -532,12 +533,12 @@ await test('MCP: daily_finding is registered, answers the same JSON as /api/find
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt, the 404 endpoint list, the sitemap, the install page and the usage grouping name the finding', async () => {
-  assert.equal(BOARD_VERSION, '33.0.0');
-  assert.equal(PKG.version, '33.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '33.0.0');
+  assert.equal(BOARD_VERSION, '36.0.0');
+  assert.equal(PKG.version, '36.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '36.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'daily_finding'));
   const docs = await get('/api-docs', {}, env);
-  for (const s of ['/api/finding', 'daily_finding', 'Eight tools', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {
+  for (const s of ['/api/finding', 'daily_finding', 'Nine tools', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {
     assert.ok(docs.text.includes(s), `/api-docs names ${s}`);
   }
   const llms = await get('/llms.txt', {}, env);

@@ -70,7 +70,11 @@ await test('LEADERBOARD_PRICING_RULE / note: Surplus = surplus.lowest falling ba
   assert.ok(/surplus\.lowest/.test(LEADERBOARD_NOTE) && /reference/.test(LEADERBOARD_NOTE));
   assert.ok(/one seller'?s ask/i.test(LEADERBOARD_NOTE) && /posted_list_only/.test(LEADERBOARD_NOTE));
   const lb = venueLeaderboard(snap([row('m', [1, 1], [2, 2], [0.5, 0.5])]));
-  assert.deepEqual(lb.pricing_rule, LEADERBOARD_PRICING_RULE, 'the rule rides in the payload');
+  // v34: the payload's pricing_rule is the static rule PLUS the computed surplus_lowest_below_reference
+  // count; the static rule strings themselves are unchanged.
+  const { surplus_lowest_below_reference: sbr, ...staticRule } = lb.pricing_rule;
+  assert.deepEqual(staticRule, LEADERBOARD_PRICING_RULE, 'the rule rides in the payload');
+  assert.ok(sbr && typeof sbr === 'object' && sbr.recorded === false, 'a snapshot without pl/pr rows reports the count as not recorded, never 0');
   assert.ok(/surplus\.lowest/.test(lb.note) && /AntSeed/.test(lb.note));
 });
 
@@ -367,9 +371,9 @@ await test('MCP: venue_leaderboard returns the same JSON as /api/leaderboard, wi
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt and the 404 endpoint list name the pinned read, the two tables and the pricing rule', async () => {
-  assert.equal(BOARD_VERSION, '33.0.0');
-  assert.equal(PKG.version, '33.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '33.0.0');
+  assert.equal(BOARD_VERSION, '36.0.0');
+  assert.equal(PKG.version, '36.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '36.0.0');
   const docs = await get('/api-docs');
   for (const s of ['v32 pinned read', '?snapshot=&lt;YYYY-MM-DD&gt;', 'snapshot_url', 'posted_list_only', 'surplus.lowest', 'ONE SELLER']) {
     assert.ok(docs.text.includes(s), `/api-docs names ${s}`);

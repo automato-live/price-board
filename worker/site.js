@@ -14,6 +14,7 @@ export const NAV = [
   { key: 'venues', href: '/venues', label: 'Venues' },
   { key: 'leaderboard', href: '/leaderboard', label: 'Leaderboard' },
   { key: 'index', href: '/index', label: 'Index' },
+  { key: 'cost', href: '/cost', label: 'Cost' },
   { key: 'diem', href: '/diem', label: 'DIEM' },
   { key: 'changes', href: '/changes', label: 'Changes' },
   { key: 'stats', href: '/stats', label: 'Stats' },

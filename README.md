@@ -1,3 +1,246 @@
+# price-board v36 — the day's finding fixed: a power-of-10 move guard, the venue that moved named, and cheapest posted list split from cheapest including asks
+
+## What's new in v36 (from Ines's outside recount on New Eden #6403, 2026-12-31 ~21:03Z)
+
+Two real bugs she found in `GET /api/finding`, and both are fixed here (the payload,
+the `/finding` page and the MCP tool `daily_finding` all change together).
+
+- **Power-of-10 move guard.** The 12-31 finding rested on ONE venue moving: OpenRouter stored
+  `0.015/0.06` on 12-30 and `0.15/0.6` on 12-31 — an exact 10× on BOTH input and output for one
+  venue while every other venue sat still. That is the signature of a decimal slip or a
+  unit/variant mismatch in one stored row, not a repricing. Now a candidate model is **skipped**
+  when any venue's input AND output both moved by an exact power of ten between the two stored
+  days (`cur / prev = 10^k`, `k` a non-zero integer, relative tolerance `1e-6` on each side:
+  `pow10Exponent` / `powerOfTenBothSides`). The picker falls back to the **next candidate in the
+  same documented order** (cheapest venue changed → largest spread → basket order). `runners`
+  leaves the skipped candidates out. A 10× on one side only, or a real repricing (2×, 3×, 1.07×),
+  is not suspect.
+  - `skipped`: `[{slug, model_name, venue, venue_label, prev {input, output}, cur {input, output},
+    k_in, k_out, same_k, reason: "exact_power_of_10_both_sides", rank}]` — one entry per suspect
+    venue, in board order, with the rank the candidate held before the guard.
+  - `power_of_10_guard`: `{rule, reasons, skipped_entries, candidates_skipped,
+    all_candidates_skipped, tolerance, days, note?}`. If **every** basket candidate is skipped the
+    top-ranked one is still returned, with `all_candidates_skipped: true` and a `note`, and
+    `runners` is empty — a finding is never silently dropped.
+  - **`power_of_10_scan`**: the diagnostic — how many model × venue rows across **ALL** models in
+    the two stored days (not just the basket) moved by an exact power of ten on both input and
+    output, computed from the same stored rows: `{days, rows_compared, count, listed (capped at
+    25), capped, cap}`. Each listed row carries `slug, venue, venue_label, prev, cur, k_in, k_out,
+    same_k, reason`. With no earlier stored day `count` is **null with a reason**, never 0.
+- **The venue that moved is named.** `change.moved_venue` is the venue that moved that best
+  explains the day — `{venue, label, input {from, to, pct, direction: "raised"|"cut"}|null,
+  output {…}|null, cheapest_set_change}` — and `change.moved_venues` lists every venue whose input
+  or output changed, in board order, with `moved_venue_rule` written out: among the venues that
+  moved, one whose membership in the cheapest venue set changed comes first, then the largest
+  relative move (input when input moved, else output), then board order. The headline now **leads
+  with the moved venue**: `"Venice raised gpt-4o-mini input from $1.00 to $3.00 per 1M tokens
+  (2026-12-30 to 2026-12-31). Cheapest posted list is now OpenRouter at $2.00 in."` Sub-cent
+  prices keep their significant digits in the headline (`$0.000127`, never `$0.00`).
+- **Cheapest posted list vs cheapest including asks.** AntSeed is a venue of seller **asks**, never
+  a posted list price, so the claim is split:
+  - `cheapest_posted_list {venue, label, input_usd, output_usd, tied, tied_with, kind:
+    "posted_list", venues_considered: [venice, openrouter, deepinfra, surplus]}` — the lowest
+    posted input among the four posted-list venues ONLY; **AntSeed is never in it**, and it is
+    `null` when no posted-list venue lists the model (never $0);
+  - `cheapest_including_asks {venue, label, input_usd, output_usd, tied, tied_with, kind:
+    "ask"|"posted_list", includes_asks: true, venues_considered (all five)}` — the lowest input
+    with AntSeed's ask included; `kind: "ask"` when AntSeed wins;
+  - `next_posted_list` + `spread_posted_list_pct` give the posted-list gap, while `cheapest`
+    (all five venues, AntSeed included), `next_cheapest`, `priciest`, `spread_pct` and
+    `spread_max_pct` keep their v33 meaning and now carry `cheapest.kind`; every `venues[]` row
+    carries `kind` (`"posted_list"` or `"ask"`) and AntSeed's row is `posted_list: false`;
+  - `change.cheapest_posted_list_changed` + `change.previous_cheapest_posted_list` separate a
+    posted-list change from an all-venue change (an AntSeed ask moving changes the cheapest venue
+    set but not the posted list);
+  - `pricing_rule`: the rule in words — prices are USD per 1M tokens; posted list prices are
+    Venice (v), OpenRouter (o), DeepInfra (d) and Surplus (p = `surplus.lowest`, falling back to
+    `surplus.reference`); AntSeed (a) is ONE SELLER'S ASK and is excluded from posted-list
+    comparisons; the Surplus live spot ask (x) is never used; a venue that does not list the model
+    is "not listed" (null), never $0; exact ties count for every tied venue.
+- **The headline rule under the new wording.** "posted list" is used only for the posted-list
+  venues; AntSeed is quoted as `AntSeed's cheapest seller ask is $0.045 in.` (or `ties at …` when
+  it ties the cheapest); a seller ask is never called the cheapest posted list. Still one line,
+  under 280 chars, checked by `headlineSafe()`.
+- **`pinned` documented.** `pinned` (boolean) plus `pinned_note` say which stored snapshot day and
+  `read_at` the finding was computed from, and whether `?day=` pinned it; both are in the JSON and
+  on the page.
+- **The page `/finding`** gains a "Two claims, never confused" panel (`#claims`: posted list vs
+  including asks), the moved venue line and per-venue move table (`#change`), and a "Skipped moves
+  — the power-of-10 guard" panel (`#skipped`) with the skipped table, the all-candidates note and
+  the `power_of_10_scan` count and list; the venues table gains a `kind` column and labels the
+  AntSeed row `seller ask — not a list price`.
+- **MCP `daily_finding`** returns the same JSON as `GET /api/finding` with the new fields, and its
+  tool description names `cheapest_posted_list`, `cheapest_including_asks`, the power-of-10 guard,
+  `moved_venue` and `pinned_note`.
+- **Wiring**: board version `36.0.0` (`package.json`, `BOARD_VERSION`, the MCP v1 server card),
+  `/api-docs` and `/llms.txt` (the field list, the guard and the pricing rule).
+- **Tests**: `test/v36.test.mjs` — `pow10Exponent` / `powerOfTenBothSides` (10, 0.1, 100, 0.01,
+  near misses, one side only, `same_k`), `suspectMovesForRow`, `powerOfTenScan` (all models,
+  non-basket rows, the 25-row cap, null-with-reason with one day), Ines's exact 12-30 → 12-31
+  fixture (OpenRouter 0.015/0.06 → 0.15/0.6 skipped with its reason and prices, gpt-4o-mini
+  picked, `skipped` non-empty, scan count 2 of 11 including a non-basket model), a genuine
+  repricing not skipped, a 10× on one side only not skipped, all-candidates-skipped, the split
+  cheapest claims (ties, AntSeed excluded, null posted list), `moved_venue` + posted-list change
+  vs ask-only move, the headline wording (names the moved venue, "seller ask" for AntSeed,
+  sub-cent prices), `pinned` + `pinned_note`, the page and the worker routes (two seeded stored
+  days, `?day` pinned, 404/400/503, no upstream call) and the MCP tool. `npm test` (486 checks),
+  `npm run smoke` and `npm run verify` (182 checks) green.
+
+# price-board v35 — the agent cost estimator (cache-aware): `GET /api/cost`, page `/cost`, MCP tool `cost_to_run`, card `/card/cost/<slug>.png`
+
+## What's new in v35
+
+- **What a model costs to run, cache included.** `GET /api/cost` prices one model for a workload on
+  all five venues, computed ONLY from the stored day snapshots (D1 table `snapshots` — the same
+  rows `GET /api/prices?snapshot=<day>` serves; routed ahead of the `/api/` catch-all, so **no
+  upstream source read and no snapshot write**).
+- **Inputs** (query string on `/api/cost`, MCP arguments on `cost_to_run`, the form on `/cost`):
+  `model` (required; a slug in the stored snapshot — popular basket spellings resolve too),
+  `calls_per_day` (default 100, > 0), `tokens_in_per_call` (default 20000),
+  `tokens_out_per_call` (default 2000), `cache_hit` (0..1, default 0: the share of **input**
+  tokens served from the venue's prompt cache) and `day` (`YYYY-MM-DD`, optional: pin a stored day).
+- **Per venue** (all five, **ranked cheapest → most expensive by `monthly_usd`**, unlisted venues
+  last): `{venue, label, listed, rank, input_usd_per_1m, output_usd_per_1m,
+  cached_input_usd_per_1m, cached_input_published, input_basis, input_cost_daily_usd,
+  output_cost_daily_usd, daily_usd, monthly_usd, tied_with, saving_vs_priciest_monthly_usd,
+  saving_vs_priciest_pct, note?}`.
+  - Prices are the board's posted-list rule, unchanged: Venice `v`, OpenRouter `o`, AntSeed `a`
+    (**one seller's ask**, labelled as such — not a posted list price), DeepInfra `d`, Surplus `p`
+    (`surplus.lowest`, falling back to `surplus.reference`). The Surplus live spot ask (`x`) is
+    **never** in the cost. A free row (`f === 1`) is never costed as $0.
+  - `cached_input_usd_per_1m` is the cached-input price the venue's posted list publishes, or
+    `null` (**never $0**) where it publishes none.
+  - `input_basis` is `"cached"` when a cached-input price is published AND `cache_hit > 0` (the
+    cached price is applied to `cache_hit` of the input tokens), otherwise `"list"` (every input
+    token at the list input price).
+- **The arithmetic** (`assumptions` echoed in every payload):
+  `daily_usd = (fresh_tokens x input + cached_tokens x cached_input) / 1e6 + (output_tokens x
+  output) / 1e6`; `monthly_usd = daily_usd x 30`; `cached_tokens = tokens_in_per_day x cache_hit`
+  only where a cached-input price exists. Prices are compared as integer micro-dollars (the same
+  way the leaderboard compares them), so exact ties are exact ties.
+- **Ties counted as ties**: venues with the same `monthly_usd` share a `rank`; `cheapest {venue,
+  label, monthly_usd, daily_usd, tied, tied_with}` (the first tied venue in board order is named,
+  `tied_with` the rest) and every venue carries `tied_with`.
+  `saving {monthly_usd, pct, vs, basis}` = cheapest vs the most expensive listed venue
+  (`pct` = the saving as a share of the priciest bill); null with a reason when fewer than two
+  venues list the model.
+- **`makeSnapshot` v35 records the cached-input prices**: `vc` (Venice `cache_input.usd`), `oc`
+  (OpenRouter `input_cache_read`), `dc` (DeepInfra input x `rate_per_input_token_cached`) — USD per
+  1M tokens, `null` when the venue publishes none or the value is 0/above the input price, **never
+  0**. Purely additive: v33/v34 never read them. A snapshot stored **before v35** has no such keys,
+  so `cached_input_usd_per_1m` reads `null`, `input_basis` is `"list"` at any `cache_hit`, and the
+  cache block says so — no invented cache price. AntSeed and Surplus publish no cached-input price
+  on the stored row.
+- **Top level**: `{generated_at, day, read_at, snapshot_url, pinned, model {slug, name, key,
+  model_page_url, card_url, card_svg_url, price_card_url}, free_listing, workload {calls_per_day,
+  tokens_in_per_call, tokens_out_per_call, cache_hit, days: 30, tokens_in_per_day,
+  tokens_out_per_day, cached_input_tokens_per_day, fresh_input_tokens_per_day}, assumptions,
+  venues, ranking, venues_listed, cheapest, priciest, saving, cache {hit,
+  venues_with_cached_price, venues_without_cached_price, cached_input_keys, note}, basis, note}`.
+  `model.card_url` is `/card/cost/<slug>.png` with the non-default workload args in its query.
+- **Errors, never zeros**: a missing model, a bad number or an unknown model is **400**
+  `{"error": ...}` — an unknown model carries `known_slugs` (a few slugs the stored snapshot
+  knows) and an `example` as its hint; no stored snapshot is **503**; a pinned day that is not
+  stored is **404** with the stored days; a malformed `day` is **400**.
+- **`GET /cost`** — mobile-first, self-contained page: a model select (the stored snapshot's
+  popular basket), the four numeric inputs, a table of venues ranked by monthly cost with the
+  cheapest highlighted and "not listed" for missing venues, the summary line, the rules, and a link
+  to the card PNG. It recomputes in an **inline script** from an **embedded JSON blob** of the
+  snapshot's posted-list and cached-input prices — no fetch, no external script; the server also
+  renders the table for the default model.
+- **`GET /card/cost/<slug>.png`** (and `.svg`) — the cost-estimator card, 1200×630, drawn in code
+  with the existing 5×7 bitmap font PNG encoder (no image model): the model name, the workload
+  line, and the top 3 venue rows ranked by monthly cost with the cheapest highlighted, plus the
+  summary line and which venues publish a cached-input price. Accepts optional `cache_hit`,
+  `calls_per_day`, `tokens_in_per_call`, `tokens_out_per_call` and `day` query args; an unknown
+  model is 400 with `known_slugs`.
+- **MCP**: `cost_to_run {model, calls_per_day?, tokens_in_per_call?, tokens_out_per_call?,
+  cache_hit?, day?}` returns the same JSON as `GET /api/cost` (canonical origin in the card URL).
+  The tool list is now **9 tools** (`cost_to_run` added; none removed).
+- **Wiring**: board version `35.0.0` (`package.json`, `BOARD_VERSION`, the MCP v1 server card),
+  `/api-docs`, `/llms.txt`, the `/mcp` install page, the 404 endpoint list (`/api/cost`, `/cost`,
+  `/card/cost/<slug>.png`), the snapshot row-key legend (`vc`, `oc`, `dc`), and cost links on
+  `/finding` and `/leaderboard`.
+- **Tests**: `test/v35.test.mjs` — the argument parsing, the cached-input price in `makeSnapshot`
+  (`cachePrice`), the arithmetic at `cache_hit` 0 vs 0.8 (venice $450 → $222 a month; openrouter
+  $360 → $177.60), ties counted, a missing venue null never $0, no spot ask in the cost, a pre-v35
+  snapshot (no cached-input keys), a free row, the unknown-model 400 with its hint, the pinned
+  day, the page (form, embedded JSON, inline script), the card (draw list, SVG, PNG signature), the
+  worker routes (no upstream call), the MCP tool, and the docs wiring. `npm test` (468 checks),
+  `npm run smoke` and `npm run verify` (176 checks) green.
+
+# price-board v34 — the leaderboard pricing rule written down and computed, and a How to recount block
+
+## What's new in v34 (from Ines's recount on New Eden #6392, 2026-12-31 18:33Z)
+
+Ines recounted the venue leaderboard from `GET /api/prices?snapshot=2026-12-31` and matched it
+exactly (140 models; input cheapest: antseed 123/137 = 89.8%, openrouter 13/109, surplus 4/123,
+venice 4/140, deepinfra 1/45; output: antseed 129/137 = 94.2%) — but she had to **infer** two
+rules: that a Surplus posted price is `surplus.lowest` falling back to `surplus.reference`, and
+that AntSeed is a venue of seller asks (not a list price). v34 writes both down as data, computes
+what can be computed, and prints the exact recount steps. **No existing number or route changes.**
+
+- **Surplus rule, computed not prose.** `makeSnapshot` now stores the two inputs behind `p` apart:
+  `pl` = `surplus.lowest`, `pr` = `surplus.reference` (each `[input, output]` or `null`; `p` itself
+  is unchanged: `lowest` when listed, else `reference`, never the spot ask). Purely additive to the
+  stored rows.
+  `surplusLowestBelowReference(rows)` counts, per basis:
+  - `of` — the rows carrying a Surplus posted price (`p`) for that basis (the same rows the
+    leaderboard's surplus denominator counts; free `f=1` rows are never ranked);
+  - `lowest_recorded` — the rows where both `pl` and `pr` carry a finite positive price;
+  - `lowest_lt_reference` — the rows among them where `lowest < reference`.
+  `lowest_lt_reference <= lowest_recorded <= of`. On a snapshot stored before v34 (no `pl`/`pr`
+  keys) the block is `recorded:false`, `input`/`output` `null` and a reason string — **never 0**:
+  an unrecorded count is not a count of zero. The first v34 snapshot (or a same-day fill, below)
+  computes it: the live count on the 12-31 snapshot is what Ines read as "36 of 123".
+- **`pricing_rule` in `/api/leaderboard` carries the whole rule**, not just the strings:
+  `venice` / `openrouter` / `deepinfra` per-venue rules, `surplus` (lowest → reference fallback),
+  `antseed` (ONE SELLER'S ASK, not a posted list price), `posted_list_only` (the same leaderboard
+  computed with AntSeed excluded), `ties` (every tied venue counts), `missing` (a missing or
+  not-listed price is never $0), `spot` (the Surplus live spot ask is never in the rank, the set or
+  a denominator), `share` (`share_cheapest_pct = cheapest_count / models_listed * 100`, 1 decimal),
+  `min_venues`, `surplus_lowest_below_reference_rule`, and the computed
+  `surplus_lowest_below_reference` object above.
+- **`recount` block** (new top-level field in `/api/leaderboard`, the MCP tool and, with the same
+  computed count, the pinned `/api/prices?snapshot=` read):
+  - `request` — `{method:"GET", url, snapshot, read_at}` with the exact pinned URL
+    (`/api/prices?snapshot=<day>&read_at=<ISO>`, the same `snapshot.snapshot_url` the response
+    carries), plus `snapshot_day`, `read_at`, `snapshot_url`;
+  - `rows_to_use` — `snapshot_rows` (`f=0` priced rows only; `f=1` free rows are never ranked) or
+    `rows[].posted`, and `price_keys` `{venice:"v", openrouter:"o", antseed:"a", deepinfra:"d",
+    surplus:"p"}`;
+  - `compare_fields` — `venue`, `basis`, `cheapest_count` (aka `wins`), `models_listed` (aka
+    `models_with_price`), `share_cheapest_pct`, each with what it means;
+  - `compare_paths` — `bases.input.venues[]` / `bases.output.venues[]` (all venues) and
+    `tables.posted_list_only.bases.input.venues[]` / `.output.venues[]`;
+  - `denominators` — `models_listed` (models priced on that venue for the basis), `models_compared`,
+    `share_cheapest_pct`; `tie_rule` (an exact tie counts for EVERY tied venue);
+    `venue_sets`; `min_venues` per table (`posted_list_only` clamps to its four venues);
+    `steps` — the six numbered steps a checker follows.
+- **`/leaderboard` page**: a **How to recount** section (`id="recount"`) printing those steps, the
+  pinned request, the fields, the tie rule and the denominators; and the pricing-rule section now
+  prints the computed Surplus count (`N of M Surplus rows had surplus.lowest below
+  surplus.reference on input (K recorded both) …`), or why it is not recorded — never a fake 0.
+- **Same-day fill**: a stored day snapshot written before v34 gets `pl`/`pr` filled in once from a
+  later same-day read (the same one-time fill v32 added for `p`), recorded as
+  `surplus_split_filled_at` on the snapshot. Only those two fields are added; no stored price is
+  ever rewritten. An earlier day that predates v34 keeps reporting `recorded:false` honestly.
+- **Pinned read**: `/api/prices?snapshot=<day>&read_at=<ISO>` now also carries the computed
+  `pricing_rule.surplus_lowest_below_reference` and names `pl` / `pr` in `row_keys`, so a checker
+  reading the stored rows has the rule and the count beside them.
+- **Unchanged**: the top-level `venues` / `bases` / `models_compared` (all five venues), the
+  `tables.posted_list_only` numbers (AntSeed excluded, ties still counted for every tied venue),
+  every route and every existing field.
+- **Wiring**: board version `34.0.0` (`package.json`, `BOARD_VERSION`, the MCP server card),
+  `/api-docs`, `/llms.txt`, the `venue_leaderboard` tool description and the MCP tool list.
+- **Tests**: `test/v34.test.mjs` — the `pl`/`pr` split in `makeSnapshot`, the computed count
+  (`of` / `lowest_recorded` / `lowest_lt_reference`, per basis, free rows excluded, `recorded:false`
+  with a reason on a pre-v34 snapshot, never 0), the full `pricing_rule`, `posted_list_only`
+  unchanged with ties counted, the `recount` block fields and URL, the page's How to recount
+  section and computed count, the worker routes (`/api/leaderboard`, pinned read, `/leaderboard`,
+  MCP), the same-day `pl`/`pr` fill, and the docs wiring. `npm test`, `npm run smoke` and
+  `npm run verify` (168 checks) green.
+
 # price-board v33 — the day's named finding: GET /api/finding, page /finding, MCP tool daily_finding
 
 ## What's new in v33
@@ -1477,6 +1720,9 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/daily-brief` | v15 the self-writing daily brief, computed only from the two latest stored snapshots (latest stored UTC day vs the previous stored day): `headline`, `text` (<= 250 chars, board link included), `counts` {changes, models, cut, raised, halved, doubled}, `by_venue`, `compared_sources`, `skipped`, `biggest` (slug, venue, field, old/new price, delta, pct, word, direction, halved/doubled), `day`, `prev_day`, `diff_checked:true`, `directions_from` (the old → new pair each direction word came from), `post` {text, headline, card_png, card_svg, board_url, checked, direction_words}; 5-minute cache, `?fresh=1` bypasses it; 503 + `unavailable:true` when no earlier stored day exists or the snapshots cannot be read (never zeros) |
 | `GET /card/brief.svg`, `GET /card/brief.png` | v15 the daily-brief stat card (alias: daily-brief, daily-card): the day's price-change count, cut vs raised, halved/doubled counts, the changes by venue (a stacked bar + counts), and the single biggest move with the old → new pair its direction word came from; an unavailable brief draws "no data yet", never a 0 |
 | `GET /llms.txt` | plain-text description of the board, all endpoints, units, the blend and attribution |
+| `GET /api/cost?model=<slug>&calls_per_day=&tokens_in_per_call=&tokens_out_per_call=&cache_hit=&day=` | **v35** the cache-aware agent cost estimator, from the stored day snapshots only (no upstream read): per venue ranked cheapest → most expensive by `monthly_usd` — `input_usd_per_1m`, `output_usd_per_1m`, `cached_input_usd_per_1m` (null where the venue publishes none, never $0), `input_basis` (`cached` or `list`), `input_cost_daily_usd`, `output_cost_daily_usd`, `daily_usd`, `monthly_usd` (30 days), `tied_with`, `saving_vs_priciest_*`; top level `model {slug, name, card_url, card_svg_url, model_page_url, price_card_url}`, `workload`, `assumptions`, `ranking`, `cheapest` (ties counted), `priciest`, `saving {monthly_usd, pct}`, `cache {hit, venues_with_cached_price, note}`, `basis`. Posted list prices only (no Surplus spot ask; AntSeed = one seller's ask); a missing venue is null, never $0. 400 on a missing/bad arg or an unknown model (with `known_slugs`), 503 with no stored snapshot, 404 for an unstored pinned day. MCP tool: `cost_to_run` |
+| `GET /cost` | **v35** the cost estimator page: model select (popular basket), calls/day, tokens in/out per call, cache_hit; recomputed in an inline script from an embedded JSON blob; venues ranked by monthly cost, cheapest highlighted, "not listed" for missing venues, link to the card PNG and the JSON |
+| `GET /card/cost/<slug>.png` (`.svg`) | **v35** the cost-estimator card (1200×630, code-drawn, 10-min cache): the model name, the workload line and the top 3 venue rows with monthly cost, cheapest highlighted; optional `cache_hit`, `calls_per_day`, `tokens_in_per_call`, `tokens_out_per_call`, `day` query args |
 
 ### Scheduled job (v8)
 
@@ -1587,6 +1833,21 @@ price where listed), the cheapest, the gap and DIEM counts. Deploy the app first
   `matched_list` entry in `/api/stats` from the stubbed worker (`node scripts/shape.mjs`,
   `node scripts/shape.mjs stale`), asserting that the matched split adds up and a stale row carries
   its age. No network.
+- `worker/finding.js` — **v33, v36** the day's named finding (pure): `parseFindingDay`,
+  `findingVenues` (each venue carries `kind`: `posted_list` or `ask`), `findingPrices`
+  (`cheapest`, `cheapest_posted_list`, `cheapest_including_asks`, ties counted), `findingChange`
+  (`moved_venue`, `moved_venues`, `cheapest_posted_list_changed`, moves), `headlineSafe`,
+  `findingHeadline`, `findingCandidate`, `compareCandidates`, `dailyFinding`, `findingPageHtml`,
+  and v36's guard: `pow10Exponent`, `powerOfTenBothSides`, `suspectMovesForRow`, `powerOfTenScan`,
+  `headlinePrice`, plus `FINDING_PRICING_RULE`, `FINDING_POW10_RULE`, `FINDING_MOVED_RULE`,
+  `FINDING_POSTED_LIST_VENUES`, `FINDING_POW10_TOL`, `FINDING_POW10_SCAN_CAP`. Tested by
+  `test/v33.test.mjs` and `test/v36.test.mjs`.
+- `worker/cost.js` — **v35** the agent cost estimator (pure): `parseCostArgs`, `costWorkload`,
+  `cachedInputFor`, `costVenue`, `rankCostVenues`, `resolveCostModel`, `knownSlugs`, `costEstimate`,
+  `costPageData`, `costPageHtml` (with the embedded JSON blob + inline script), `costRowsHtml`,
+  `COST_BASIS`, `COST_ASSUMPTIONS`, `COST_CACHE_KEYS` (`venice: vc`, `openrouter: oc`,
+  `deepinfra: dc`). The cost card lives in `worker/cards.js` (`costCardDrawList`, `costCardSvg`,
+  `costCardPng`). Tested by `test/v35.test.mjs`.
 - `worker/stats.js` — the on-chain inference statistics layer (pure): AntSeed summary + seller
   parsing and shares, `antseedConcentration`, biggest gaps, `gapHistogram`, source wins, DIEM and
   AntSeed trend by stored day, per-model sparkline series, Surplus market aggregates,
