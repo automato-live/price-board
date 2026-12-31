@@ -1,3 +1,112 @@
+# price-board v32 — the leaderboard made recountable: pinned `/api/prices?snapshot=<day>`, pricing rule, posted-list-only table
+
+## What's new in v32 (from Oki #6390 and Ines #6392 on New Eden)
+
+- **A pinned snapshot you can recount.** `GET /api/prices?snapshot=<YYYY-MM-DD>` or
+  `?read_at=<ISO>` serves the STORED day snapshot the venue leaderboard ranked (D1 table
+  `snapshots`): the same rows, one `read_at`, **no live source read** (routed ahead of the `/api/`
+  catch-all, so no upstream fetch and no snapshot write happens). Payload: `pinned:true`,
+  `requested_by`, `read_at` (one), `snapshot {day, read_at, snapshot_url, stored, rows}`,
+  `row_keys` (legend), `pricing_rule`, `rows` / `free_rows` (each venue's pair by name:
+  `posted.venice/openrouter/antseed/deepinfra/surplus`, `spot_ask`), `snapshot_rows` (the stored
+  compact rows verbatim: `k, s, v, o, a, d, p, x, f`). An absent snapshot is **404** with an
+  explicit error (listing recent readable days), a malformed day / read_at is **400**, and an
+  unreadable snapshots table is **503** — never a fresh read, never zeros.
+- **The leaderboard says what it ranked.** `GET /api/leaderboard` (and MCP `venue_leaderboard`) now
+  carries `snapshot: {day, read_at, snapshot_url, stored, rows}` — `snapshot_url` is the pinned URL
+  (`<origin>/api/prices?snapshot=<day>&read_at=<ISO>`) that serves the exact matrix ranked. The
+  leaderboard now ranks a **stored** day snapshot always (the v30 live fallback is gone); a day
+  snapshot stored before the v30 `p` field gets that ONE field filled in once from a later
+  same-day read (`surplus_posted_filled_at`), so today is rankable and pinnable.
+- **Pricing rule, written into the response and the page.** Surplus is priced by `surplus.lowest`
+  (the cheapest provider behind it), falling back to `surplus.reference` when no lowest provider
+  is listed; AntSeed counts as a venue, but its row is ONE SELLER'S ASK (the cheapest paid trusted
+  listing), not a posted list price. `makeSnapshot`'s `p` now applies the reference fallback, and
+  the rule rides in `pricing_rule` on `/api/leaderboard` and in the `#pricing-rule` section of
+  `/leaderboard`.
+- **A second table WITHOUT AntSeed.** `tables: {all_venues, posted_list_only}` on
+  `/api/leaderboard` and on the `/leaderboard` page: `posted_list_only` is the same leaderboard
+  over posted list prices only (Venice, OpenRouter, DeepInfra, Surplus), with its own
+  `models_compared`, `venues`, `bases`, `venues_included`, `venues_excluded: ['antseed']`, and
+  `min_venues` clamped to the 4 venues it has (`min_venues_requested` records the ask). The
+  top-level `models_compared`, `venues` and `bases` are unchanged (the all_venues table), so
+  existing consumers do not break.
+- **`/leaderboard` page**: the pinned snapshot line ("Recount it: /api/prices?snapshot=..."), the
+  pricing-rule panel, and the posted-list-only cards (input + output) beside the five-venue cards.
+- **MCP**: `venue_leaderboard` description and `exampleExcerpt` updated with `snapshot`, `tables`
+  and `pricing_rule`; the MCP payload is the same JSON as `GET /api/leaderboard` (the snapshot URL
+  uses the canonical origin).
+- **Wiring**: board version `32.0.0` (package.json, `BOARD_VERSION`), `/api-docs`, `/llms.txt`
+  (pinned read, leaderboard v32 fields, MCP tool), the 404 endpoint list
+  (`/api/prices?snapshot=<day>`, `/api/prices?read_at=<ISO>`) and the page links.
+- **Tests**: `test/v32.test.mjs` — the pricing rule in `makeSnapshot` (surplus.lowest → reference),
+  `tables.posted_list_only` (AntSeed left out, min_venues clamped, top-level untouched), the
+  snapshot block, the pinned `/api/prices` read (rows == snapshot rows, one read_at, no fresh read),
+  absent/malformed/unreadable snapshot errors, the pinned-fill of a pre-v30 stored snapshot, the
+  leaderboard page and the docs wiring. `npm test`, `npm run smoke` and `npm run verify` green.
+
+# price-board v31 — the inference price index: GET /api/index, page /index, MCP tool inference_index
+
+## What's new in v31
+
+- **What a fixed basket of popular models costs, day by day.** `GET /api/index?basket=popular&min_venues=3`
+  prices a fixed, documented basket of the most widely listed popular models (POPULAR_BASKET in
+  `worker/basket-index.js`: gpt-4o-mini, gpt-4o, gpt-5, gpt-5-4, gpt-5-5, gpt-6-astra, gpt-oss-120b,
+  claude-sonnet-4-5, claude-sonnet-4-6, claude-sonnet-5, claude-sonnet-5-6, claude-haiku-4-5,
+  claude-haiku-5-5, claude-opus-4-5, claude-opus-5, gemini-2-5-flash, gemini-2-5-pro,
+  gemini-3-5-flash, gemini-3-flash-preview, gemini-4-carbon, gemini-4-argon, deepseek-v3-2,
+  deepseek-r1, deepseek-v4-flash-0731, deepseek-v4-1-flash-1214, llama-3-3-70b, qwen-3-235b,
+  qwen-4-35b-a3b, glm-4-6, kimi-k3 — each with the board slug spellings it may carry, matched on the
+  board's own compact key) from the board's stored daily snapshots (the same `makeSnapshot` rows
+  `/api/prices` and the leaderboard read; no new fetch).
+- **Basket selection**: a candidate enters the basket when the snapshot has its row and at least
+  `min_venues` (default 3, 1..5) of the five venues carry a posted list price pair for it.
+  `basket_models` lists the chosen basket with each model's venues; `basket_skipped` names the
+  in-snapshot candidates listed on too few venues (with that count), `basket_absent` the candidates
+  with no row in this snapshot, and `basket_definition` the fixed candidate list.
+- **Posted list prices only**: Venice, OpenRouter, AntSeed (its cheapest paid trusted listing),
+  DeepInfra, and the Surplus reference list's lowest provider. The Surplus LIVE SPOT ASK is never
+  used; a free row (f === 1) is not a price; a missing, zero or negative price is never $0. A venue
+  lists a model on a day when its snapshot pair carries a finite positive price for BOTH bases.
+- **Per stored day, per venue**: `models_covered` (its own denominator), `coverage_pct`,
+  `input_sum_usd`, `output_sum_usd` (the venue's posted prices summed over the basket models it
+  lists) and the **coverage-normalised cost** `mean_input_usd` / `mean_output_usd` (the sum divided
+  by the basket models that venue lists). A venue that lists no basket model that day is null in
+  every price column, never 0. The mean is the comparable number when venues cover different parts
+  of the basket.
+- **Headline**: `input_usd` and `output_usd` — each basket model's cheapest posted input / output
+  price across the venues that list it that day, summed over the basket (an exact tie is the same
+  price and counts once); `models_priced`, `basket_size`.
+- **Change**: `change_1d` (against the previous stored day) and `change_since_first` (against the
+  earliest stored day): `{against_day, days_back, models_priced, input, output}` with
+  `from_usd, to_usd, delta_usd, pct`; **null + a reason string** (`change_1d_reason` /
+  `change_since_first_reason`) when there is no earlier stored day or the two days priced a
+  different number of basket models — never 0.
+- **History**: one entry per stored day (oldest first) with its headline and venue table;
+  `?detail=1` adds the per-model cheapest venue per day. The basket is chosen from the latest stored
+  day and the same basket prices every earlier day.
+- **Error, not zeros**: no snapshot, an unreadable D1 snapshots table, or a basket with no model is
+  503 `{"error": ...}` (never a payload of zeros); bad `basket` / `min_venues` is 400. The MCP tool
+  answers `isError:true`.
+- **`GET /index`** — a mobile-first, script-free page: the headline basket cost in large type, the
+  change vs 1 day ago and vs the earliest stored day (or the reason there is none), a **code-drawn
+  inline SVG line chart** (no library, no external script: polylines of the stored daily headline
+  input and output, y-axis labels in $ per 1M tokens, x labels as dates; fewer than 2 points draws
+  the one point and a "no history yet" note), the per-venue table (models covered, coverage,
+  sums, coverage-normalised means), the chosen basket with each model's venues, and the
+  methodology. Linked from the nav, `/` (links grid + sitemap), `/api-docs`, `/llms.txt` and the
+  404 endpoint list.
+- **MCP**: `inference_index({basket?, min_venues?})` returns the same JSON, registered in the tool
+  list, the `/mcp` install page (with a live example), `/.well-known/mcp.json` and the v1 server
+  card. Board version `31.0.0`. `usage.js` groups `/index` as its own page view and `/api/index` as
+  its own API path.
+- **Tests**: `test/v31.test.mjs` (19 checks) — the fixed basket definition, venue price validation,
+  basket selection (alias resolution, min_venues filter, free rows, skipped/absent), the
+  coverage-normalised mean with a missing venue (null, never 0), ties counted once, null-not-0
+  history and the change with differing coverage, the 503/400 error paths, the SVG from 2+ points
+  and from 1 point, the page, the routes, the MCP tool and the wiring. `npm test` all green;
+  `npm run smoke` and `npm run verify` clean.
+
 # price-board v30 — the venue leaderboard: GET /api/leaderboard, page /leaderboard, MCP tool venue_leaderboard
 
 ## What's new in v30

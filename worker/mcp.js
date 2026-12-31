@@ -17,11 +17,11 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '30.0.0';
+export const BOARD_VERSION = '32.0.0';
 
 /** v29: the one-line description shared by the AI Catalog entry and the v1 server card. */
 export const BOARD_CATALOG_DESCRIPTION =
-  'Live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus, which venue is cheapest most often (venue leaderboard), daily price changes, DIEM staked counts. Read-only, keyless, free.';
+  'Live AI inference prices per 1M tokens across Venice, OpenRouter, AntSeed, DeepInfra and Surplus, which venue is cheapest most often (venue leaderboard), the inference price index of a fixed popular-model basket day by day, daily price changes, DIEM staked counts. Read-only, keyless, free.';
 
 /** v29: the AI Catalog (GET /.well-known/ai-catalog.json) and the v1 MCP server card
  *  (GET /mcp/server-card) — the discovery pair MCP directories such as PulseMCP read. */
@@ -49,8 +49,8 @@ export const RPC_INTERNAL_ERROR = -32603;
 export const MCP_INSTRUCTIONS =
   'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
-/** The tools an MCP client sees at tools/list. 6 tools (v30 adds venue_leaderboard), each with a
- *  JSON Schema inputSchema. */
+/** The tools an MCP client sees at tools/list. 7 tools (v30 added venue_leaderboard, v31 adds
+ *  inference_index), each with a JSON Schema inputSchema. */
 export const MCP_TOOLS = [
   {
     name: 'get_model_price',
@@ -110,12 +110,24 @@ export const MCP_TOOLS = [
   {
     name: 'venue_leaderboard',
     description:
-      "Which AI inference venue is cheapest most often, across the board's whole model list, computed from the same day snapshot /api/prices's rows come from (no new fetch). The set: canonical models with a posted list price on at least min_venues (default 2) of Venice, OpenRouter, AntSeed, DeepInfra and Surplus's posted list price (its reference matrix lowest provider) — the Surplus LIVE SPOT ASK is never in the rank. Input and output prices are scored separately (basis, default input: whichever basis you pick is what the top-level models_compared and venues mirror; bases always carries both). For each basis: cheapest = the lowest positive price across the venues that list the model (rounded to 6 decimals; an exact tie counts as tied and every tied venue gets the cheapest). Per venue: models_listed (denominator = models in the set where that venue has a finite positive price; a missing price is never $0), cheapest_count, share_cheapest_pct (1 decimal), median_premium_over_cheapest_pct (median of price/cheapest - 1 as a percentage, null when none), over_2x_count, where_it_wins (up to 5 models where it is cheapest). Top level: generated_at, read_at (the snapshot timestamp), snapshot_day, min_venues, basis, models_compared, venues ranked by share_cheapest_pct desc, note. Optional: basis (input | output), min_venues (1-5). No snapshot or no comparable model is an error, never a payload of zeros. Same JSON as GET /api/leaderboard.",
+      "Which AI inference venue is cheapest most often, across the board's whole model list, computed from a STORED day snapshot (no live source read). The set: canonical models with a posted list price on at least min_venues (default 2) of Venice, OpenRouter, AntSeed, DeepInfra and Surplus — the Surplus LIVE SPOT ASK is never in the rank. Pricing rule: Surplus is priced by surplus.lowest (the cheapest provider behind it), falling back to surplus.reference when no lowest provider is listed; AntSeed counts as a venue, but its row is ONE SELLER'S ASK (its cheapest paid trusted listing), not a posted list price. Input and output prices are scored separately (basis, default input: whichever basis you pick is what the top-level models_compared and venues mirror; bases always carries both). For each basis: cheapest = the lowest positive price across the venues that list the model (rounded to 6 decimals; an exact tie counts as tied and every tied venue gets the cheapest). Per venue: models_listed (denominator = models in the set where that venue has a finite positive price; a missing price is never $0), cheapest_count, share_cheapest_pct (1 decimal), median_premium_over_cheapest_pct (median of price/cheapest - 1 as a percentage, null when none), over_2x_count, where_it_wins (up to 5 models where it is cheapest). Top level: generated_at, read_at (the snapshot timestamp), snapshot_day, min_venues, basis, models_compared, venues ranked by share_cheapest_pct desc, bases, snapshot {day, read_at, snapshot_url} (GET snapshot_url — /api/prices?snapshot=<day>&read_at=<ISO> — serves the exact stored rows ranked, so a checker can recount), tables {all_venues, posted_list_only} (posted_list_only is the same leaderboard WITHOUT AntSeed: posted list prices only, Venice, OpenRouter, DeepInfra, Surplus), pricing_rule, note. Optional: basis (input | output), min_venues (1-5). No snapshot or no comparable model is an error, never a payload of zeros. Same JSON as GET /api/leaderboard.",
     inputSchema: {
       type: 'object',
       properties: {
         basis: { type: 'string', enum: ['input', 'output'], default: 'input', description: 'which price basis to score: input (default) or output prices; the top-level venues mirror it and bases carries both' },
         min_venues: { type: 'integer', minimum: 1, maximum: 5, default: 2, description: 'a model is compared only when at least this many of the five venues list a posted price for it (1-5, default 2)' },
+      },
+    },
+  },
+  {
+    name: 'inference_index',
+    description:
+      "The inference price index: what a fixed basket of the most widely listed popular models costs, day by day, from the board's stored daily snapshots (no new fetch). Per stored UTC day: the headline (input_usd and output_usd = each basket model's cheapest posted list price across the venues that list it, summed over the basket; an exact tie counts once), and per venue (Venice, OpenRouter, AntSeed, DeepInfra, Surplus's posted list price — the Surplus live spot ask is never used) models_covered, coverage_pct, input_sum_usd, output_sum_usd, mean_input_usd and mean_output_usd (the coverage-normalised cost: the sum divided by the basket models that venue lists; null when it lists none, never $0). Top level: generated_at, read_at, snapshot_day, basket ('popular'), min_venues (default 3), basket_size, basket_models (each with the venues that list it), basket_skipped (candidates not in the basket, with a reason), headline, venues (today's), change_1d and change_since_first (each {against_day, days_back, models_priced, input, output} with from_usd, to_usd, delta_usd, pct, or null + a reason string when there is no earlier stored day or the basket coverage differs — never 0), history (one entry per stored day), days, note. Optional: basket ('popular', the only basket), min_venues (1-5, default 3). No snapshot or no basket model is an error, never a payload of zeros. Same JSON as GET /api/index.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        basket: { type: 'string', enum: ['popular'], default: 'popular', description: 'the fixed basket of popular models to price; only "popular" is defined' },
+        min_venues: { type: 'integer', minimum: 1, maximum: 5, default: 3, description: 'a basket model needs a posted list price on at least this many of the five venues (1-5, default 3)' },
       },
     },
   },
@@ -654,6 +666,15 @@ export function exampleExcerpt(tool, payload) {
       where_it_wins: (x.where_it_wins ?? []).slice(0, 2),
     });
     const basisExcerpt = (b) => (b ? { models_compared: b.models_compared ?? null, venues: (b.venues ?? []).slice(0, 2).map(v) } : null);
+    const tableExcerpt = (t) => (t ? {
+      table: t.table ?? null,
+      venues_included: t.venues_included ?? null,
+      venues_excluded: t.venues_excluded ?? null,
+      min_venues: t.min_venues ?? null,
+      available: t.available !== false,
+      models_compared: t.models_compared ?? null,
+      venues: (t.venues ?? []).slice(0, 2).map(v),
+    } : null);
     return {
       generated_at: p.generated_at ?? null,
       read_at: p.read_at ?? null,
@@ -663,6 +684,41 @@ export function exampleExcerpt(tool, payload) {
       models_compared: p.models_compared ?? null,
       venues: (p.venues ?? []).slice(0, 2).map(v),
       bases: p.bases ? { input: basisExcerpt(p.bases.input), output: basisExcerpt(p.bases.output) } : null,
+      snapshot: p.snapshot ?? null,
+      tables: p.tables ? { all_venues: tableExcerpt(p.tables.all_venues), posted_list_only: tableExcerpt(p.tables.posted_list_only) } : null,
+    };
+  }
+  if (tool === 'inference_index') {
+    const v = (x) => ({
+      venue: x.venue ?? null,
+      models_covered: x.models_covered ?? null,
+      coverage_pct: x.coverage_pct ?? null,
+      input_sum_usd: x.input_sum_usd ?? null,
+      output_sum_usd: x.output_sum_usd ?? null,
+      mean_input_usd: x.mean_input_usd ?? null,
+      mean_output_usd: x.mean_output_usd ?? null,
+    });
+    const chg = (c) => (c ? {
+      against_day: c.against_day ?? null, days_back: c.days_back ?? null, models_priced: c.models_priced ?? null,
+      input: c.input ?? null, output: c.output ?? null,
+    } : null);
+    const h = p.history ?? [];
+    return {
+      generated_at: p.generated_at ?? null,
+      read_at: p.read_at ?? null,
+      snapshot_day: p.snapshot_day ?? null,
+      basket: p.basket ?? null,
+      min_venues: p.min_venues ?? null,
+      basket_size: p.basket_size ?? null,
+      basket_models: (p.basket_models ?? []).slice(0, 3),
+      headline: p.headline ?? null,
+      venues: (p.venues ?? []).slice(0, 2).map(v),
+      change_1d: chg(p.change_1d),
+      change_1d_reason: p.change_1d_reason ?? null,
+      change_since_first: chg(p.change_since_first),
+      change_since_first_reason: p.change_since_first_reason ?? null,
+      history: h.slice(-3).map((d) => ({ day: d.day ?? null, models_priced: d.models_priced ?? null, headline: d.headline ?? null })),
+      days: p.days ?? null,
     };
   }
   return p;
@@ -706,6 +762,7 @@ const TOOL_ARGS_EXAMPLE = {
   price_index: {},
   diem: {},
   venue_leaderboard: { basis: 'input', min_venues: 2 },
+  inference_index: { basket: 'popular', min_venues: 3 },
 };
 
 /** GET /mcp for a browser (Accept: text/html): the install page — how to put the board's prices

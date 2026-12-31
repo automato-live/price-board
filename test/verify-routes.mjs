@@ -227,7 +227,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   push({ label: 'MCP POST initialize', path: '/mcp', status: init.status, ct: 'json', ok: init.status === 200 && initOk, notes: initOk ? 'serverInfo present' : 'NO serverInfo' });
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   let tools = []; try { tools = JSON.parse(list.text)?.result?.tools ?? []; } catch { /* noop */ }
-  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 6, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
+  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 7, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
   const argsFor = { inference_prices: { model: 'gemini-4-carbon' }, price_changes: {}, diem_stats: {}, list_models: {}, price_gap: {} };
   let id = 3;
   for (const t of tools) {
@@ -659,18 +659,57 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   stubFetch();
 }
 
+// ---------------- v31: the inference price index (GET /api/index, GET /index) ----------------
+{
+  const j = await get('/api/index');
+  let b = null;
+  try { b = JSON.parse(j.text); } catch { /* noop */ }
+  const okJ = j.status === 200 && j.ct.includes('application/json') && !!b && Array.isArray(b.basket_models) && b.basket_models.length > 0 && !!b.headline && Array.isArray(b.venues) && b.venues.length === 5 && Array.isArray(b.history) && b.history.length >= 1;
+  push({ label: 'v31 GET /api/index', path: '/api/index', status: j.status, ct: 'application/json', ok: okJ, notes: okJ ? `basket ${b.basket_size} models, ${b.days} stored day(s), headline $${b.headline.input_usd}/$${b.headline.output_usd}` : 'MISSING the index payload or an empty basket' });
+  const pg = await get('/index');
+  const okP = pg.status === 200 && pg.ct.includes('text/html') && pg.text.includes('name="viewport"') && pg.text.includes('<svg') && pg.text.includes('id="venues"') && pg.text.includes('href="/api-docs"') && pg.text.includes('href="/"');
+  push({ label: 'v31 GET /index (page + inline SVG)', path: '/index', status: pg.status, ct: 'text/html', ok: okP, notes: okP ? `${pg.text.length}b, svg:${pg.text.includes('<polyline') ? 'polyline' : 'points'}` : 'MISSING viewport/svg/table/links' });
+  const bad = await get('/api/index?min_venues=9');
+  push({ label: 'v31 /api/index bad min_venues is 400', path: '/api/index?min_venues=9', status: bad.status, ct: 'application/json', ok: bad.status === 400, notes: bad.status === 400 ? 'honest 400' : 'NOT 400' });
+  const mcpRes = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 91, method: 'tools/call', params: { name: 'inference_index', arguments: {} } }) }), env, ctx);
+  const mcp = { status: mcpRes.status, text: await mcpRes.text() };
+  let okM = false; let n = '';
+  try { const p = JSON.parse(JSON.parse(mcp.text).result.content[0].text); okM = Array.isArray(p.basket_models) && !!p.headline; n = `basket ${p.basket_size}`; } catch { okM = false; }
+  push({ label: 'v31 MCP inference_index', path: '/mcp', status: mcp.status, ct: 'json', ok: okM, notes: okM ? n : 'MCP tool failed' });
+}
+
+// ---------------- v32: the pinned snapshot read, the two leaderboard tables and the pricing rule ----------------
+{
+  const lbRes = await get('/api/leaderboard');
+  let lb = null; try { lb = JSON.parse(lbRes.text); } catch { /* noop */ }
+  const okLb = lbRes.status === 200 && !!lb?.snapshot?.day && !!lb?.snapshot?.read_at && !!lb?.snapshot?.snapshot_url && !!lb?.tables?.posted_list_only && !!lb?.pricing_rule;
+  push({ label: 'v32 GET /api/leaderboard snapshot + tables', path: '/api/leaderboard', status: lbRes.status, ct: 'application/json', ok: okLb, notes: okLb ? `snapshot ${lb.snapshot.day} (${lb.snapshot.rows} rows); posted_list_only venues ${lb.tables.posted_list_only.venues.length}; pricing_rule` : 'MISSING snapshot/tables/pricing_rule' });
+  let pinPath = null; try { const u = new URL(lb.snapshot.snapshot_url); pinPath = u.pathname + u.search; } catch { /* noop */ }
+  const pr = pinPath ? await get(pinPath) : { status: 0, ct: '', text: '' };
+  let pb = null; try { pb = JSON.parse(pr.text); } catch { /* noop */ }
+  const okPin = pr.status === 200 && pb?.pinned === true && Array.isArray(pb.snapshot_rows) && pb.snapshot_rows.length === lb?.snapshot?.rows && pb.read_at === lb?.snapshot?.read_at;
+  push({ label: 'v32 pinned GET /api/prices?snapshot=', path: pinPath ?? '-', status: pr.status, ct: 'application/json', ok: okPin, notes: okPin ? `pinned rows ${pb.snapshot_rows.length}, one read_at ${pb.read_at}` : 'pinned read missing rows or read_at' });
+  const miss = await get('/api/prices?snapshot=1999-01-01');
+  push({ label: 'v32 absent snapshot is 404, no fresh read', path: '/api/prices?snapshot=1999-01-01', status: miss.status, ct: 'application/json', ok: miss.status === 404, notes: miss.status === 404 ? 'explicit 404 error, no rows' : 'NOT 404' });
+  const lpg = await get('/leaderboard');
+  const okPg = lpg.status === 200 && lpg.text.includes('id="posted-list-only"') && lpg.text.includes('id="pricing-rule"') && lpg.text.includes('surplus.lowest') && lpg.text.includes('/api/prices?snapshot=');
+  push({ label: 'v32 /leaderboard posted-list-only + rule + recount link', path: '/leaderboard', status: lpg.status, ct: 'text/html', ok: okPg, notes: okPg ? 'posted-list-only table, pricing rule, pinned link' : 'MISSING posted-list-only/rule/recount link' });
+}
+
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------
 {
   globalThis.fetch = async () => new Response('down', { status: 503 });
   const env2 = { DB: fakeD1() };
   const worker2 = (await import('../worker/index.js?verify=fail')).default;
   const bad = [];
-  for (const p of ['/', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes', '/calculator', '/mcp', '/llms.txt', '/sitemap.xml', '/feed.xml', '/chart/gap.svg', '/chart/changes.svg', '/card/brief.svg', '/card/brief.png', '/api/health', '/api/prices', '/api/changes', '/api/usage', '/api/stats']) {
+  for (const p of ['/', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes', '/calculator', '/mcp', '/llms.txt', '/sitemap.xml', '/feed.xml', '/chart/gap.svg', '/chart/changes.svg', '/card/brief.svg', '/card/brief.png', '/api/health', '/api/prices', '/api/changes', '/api/usage', '/api/stats', '/index', '/api/index']) {
     const res = await worker2.fetch(new Request('https://app-runway.example' + p), env2, ctx);
     await res.text();
-    if (res.status >= 500) bad.push(`${p}:${res.status}`);
+    // /api/index is the one honest 503 here: with no stored snapshot and no live rows there is no
+    // index to show, and it answers {"error": ...} (unavailable), never a payload of zeros
+    if (res.status >= 500 && !(p === '/api/index' && res.status === 503)) bad.push(`${p}:${res.status}`);
   }
-  push({ label: 'all upstreams down: no 5xx', path: '24 routes', status: bad.length ? '5xx' : 'ok', ct: '-', ok: bad.length === 0, notes: bad.length ? bad.join(' ') : 'every page still renders (unavailable, never 0 or 500)' });
+  push({ label: 'all upstreams down: no 5xx', path: '26 routes', status: bad.length ? '5xx' : 'ok', ct: '-', ok: bad.length === 0, notes: bad.length ? bad.join(' ') : 'every page still renders (unavailable, never 0 or 500); /api/index says 503 unavailable, never zeros' });
 }
 
 const pass = results.filter((r) => r.ok).length;

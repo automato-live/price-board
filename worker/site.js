@@ -13,6 +13,7 @@ export const NAV = [
   { key: 'prices', href: '/prices', label: 'Prices' },
   { key: 'venues', href: '/venues', label: 'Venues' },
   { key: 'leaderboard', href: '/leaderboard', label: 'Leaderboard' },
+  { key: 'index', href: '/index', label: 'Index' },
   { key: 'diem', href: '/diem', label: 'DIEM' },
   { key: 'changes', href: '/changes', label: 'Changes' },
   { key: 'stats', href: '/stats', label: 'Stats' },

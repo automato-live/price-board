@@ -365,7 +365,7 @@ await test('v11: notifications/initialized is 202 with no body', async () => {
   assert.equal(n2.text, '');
 });
 
-await test('v11/v30: tools/list returns the 6 tools with JSON Schema inputSchema', async () => {
+await test('v11/v30/v31: tools/list returns the 7 tools with JSON Schema inputSchema', async () => {
   stubFetch();
   const worker = await freshWorker();
   const env = { DB: fakeD1() };
@@ -373,7 +373,7 @@ await test('v11/v30: tools/list returns the 6 tools with JSON Schema inputSchema
   assert.equal(r.res.status, 200);
   const tools = r.json.result.tools;
   assert.ok(Array.isArray(tools));
-  assert.deepEqual(tools.map((t) => t.name).sort(), ['cheapest_models', 'diem', 'get_model_price', 'price_changes', 'price_index', 'venue_leaderboard']);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ['cheapest_models', 'diem', 'get_model_price', 'inference_index', 'price_changes', 'price_index', 'venue_leaderboard']);
   for (const t of tools) {
     assert.ok(typeof t.description === 'string' && t.description.length > 40, `${t.name} has a description`);
     assert.equal(t.inputSchema.type, 'object');
@@ -745,7 +745,7 @@ await test('v11: an unknown tool is isError:true with the tool list, not a proto
   assert.equal(r.res.status, 200, 'still a JSON-RPC result, not an error');
   assert.equal(result.isError, true);
   assert.ok(/unknown tool/i.test(payload.error));
-  assert.deepEqual(payload.tools.sort(), ['cheapest_models', 'diem', 'get_model_price', 'price_changes', 'price_index', 'venue_leaderboard']);
+  assert.deepEqual(payload.tools.sort(), ['cheapest_models', 'diem', 'get_model_price', 'inference_index', 'price_changes', 'price_index', 'venue_leaderboard']);
   // extra arguments to a tool that takes none are harmless (ignored)
   const extra = await callTool(worker, env, 'price_index', { nope: 1 });
   assert.equal(extra.result.isError, undefined);
@@ -811,7 +811,7 @@ await test('v11: a batch array answers every request in order and drops notifica
   assert.ok(Array.isArray(r.json), 'a batch answers an array');
   assert.deepEqual(r.json.map((x) => x.id), [1, 2, 3, 4], 'ids in order, the notification left out');
   assert.equal(r.json[0].result.serverInfo.name, 'inference-price-board');
-  assert.equal(r.json[1].result.tools.length, 6);
+  assert.equal(r.json[1].result.tools.length, 7);
   assert.ok(JSON.parse(r.json[2].result.content[0].text).staked > 0);
   assert.equal(r.json[3].error.code, -32601);
   // a batch of notifications only is 202 with no body
@@ -829,9 +829,9 @@ await test('v11: GET /mcp describes the endpoint and its tools; HTML for a brows
   assert.ok(j.res.headers.get('content-type').includes('application/json'));
   assert.equal(j.res.headers.get('access-control-allow-origin'), '*');
   assert.equal(j.json.endpoint, 'https://app-price-board.example/mcp');
-  assert.deepEqual(j.json.tool_names, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']);
+  assert.deepEqual(j.json.tool_names, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index']);
   assert.ok(j.json.methods.includes('tools/call') && j.json.methods.includes('initialize'));
-  assert.equal(j.json.tools.length, 6);
+  assert.equal(j.json.tools.length, 7);
   assert.ok(j.json.examples.curl.includes('/mcp'));
   const h = await get(worker, env, '/mcp', { accept: 'text/html' });
   assert.equal(h.res.status, 200);
@@ -839,7 +839,7 @@ await test('v11: GET /mcp describes the endpoint and its tools; HTML for a brows
   assert.ok(h.text.startsWith('<!doctype html>'));
   // v14: GET /mcp with Accept: text/html is the install page
   assert.ok(h.text.includes('Put the price board in your agent'), 'the install page headline');
-  for (const t of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']) {
+  for (const t of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index']) {
     assert.ok(h.text.includes(t), `the page names ${t}`);
   }
   assert.ok(!/src="https?:/.test(h.text), 'nothing loaded from outside');
@@ -868,7 +868,7 @@ await test('v11: /mcp is linked from the board header, /stats nav, llms.txt, sit
   assert.ok(stats.text.includes('href="/mcp"'), '/stats nav links to /mcp');
   assert.ok(stats.text.includes('MCP for agents'), '/stats nav says MCP for agents');
   const llms = await get(worker, env, '/llms.txt');
-  for (const s of ['/mcp', 'tools/list', 'tools/call', 'get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', '-32601', 'isError']) {
+  for (const s of ['/mcp', 'tools/list', 'tools/call', 'get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index', '-32601', 'isError']) {
     assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
   }
   const sm = await get(worker, env, '/sitemap.xml');
@@ -1001,7 +1001,7 @@ await test('v14: GET /mcp with Accept: text/html is the install page — configs
   // keyless / free / read-only is said plainly
   assert.ok(t.includes('keyless') && t.includes('free') && t.includes('read-only'), 'keyless, free, read-only');
   // every tool, its arguments and one example output
-  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']) {
+  for (const name of ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index']) {
     assert.ok(t.includes(`>${name}</h2>`), `the page has a panel for ${name}`);
   }
   assert.ok(t.includes('Arguments:'), 'each tool lists its arguments');
@@ -1082,7 +1082,7 @@ await test('v14: the server card at /.well-known/mcp.json and its alias describe
     assert.deepEqual(c.auth, { type: 'none', required: false }, 'no auth');
     assert.equal(c.authentication, 'none');
     assert.equal(c.read_only, true);
-    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']);
+    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index']);
     assert.ok(c.tools.every((t) => t.description && t.inputSchema && t.inputSchema.type === 'object'), 'every tool has its schema');
     assert.equal(c.homepage, 'https://app-price-board.example/');
     assert.equal(c.docs, 'https://app-price-board.example/llms.txt');
@@ -1135,7 +1135,7 @@ await test('v14: the install page, the server card and the manifest are named in
   assert.equal(health.json.mcp.server_card, 'https://app-price-board.example/.well-known/mcp.json');
   assert.equal(health.json.mcp.server_card_alias, 'https://app-price-board.example/.well-known/mcp/server-card.json');
   assert.equal(health.json.mcp.no_key, true);
-  assert.deepEqual(health.json.mcp.tools, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard']);
+  assert.deepEqual(health.json.mcp.tools, ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index']);
   const nf = await get(worker, env, '/api/nope');
   assert.ok(nf.json.endpoints.includes('/.well-known/mcp.json'), 'the 404 endpoint list names the server card');
   assert.ok(nf.json.endpoints.includes('/.well-known/mcp/server-card.json'), 'and its alias');

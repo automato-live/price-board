@@ -28,6 +28,10 @@
 //   GET /api/cheapest?n=20         matched, priced models ranked by cheapest POSTED venue list price (v26)
 //   GET /api/leaderboard           v30: which venue is cheapest most often (posted list prices, 2+ venues)
 //   GET /leaderboard               v30: the same leaderboard as a mobile-first page
+//   GET /api/index?basket=&min_venues=  v31: the inference price index — a fixed basket of popular
+//                                  models: cheapest-venue basket cost per stored day, per-venue
+//                                  coverage-normalised means, and the change vs 1d / first day
+//   GET /index                     v31: the same index as a mobile-first page with a code-drawn SVG
 //   GET /api/history?slug=<id>     price per source by day, from snapshots
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
@@ -55,6 +59,7 @@ import {
   mcpHandleBody, mcpDescription, mcpDescriptionHtml, toolContent, toolError,
   mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerCardV1, mcpServerManifest, aiCatalog, exampleExcerpt,
   MCP_SESSION_HEADER, mcpSessionLabel, mcpIssueSessionId, mcpHasInitialize, mcpSafeClientLabel,
+  BOARD_CANONICAL_ORIGIN,
 } from './mcp.js';
 import { changesPageHtml } from './changes-page.js';
 // v17: the multi-page research site — /prices, /venues, /diem (worker/pages.js) and the landing
@@ -82,7 +87,10 @@ import {
 import { dailyBrief, checkTextAgainstBrief, moveDirection as moveDirectionOf, BRIEF_CACHE_SECONDS, BRIEF_TEXT_MAX, BRIEF_BOARD_URL } from './brief.js';
 // v30: the venue leaderboard — /api/leaderboard, /leaderboard, MCP venue_leaderboard. Computed from
 // the same day snapshot /api/prices's rows come from (makeSnapshot, canonical row keys); no new fetch.
-import { venueLeaderboard, leaderboardPageHtml, parseMinVenues, LEADERBOARD_MIN_VENUES, LEADERBOARD_VENUES } from './leaderboard.js';
+import { venueLeaderboard, leaderboardPageHtml, leaderboardSnapshotBlock, parseMinVenues, LEADERBOARD_MIN_VENUES, LEADERBOARD_VENUES, LEADERBOARD_PRICING_RULE } from './leaderboard.js';
+// v31: the inference price index — /api/index, /index, MCP inference_index. A fixed basket of
+// popular models priced from the stored daily snapshots (posted list prices only); no new fetch.
+import { inferenceIndex, indexPageHtml, indexChartSvg, parseIndexArgs, INDEX_BASKET_ID, INDEX_MIN_VENUES } from './basket-index.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -1449,12 +1457,24 @@ async function storeSnapshotOnce(env, board) {
       const cur = makeSnapshot(board, day);
       const spMerge = mergeSurplusSnapshots(prev.surplus ?? null, board.surplus?.markets_ok === true ? cur.surplus : null, nowIso());
       const needSpot = spMerge.changed;
-      if (needDiem || needAnt || needSp || needSpot) {
+      // v32: a day snapshot stored before the v30 `p` field (Surplus's posted list price) gets that
+      // ONE field filled in once from a later same-day read, so today's stored snapshot can be
+      // ranked (and pinned at /api/prices?snapshot=<day>) instead of falling back to a live read.
+      // The day's other prices are never touched.
+      let rowsFilled = null;
+      if (Array.isArray(prev.rows) && prev.rows.length > 0 && !prev.rows.some((r) => r && typeof r === 'object' && 'p' in r)
+        && Array.isArray(cur.rows) && cur.rows.some((r) => r && typeof r === 'object' && 'p' in r)) {
+        const pByKey = new Map(cur.rows.filter((r) => r && r.k !== undefined).map((r) => [r.k, 'p' in r ? r.p : null]));
+        rowsFilled = prev.rows.map((r) => (r && typeof r === 'object' && !('p' in r) ? { ...r, p: pByKey.has(r.k) ? pByKey.get(r.k) : null } : r));
+      }
+      const needPosted = rowsFilled !== null;
+      if (needDiem || needAnt || needSp || needSpot || needPosted) {
         const merged = {
           ...prev,
           diem: needDiem ? cur.diem : prev.diem,
           antseed: needAnt ? cur.antseed : prev.antseed,
           surplus: (needSp || needSpot) ? spMerge.surplus : prev.surplus,
+          ...(needPosted ? { rows: rowsFilled, surplus_posted_filled_at: nowIso() } : {}),
         };
         await env.DB.prepare('UPDATE snapshots SET json = ? WHERE day = ?').bind(JSON.stringify(merged), day).run();
         return { stored: false, updated: true, day };
@@ -1533,6 +1553,7 @@ async function mcpInstallPage(env, url) {
       price_index: await mcpToolPriceIndex({}, env, board),
       diem: await mcpToolDiem({}, env, board),
       venue_leaderboard: await mcpToolVenueLeaderboard({}, env, board),
+      inference_index: await mcpToolInferenceIndex({}, env, board),
     };
     examples = {};
     for (const name of MCP_TOOL_NAMES) {
@@ -2030,15 +2051,183 @@ async function mcpToolPriceIndex(args, env, board) {
 // Returns { snapshot } or { error, status } — a failed read is an error, never a snapshot of zeros.
 const snapshotHasSurplusPosted = (s) => Array.isArray(s?.rows) && s.rows.some((r) => r && typeof r === 'object' && 'p' in r);
 
+// v32: the leaderboard ranks a STORED day snapshot ALWAYS, so a checker can re-fetch the exact
+// matrix ranked at GET /api/prices?snapshot=<day> (the leaderboard's `snapshot.snapshot_url`).
+// The stored day snapshot is written on the first request of the UTC day before this runs
+// (storeDailySnapshot), so the latest stored day is today's; a day snapshot stored before the v30
+// `p` field is filled in place by storeSnapshotOnce (the `p` field only) rather than skipped.
 async function leaderboardSnapshot(env, board) {
   const snaps = await readSnapshotsStrict(env, 60);
   if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read', status: 503 };
   const latest = snaps.length ? snaps[snaps.length - 1] : null;
-  if (latest && snapshotHasSurplusPosted(latest)) return { snapshot: latest };
-  const live = makeSnapshot(board, utcDay());
-  if (Array.isArray(live.rows) && live.rows.length > 0) return { snapshot: live };
-  if (latest) return { snapshot: latest };
+  if (latest && Array.isArray(latest.rows) && latest.rows.length > 0) return { snapshot: latest };
+  return {
+    error: 'no snapshot: no stored day snapshot has rows to rank yet — the leaderboard ranks a stored day snapshot, and GET /api/prices?snapshot=<day> serves the same rows',
+    status: 503,
+  };
+}
+
+/** v32: the pinned /api/prices read. `?snapshot=<YYYY-MM-DD>` or `?read_at=<ISO>` serves the STORED
+ *  day snapshot (D1 table snapshots) — the exact matrix the venue leaderboard ranked, one read_at,
+ *  no live source read. An absent snapshot is an explicit 404 (or 503 when the snapshots cannot be
+ *  read), never a fresh read and never zeros. */
+async function pinnedPricesResponse(env, url) {
+  const dayRaw = url.searchParams.get('snapshot');
+  const readAtRaw = url.searchParams.get('read_at');
+  const origin = url.origin;
+  const base = { pinned: true, requested: { snapshot: dayRaw, read_at: readAtRaw } };
+  let day = null;
+  let readAtMs = null;
+  if (dayRaw !== null) {
+    const d = String(dayRaw).trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      return json({ ...base, error: `snapshot must be a UTC day as YYYY-MM-DD (got "${String(dayRaw).slice(0, 40)}")`, unavailable: true, fetched_at: nowIso() }, 400);
+    }
+    day = d;
+  }
+  if (readAtRaw !== null) {
+    const ms = Date.parse(String(readAtRaw).trim());
+    if (!Number.isFinite(ms)) {
+      return json({ ...base, error: `read_at must be an ISO timestamp (got "${String(readAtRaw).slice(0, 40)}")`, unavailable: true, fetched_at: nowIso() }, 400);
+    }
+    readAtMs = ms;
+  }
+  const snaps = await readSnapshotsStrict(env, 180);
+  if (snaps === null) {
+    return json({ ...base, error: 'no snapshot: the stored snapshots could not be read from D1', unavailable: true, fetched_at: nowIso() }, 503, { 'cache-control': 'no-store' });
+  }
+  const available = snaps.slice(-10).map((s) => ({ day: s.day ?? null, read_at: s.fetched_at ?? null }));
+  let snap = null;
+  if (day) snap = snaps.find((s) => s.day === day) ?? null;
+  if (readAtMs !== null) {
+    const byRead = snaps.filter((s) => s.fetched_at && Date.parse(s.fetched_at) === readAtMs);
+    if (day) {
+      if (!snap || Date.parse(snap.fetched_at ?? '') !== readAtMs) snap = null;
+    } else snap = byRead.length ? byRead[byRead.length - 1] : null;
+  }
+  if (!snap) {
+    const what = day && readAtRaw !== null
+      ? `no stored snapshot for day ${day} with read_at ${String(readAtRaw).trim()}`
+      : (day ? `no stored snapshot for day ${day}` : `no stored snapshot with read_at ${String(readAtRaw).trim()}`);
+    return json({
+      ...base,
+      error: `${what}: a pinned read serves only a stored day snapshot (GET /api/prices?snapshot=<day> or ?read_at=<ISO>), never a fresh source read and never zeros`,
+      unavailable: true,
+      snapshot_day: day,
+      read_at: readAtRaw,
+      available,
+      hint: 'GET /api/leaderboard lists the stored snapshot it ranked as snapshot {day, read_at, snapshot_url}',
+      fetched_at: nowIso(),
+    }, 404, { 'cache-control': 'no-store' });
+  }
+  return json(pinnedPricesPayload(snap, { origin, requestedBy: day ? 'snapshot' : 'read_at' }), 200, { 'cache-control': 'public, max-age=300' });
+}
+
+/** v32: the row-key legend of the stored snapshot rows (makeSnapshot): what each compact key holds. */
+export const SNAPSHOT_ROW_KEYS = {
+  k: 'canonical model key',
+  s: 'slug (the board model page is /m/<slug>)',
+  v: 'Venice posted list price [input, output] USD per 1M tokens',
+  o: 'OpenRouter posted list price [input, output]',
+  a: "AntSeed ONE SELLER'S ASK [input, output]: the cheapest paid trusted listing at that read, not a posted list price",
+  d: 'DeepInfra posted list price [input, output]',
+  p: 'Surplus posted list price [input, output]: surplus.lowest (the cheapest provider behind it), falling back to surplus.reference',
+  x: 'Surplus live spot ask [input, output] — never a leaderboard rank input',
+  f: '1 = a free ($0) listing (never ranked), 0 = a priced row',
+};
+const snapshotPair = (p) => (Array.isArray(p) && p.length === 2 && (p[0] !== null && p[0] !== undefined || p[1] !== null && p[1] !== undefined)
+  ? { input: p[0] ?? null, output: p[1] ?? null } : null);
+
+/** v32: the pinned /api/prices payload for one STORED day snapshot: the exact matrix the venue
+ *  leaderboard ranked (same numbers, one read_at), no live source read. `snapshot_rows` are the
+ *  stored rows verbatim (the keys the leaderboard reads: v, o, a, d, p, f); `rows` / `free_rows` are
+ *  the same rows with each venue's pair expanded by name, ready to recount the leaderboard. */
+export function pinnedPricesPayload(snapshot, { origin = '', requestedBy = 'snapshot' } = {}) {
+  const snapRows = Array.isArray(snapshot?.rows) ? snapshot.rows : [];
+  const expand = (r) => ({
+    slug: r.s ?? null,
+    key: r.k ?? null,
+    free: r.f === 1,
+    posted: {
+      venice: snapshotPair(r.v),
+      openrouter: snapshotPair(r.o),
+      antseed: snapshotPair(r.a),
+      deepinfra: snapshotPair(r.d),
+      surplus: snapshotPair(r.p),
+    },
+    spot_ask: snapshotPair(r.x),
+  });
+  const rows = snapRows.filter((r) => r && r.f !== 1).map(expand);
+  const freeRows = snapRows.filter((r) => r && r.f === 1).map(expand);
+  const readAt = snapshot?.fetched_at ?? null;
+  return {
+    pinned: true,
+    requested_by: requestedBy,
+    fetched_at: readAt,
+    read_at: readAt,
+    matched_at: readAt,
+    read_at_by_source: null,
+    stale_by_source: null,
+    snapshot_day: snapshot?.day ?? null,
+    snapshot: leaderboardSnapshotBlock(snapshot, { origin }),
+    source: SOURCES,
+    blend_basis: BLEND_BASIS,
+    spot_note: SPOT_NOTE,
+    pricing_rule: LEADERBOARD_PRICING_RULE,
+    row_keys: SNAPSHOT_ROW_KEYS,
+    counts: snapshot?.counts ?? null,
+    diem: snapshot?.diem ?? null,
+    antseed: snapshot?.antseed ?? null,
+    surplus: snapshot?.surplus ?? null,
+    rows,
+    free_rows: freeRows,
+    snapshot_rows: snapRows,
+    note: 'pinned read: the stored day snapshot the venue leaderboard ranked — the same numbers the leaderboard used (snapshot_rows: k, s, v, o, a, d, p, x, f), one read_at, and no live source read. Recount GET /api/leaderboard from rows / snapshot_rows with the same rule. read_at_by_source / stale_by_source are null: a stored snapshot has one read_at, not per-source read times. rows are the priced rows (f=0) and free_rows the free ones (f=1), which the leaderboard never ranks.',
+  };
+}
+
+// ── v31: the inference price index's stored days ──
+// The index is computed ONLY from the stored daily snapshots (D1 table `snapshots`), with the
+// same strict reader the daily brief uses (null on a failed D1 read, [] when no day is stored):
+//   - every stored day is a history point;
+//   - the current day is today's stored snapshot when it carries the v30 `p` field (Surplus's
+//     posted list price), otherwise today's live snapshot from this board read (same
+//     makeSnapshot(board, today) the pages write), so today's index is never short a venue.
+// Returns { snapshots } (oldest first) or { error, status } — a failed read is an error (503).
+async function indexSnapshots(env, board) {
+  const snaps = await readSnapshotsStrict(env, 60);
+  if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+  const today = utcDay();
+  const live = makeSnapshot(board, today);
+  const hasLive = Array.isArray(live.rows) && live.rows.length > 0;
+  const storedToday = snaps.find((s) => s.day === today) ?? null;
+  if (hasLive && (!storedToday || !snapshotHasSurplusPosted(storedToday))) {
+    const rest = snaps.filter((s) => s.day !== today);
+    return { snapshots: [...rest, live].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0)), live_today: true };
+  }
+  if (snaps.length) return { snapshots: snaps };
+  if (hasLive) return { snapshots: [live], live_today: true };
   return { error: 'no snapshot: no day snapshot is stored and this board read has no rows', status: 503 };
+}
+
+/** The inference price index from the stored days: { idx } or { error, status }. */
+async function indexPayload(env, board, { minVenues = INDEX_MIN_VENUES, basket = INDEX_BASKET_ID, detail = false } = {}) {
+  const snapRes = await indexSnapshots(env, board);
+  if (snapRes.error) return { error: snapRes.error, status: snapRes.status ?? 503 };
+  const idx = inferenceIndex(snapRes.snapshots, { minVenues, basket, generatedAt: nowIso(), detail });
+  if (idx.error) return { error: idx.error, status: idx.status ?? 503 };
+  return { idx };
+}
+
+async function mcpToolInferenceIndex(args, env, board) {
+  // v31: the same payload GET /api/index serves, from the same stored days. A bad argument is an
+  // honest tool error; no snapshot or no basket model is an honest tool error too, never a
+  // payload of zeros.
+  const parsed = parseIndexArgs(args.basket, args.min_venues);
+  if (parsed.err) return { err: parsed.err, extra: { supported: parsed.extra?.supported } };
+  const out = await indexPayload(env, board, { minVenues: parsed.minVenues, basket: parsed.basket });
+  if (out.error) return { err: out.error, extra: { unavailable: true, min_venues: parsed.minVenues } };
+  return { ok: { fetched_at: board.fetched_at, ...out.idx } };
 }
 
 /** Parse the leaderboard query/args into { basis, minVenues } or { err, extra }. */
@@ -2058,7 +2247,7 @@ async function mcpToolVenueLeaderboard(args, env, board) {
   if (parsed.err) return { err: parsed.err, extra: parsed.extra };
   const snapRes = await leaderboardSnapshot(env, board);
   if (snapRes.error) return { err: snapRes.error, extra: { unavailable: true, min_venues: parsed.minVenues } };
-  const lb = venueLeaderboard(snapRes.snapshot, { minVenues: parsed.minVenues, basis: parsed.basis, generatedAt: nowIso() });
+  const lb = venueLeaderboard(snapRes.snapshot, { minVenues: parsed.minVenues, basis: parsed.basis, generatedAt: nowIso(), origin: BOARD_CANONICAL_ORIGIN });
   if (lb.error) return { err: lb.error, extra: { unavailable: true, snapshot_day: snapRes.snapshot.day ?? null, min_venues: parsed.minVenues } };
   return { ok: { fetched_at: board.fetched_at, ...lb } };
 }
@@ -2107,6 +2296,7 @@ const MCP_RUNNERS = {
   price_index: mcpToolPriceIndex,
   diem: mcpToolDiem,
   venue_leaderboard: mcpToolVenueLeaderboard,
+  inference_index: mcpToolInferenceIndex,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -2226,15 +2416,26 @@ async function handleApi(req, env, url, boardIn) {
     });
   }
   if (p === '/api/leaderboard') {
-    // v30: computed from the stored day snapshot (the same snapshot /api/changes and the brief read)
+    // v30/v32: computed from the STORED day snapshot (the same snapshot /api/changes and the brief
+    // read). The payload's `snapshot` block {day, read_at, snapshot_url} points at the pinned URL
+    // (origin + /api/prices?snapshot=<day>&read_at=<ISO>) that serves the same rows again.
     const parsed = leaderboardArgs(url.searchParams.get('basis'), url.searchParams.get('min_venues'));
     if (parsed.err) return json({ error: parsed.err, fetched_at }, 400);
     const snapRes = await leaderboardSnapshot(env, board);
     if (snapRes.error) return json({ error: snapRes.error, fetched_at, min_venues: parsed.minVenues, unavailable: true }, snapRes.status ?? 503);
     const snap = snapRes.snapshot;
-    const lb = venueLeaderboard(snap, { minVenues: parsed.minVenues, basis: parsed.basis, generatedAt: nowIso() });
+    const lb = venueLeaderboard(snap, { minVenues: parsed.minVenues, basis: parsed.basis, generatedAt: nowIso(), origin: url.origin });
     if (lb.error) return json({ error: lb.error, fetched_at, snapshot_day: snap.day ?? null, min_venues: parsed.minVenues, unavailable: true }, lb.status ?? 503);
     return json({ fetched_at, ...lb });
+  }
+  if (p === '/api/index') {
+    // v31: the inference price index, computed from the stored daily snapshots (no live price read
+    // beyond the day's own snapshot). A bad argument is 400; no snapshot / no basket model is 503.
+    const parsed = parseIndexArgs(url.searchParams.get('basket'), url.searchParams.get('min_venues'));
+    if (parsed.err) return json({ error: parsed.err, fetched_at, supported: parsed.extra?.supported ?? null, unavailable: true }, 400);
+    const out = await indexPayload(env, board, { minVenues: parsed.minVenues, basket: parsed.basket, detail: url.searchParams.get('detail') === '1' });
+    if (out.error) return json({ error: out.error, fetched_at, min_venues: parsed.minVenues, unavailable: true }, out.status ?? 503);
+    return json({ fetched_at, ...out.idx });
   }
   if (p === '/api/cheapest') {
     const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 20));
@@ -2569,7 +2770,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -2908,8 +3109,18 @@ async function routeRequest(request, env, ctx) {
         const snapRes = await leaderboardSnapshot(env, board);
         const lb = snapRes.error
           ? { error: snapRes.error, status: snapRes.status ?? 503 }
-          : venueLeaderboard(snapRes.snapshot, { minVenues: LEADERBOARD_MIN_VENUES, basis: 'input', generatedAt: nowIso() });
+          : venueLeaderboard(snapRes.snapshot, { minVenues: LEADERBOARD_MIN_VENUES, basis: 'input', generatedAt: nowIso(), origin: url.origin });
         return html(leaderboardPageHtml({ lb, origin: url.origin, fetchedAt: board.fetched_at }));
+      }
+      // v31: the inference price index page — a fixed basket of popular models, the code-drawn
+      // chart of the stored daily headline, the per-venue coverage-normalised table and the basket.
+      // An unavailable index renders the unavailable panel, never a table of zeros.
+      if (p === '/index' || p === '/index/') {
+        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
+        await storeDailySnapshot(env, board);
+        const out = await indexPayload(env, board, { minVenues: INDEX_MIN_VENUES, basket: INDEX_BASKET_ID });
+        const idx = out.error ? { error: out.error, status: out.status ?? 503 } : out.idx;
+        return html(indexPageHtml({ idx, origin: url.origin, fetchedAt: board.fetched_at }));
       }
       if (p === '/venues' || p === '/venues/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
@@ -3018,6 +3229,13 @@ async function routeRequest(request, env, ctx) {
         const out = await briefFor(env, { fresh: url.searchParams.get('fresh') === '1', origin: url.origin });
         if (out.status !== 200) return json(out.body, out.status, { 'cache-control': 'no-store' });
         return json(out.body, 200, { 'cache-control': `public, max-age=${BRIEF_CACHE_SECONDS}` });
+      }
+      // v32: the pinned snapshot read — GET /api/prices?snapshot=<day> or ?read_at=<ISO> serves the
+      // STORED day snapshot the venue leaderboard ranked (same numbers, one read_at), with NO live
+      // source read: routed ahead of the /api/ catch-all, so no upstream fetch and no snapshot write
+      // happens for a pinned request. An absent snapshot is 404 {"error"}; a failed snapshot read 503.
+      if ((p === '/api/prices' || p === '/api/prices/') && (url.searchParams.has('snapshot') || url.searchParams.has('read_at'))) {
+        return await pinnedPricesResponse(env, url);
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once
