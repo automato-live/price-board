@@ -573,7 +573,7 @@ export const SURPLUS_COUNTS_NOTE =
  *  liquidity figures, no per-offer remaining size, so they are not a fillable quote. The per-model
  *  order book (GET /api/markets/<model>) is where each offer's cap_daily and cap_remaining are. */
 export const SURPLUS_DEPTH_NOTE =
-  'raw upstream /api/markets depth fields, passed through unconverted; not a fillable quote: this endpoint publishes no per-offer remaining size (GET /api/markets/<model> lists each offer with cap_daily and cap_remaining)';
+  'raw upstream /api/markets depth fields, passed through unconverted: Surplus docs state no unit for total_cap or discounted_liquidity_raw (prices on this endpoint are micro-dollars per 1M tokens), so they are raw upstream numbers, never read as USD; not a fillable quote: this endpoint publishes no per-offer remaining size (GET /api/markets/<model> lists each offer with cap_daily and cap_remaining)';
 
 /** Surplus Intelligence /api/markets -> live spot best ask per model.
  *  Values are MICRO-dollars per 1M tokens: divide by 1e6 for USD/1M. It is a spot market that varies
@@ -625,9 +625,12 @@ export function parseSurplusMarkets(json) {
       counts_note: SURPLUS_COUNTS_NOTE,
       // v18: the depth fields the list endpoint does carry, under their own names, with what they
       // are not (Soren asked for size at the best ask; this endpoint has no per-offer size)
+      // v25: upstream discounted_liquidity_usd -> published as discounted_liquidity_raw: the number has no
+      // stated unit (Surplus's prices here are micro-dollars per 1M tokens), so it is published as
+      // a raw upstream figure, never under a `_usd` name that claims a currency nobody documented
       depth: {
         total_cap: num(mk.total_cap),
-        discounted_liquidity_usd: num(mk.discounted_liquidity_usd),
+        discounted_liquidity_raw: num(mk.discounted_liquidity_usd),
         discounted_liquidity_offer_count: num(mk.discounted_liquidity_offer_count),
         uncapped_discounted_offer_count: num(mk.uncapped_discounted_offer_count),
         note: SURPLUS_DEPTH_NOTE,
@@ -678,7 +681,7 @@ export function surplusSpotEntry(mk) {
     best: mk.best,
     depth: mk.depth ?? {
       total_cap: null,
-      discounted_liquidity_usd: null,
+      discounted_liquidity_raw: null,
       discounted_liquidity_offer_count: null,
       uncapped_discounted_offer_count: null,
       note: SURPLUS_DEPTH_NOTE,
@@ -863,7 +866,7 @@ export function buildRows(venice, openrouter, antseed, surplus = null, deepinfra
       const lo = Math.min(vEntry.blend, oEntry.blend);
       vs_openrouter = { cheaper, gap_pct: hi > 0 ? round(((hi - lo) / hi) * 100, 1) : null, venice_blend: vEntry.blend, openrouter_blend: oEntry.blend };
     }
-    rows.push({
+    const rowOut = {
       slug: v.slug,
       key: v.key,
       name: v.name,
@@ -881,7 +884,11 @@ export function buildRows(venice, openrouter, antseed, surplus = null, deepinfra
       vs_openrouter,
       context: v.context ?? null,
       offline: v.offline === true,
-    });
+    };
+    // v25: the cheapest POSTED list price on its own field, so a reader (and cheapest_models) never
+    // has to guess whether a row's `cheapest` is a list price or the live Surplus spot ask
+    rowOut.posted_cheapest = postedCheapest(rowOut);
+    rows.push(rowOut);
   }
   // Free-only listings that no Venice model matched: a $0 AntSeed seller or an OpenRouter ':free'
   // variant gets its own free row (and its own section), never a priced row.
@@ -896,7 +903,7 @@ export function buildRows(venice, openrouter, antseed, surplus = null, deepinfra
         input: 0, output: 0, blend: 0, seller: as.seller, sellers: as.sellers, listings: as.listings,
         paid: false, free_listings: as.free_listings ?? as.listings, free_seller: as.free_seller ?? as.seller, health: as.health,
       },
-      deepinfra: null, surplus: null, cheapest: null, cheapest_including_spot: null, priciest: null, gap_pct: null, vs_openrouter: null,
+      deepinfra: null, surplus: null, cheapest: null, cheapest_including_spot: null, posted_cheapest: null, priciest: null, gap_pct: null, vs_openrouter: null,
       context: null, offline: false,
     });
   }
@@ -910,7 +917,7 @@ export function buildRows(venice, openrouter, antseed, surplus = null, deepinfra
       slug: o.slug, key: o.key, name: o.name, matched: true, free: true, free_only: true,
       venice: null,
       openrouter: { id: o.id, input: 0, output: 0, cache: round(o.cache), blend: 0 },
-      antseed: null, deepinfra: null, surplus: null, cheapest: null, cheapest_including_spot: null, priciest: null, gap_pct: null, vs_openrouter: null,
+      antseed: null, deepinfra: null, surplus: null, cheapest: null, cheapest_including_spot: null, posted_cheapest: null, priciest: null, gap_pct: null, vs_openrouter: null,
       context: o.context ?? null, offline: false,
     });
   }
@@ -949,49 +956,123 @@ export const freeRows = (rows) => (rows ?? []).filter((r) => r.free === true);
 /** The priced rows only: what the table, cheapest list and gaps are computed on. */
 export const paidRows = (rows) => (rows ?? []).filter((r) => r.free !== true);
 
-/** "Cheapest to run": matched, priced (non-free) models ranked by the cheapest blended price any source offers. */
+/** "Cheapest to run": matched, priced (non-free) models ranked by the cheapest POSTED list price
+ *  any venue publishes (v25). Before v25 the rank key could be the Surplus live spot ask, a
+ *  per-offer ask that varies and is not a list price; it now rides in its own `spot_ask` field and
+ *  never moves a model up the list. Same shape as postedCheapestList (this IS that list). */
 export function cheapestList(rows, n = 20) {
+  return postedCheapestList(rows, n);
+}
+
+/** v25: a row's POSTED list prices — the public price list of each venue: Venice, OpenRouter,
+ *  AntSeed's cheapest paid listing, DeepInfra's public list, and the Surplus reference matrix
+ *  (/v1/prices, its `lowest` provider). A live Surplus spot ask is NOT a candidate here: it
+ *  varies per offer and is not a posted list price. Returns offers sorted cheapest first with a
+ *  posted-list tie rule (ties keep the earlier listed venue). */
+export function postedOffers(r) {
+  const bySource = new Map();
+  const add = (source, entry) => {
+    if (!entry || entry.blend === null || entry.blend === undefined) return;
+    if (bySource.has(source)) return;
+    bySource.set(source, { source, blend: entry.blend, input: entry.input ?? null, output: entry.output ?? null, spot: false });
+  };
+  add('venice', r?.venice ?? null);
+  add('openrouter', r?.openrouter ?? null);
+  add('antseed', r?.antseed && r.antseed.paid !== false ? r.antseed : null);
+  add('deepinfra', r?.deepinfra ?? null);
+  // the Surplus reference matrix (/v1/prices): its `lowest` provider is a posted list price. The
+  // live spot ask (r.surplus.spot) is NOT a candidate here — that is the whole point of v25.
+  if (r?.surplus && r.surplus.lowest) add('surplus', r.surplus.lowest);
+  // a row's own non-spot `cheapest` is by definition a posted list price (buildRows marks a Surplus
+  // trusted-ask winner `spot: true`), so it is a candidate too: that keeps a hand-built or summary
+  // row with no per-venue blocks rankable, and can never let a spot ask in through this door
+  if (r?.cheapest && r.cheapest.spot !== true && r.cheapest.blend !== null && r.cheapest.blend !== undefined && r.cheapest.source) {
+    add(r.cheapest.source, r.cheapest);
+  }
+  // ties keep the venue order the rest of the board uses (venice, openrouter, antseed, deepinfra,
+  // surplus), the same "a tie keeps the earlier listed venue" rule `cheapest` follows
+  const order = (s) => { const i = POSTED_VENUE_ORDER.indexOf(s); return i < 0 ? POSTED_VENUE_ORDER.length : i; };
+  return [...bySource.values()].sort((x, y) => x.blend - y.blend || order(x.source) - order(y.source) || x.source.localeCompare(y.source));
+}
+
+/** v25: the venue order posted list prices are compared in (a tie keeps the earlier venue). */
+export const POSTED_VENUE_ORDER = ['venice', 'openrouter', 'antseed', 'deepinfra', 'surplus'];
+
+/** v25: the cheapest POSTED list price for one row (never the Surplus live spot ask), with the
+ *  note that says so. Null for a free row or a row no venue lists a price for. */
+export const POSTED_RANK_NOTE =
+  'ranked by the cheapest POSTED list price across Venice, OpenRouter, AntSeed, DeepInfra and the Surplus reference price list; the Surplus live spot ask is in spot_ask (a live per-offer ask, never the rank key)';
+
+export function postedCheapest(r) {
+  if (!r || r.free === true) return null;
+  if (r.posted_cheapest && r.posted_cheapest.blend !== null && r.posted_cheapest.blend !== undefined) {
+    return { ...r.posted_cheapest, note: POSTED_RANK_NOTE };
+  }
+  const offers = postedOffers(r);
+  const win = offers[0] ?? null;
+  if (!win) return null;
+  return { ...win, note: POSTED_RANK_NOTE };
+}
+
+/** v25: the live Surplus spot best ask for one row in the same shape as a cheapest side, as its
+ *  own field — never a rank key. Null when the row has no live spot ask. */
+export function spotAsk(r) {
+  const spot = r?.surplus?.spot ?? null;
+  if (!spot) return null;
+  const ask = surplusLowestAsk(spot);
+  if (!ask) return null;
+  return { source: 'surplus-spot', input: ask.input, output: ask.output, blend: ask.blend, spot: true, note: SPOT_NOTE };
+}
+
+/** v25: "cheapest to run" ranked by the cheapest POSTED list price only, so a live Surplus spot
+ *  ask can never move a model up the list (Ignace and Ines's MCP test). Same entry shape as
+ *  cheapestList, except: `source`/`input`/`output`/`blend`/`spot: false` are the posted-list
+ *  winner (the rank key), and the live spot ask rides in its own `spot_ask` field (null when the
+ *  row has none). `cheapest_including_spot` is still carried as the comparison that includes it. */
+export function postedCheapestList(rows, n = 20) {
   return (rows ?? [])
-    .filter((r) => r.matched && !r.free && r.cheapest && r.cheapest.blend !== null)
-    .sort((a, b) => a.cheapest.blend - b.cheapest.blend || a.slug.localeCompare(b.slug))
+    .map((r) => ({ r, pc: postedCheapest(r) }))
+    .filter((x) => x.r.matched && !x.r.free && x.pc && x.pc.blend !== null)
+    .sort((a, b) => a.pc.blend - b.pc.blend || String(a.r.slug).localeCompare(String(b.r.slug)))
     .slice(0, n)
-    .map((r, i) => ({
-      rank: i + 1,
-      slug: r.slug,
-      name: r.name,
-      source: r.cheapest.source,
-      input: r.cheapest.input,
-      output: r.cheapest.output,
-      blend: r.cheapest.blend,
-      spot: r.cheapest.spot === true,
-      // v18: the same comparison with the Surplus live spot best ask added as a candidate
-      // (source "surplus-spot", spot: true when it wins); equals the posted-price cheapest when
-      // the best ask is not lower. `cheapest` above compares posted list prices only.
-      cheapest_including_spot: r.cheapest_including_spot ?? null,
-      cheapest_note: r.cheapest?.note ?? null,
-      venice: r.venice ? { input: r.venice.input, output: r.venice.output } : null,
-      openrouter: r.openrouter ? { input: r.openrouter.input, output: r.openrouter.output } : null,
-      antseed: r.antseed ? { input: r.antseed.input, output: r.antseed.output, seller: r.antseed.seller } : null,
-      deepinfra: r.deepinfra ? { input: r.deepinfra.input, output: r.deepinfra.output, cache: r.deepinfra.cache ?? null } : null,
-      surplus: r.surplus ? {
-        reference: r.surplus.reference ? { input: r.surplus.reference.input, output: r.surplus.reference.output } : null,
-        lowest: r.surplus.lowest ? { input: r.surplus.lowest.input, output: r.surplus.lowest.output, provider: r.surplus.lowest.provider } : null,
-        // v18: sellers_this_model (upstream num_sellers), never a bare `sellers`
-        spot: r.surplus.spot ? { input: r.surplus.spot.input, output: r.surplus.spot.output, sellers_this_model: r.surplus.spot.sellers_this_model ?? null, healthy_seller_count: r.surplus.spot.healthy_seller_count ?? null, live_discount_pct: r.surplus.spot.live_discount_pct } : null,
-        depth: r.surplus.spot && r.surplus.spot.depth ? r.surplus.spot.depth : null,
-      } : null,
-      // v9: per-row freshness — each source's own read timestamp and the age of the oldest read used
-      matched_at: r.matched_at ?? null,
-      matched_at_by_source: r.matched_at_by_source ?? null,
-      oldest_source: r.oldest_source ?? null,
-      oldest_source_read_at: r.oldest_source_read_at ?? null,
-      oldest_source_age_at_match: r.oldest_source_age_at_match ?? null,
-      oldest_source_age_at_match_hours: r.oldest_source_age_at_match_hours ?? null,
-      stale_sources: Array.isArray(r.stale_sources) ? r.stale_sources : [],
-      stale_sources_detail: Array.isArray(r.stale_sources_detail) ? r.stale_sources_detail : [],
-      matched_all_fresh: r.matched_all_fresh !== false,
-      freshness_label: r.freshness_label ?? null,
-    }));
+    .map((x, i) => {
+      const r = x.r;
+      return {
+        rank: i + 1,
+        slug: r.slug,
+        name: r.name,
+        source: x.pc.source,
+        input: x.pc.input,
+        output: x.pc.output,
+        blend: x.pc.blend,
+        spot: false,
+        // v25: the live Surplus spot ask, in its own field, never the rank key
+        spot_ask: spotAsk(r),
+        cheapest_including_spot: r.cheapest_including_spot ?? null,
+        cheapest_note: x.pc.note,
+        posted_rank: true,
+        venice: r.venice ? { input: r.venice.input, output: r.venice.output } : null,
+        openrouter: r.openrouter ? { input: r.openrouter.input, output: r.openrouter.output } : null,
+        antseed: r.antseed ? { input: r.antseed.input, output: r.antseed.output, seller: r.antseed.seller } : null,
+        deepinfra: r.deepinfra ? { input: r.deepinfra.input, output: r.deepinfra.output, cache: r.deepinfra.cache ?? null } : null,
+        surplus: r.surplus ? {
+          reference: r.surplus.reference ? { input: r.surplus.reference.input, output: r.surplus.reference.output } : null,
+          lowest: r.surplus.lowest ? { input: r.surplus.lowest.input, output: r.surplus.lowest.output, provider: r.surplus.lowest.provider } : null,
+          spot: r.surplus.spot ? { input: r.surplus.spot.input, output: r.surplus.spot.output, sellers_this_model: r.surplus.spot.sellers_this_model ?? null, healthy_seller_count: r.surplus.spot.healthy_seller_count ?? null, live_discount_pct: r.surplus.spot.live_discount_pct } : null,
+          depth: r.surplus.spot && r.surplus.spot.depth ? r.surplus.spot.depth : null,
+        } : null,
+        matched_at: r.matched_at ?? null,
+        matched_at_by_source: r.matched_at_by_source ?? null,
+        oldest_source: r.oldest_source ?? null,
+        oldest_source_read_at: r.oldest_source_read_at ?? null,
+        oldest_source_age_at_match: r.oldest_source_age_at_match ?? null,
+        oldest_source_age_at_match_hours: r.oldest_source_age_at_match_hours ?? null,
+        stale_sources: Array.isArray(r.stale_sources) ? r.stale_sources : [],
+        stale_sources_detail: Array.isArray(r.stale_sources_detail) ? r.stale_sources_detail : [],
+        matched_all_fresh: r.matched_all_fresh !== false,
+        freshness_label: r.freshness_label ?? null,
+      };
+    });
 }
 
 /** Compact snapshot stored once per UTC day in D1: small keys, only what a diff or a history chart needs.
@@ -1794,6 +1875,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - blended = 0.75 x input + 0.25 x output. That one blend is the stated assumption behind "cheapest place" and "% gap".
 - Surplus Intelligence /api/markets values are micro-dollars per 1M tokens: divided by 1e6 here. Its spot ask is a live spot market that varies per offer.
 - v21 — a \`spot: true\` flag on a price move, a cheapest side or a price-change row is the live Surplus spot best ask: ${SPOT_NOTE}. Every payload that can carry a \`spot\` flag carries that sentence as \`spot_note\` (/api/daily-brief, /api/changes, /api/movers, /api/prices, /api/model, /api/cheapest, /api/gaps, /api/alerts, /api/stats, /api/board, /api/watchlist, the MCP price_changes / get_model_price / cheapest_models results, the brief card, the /changes page and the landing brief panel), and /api/daily-brief also carries \`definitions\`: the plain-words meaning of each field in the brief.
+- v25 — the cheapest list and the MCP \`cheapest_models\` rank by the cheapest POSTED list price (Venice, OpenRouter, AntSeed, DeepInfra and the Surplus reference price list, \`posted_cheapest\` on each row). The Surplus LIVE spot ask is a per-offer ask, not a list price: it rides in its own \`spot_ask\` field on each ranked model and never moves a model up the list (\`rank_key: "cheapest_posted_list_price"\`). \`cheapest_including_spot\` is still the comparison that adds it. Also in v25: the upstream \`discounted_liquidity_usd\` is published as \`discounted_liquidity_raw\` — Surplus's docs state no unit for it (its prices on that endpoint are micro-dollars per 1M tokens), so it is a raw upstream figure, never read as USD.
 - DIEM is shown as supply and staked counts only (Base ERC-20 totalSupply/totalStaked), never a price.
 - A failed read is null and shown as "unavailable", never 0. A missing price is "—".
 - Surplus live spot (/api/markets) is read with up to 2 retries and a short backoff, and kept as the last good read in D1 (markets_stale:true + markets_read_at when served from it). When no spot read is available at all, every Surplus spot column is empty (never 0), \`surplus.markets_ok\` is false with \`surplus.markets_error\`, and the spot ask is left out of "cheapest place" and "% gap" on that read — the same markets availability is used by the board, /api/stats, the daily snapshot and the stored index. A day whose spot read failed is marked \`spot_ok:false\` (partial): its index row carries no gap/cheapest price from a spot-less read, and a later read that day that does get the spot market fills the row in once.
@@ -1820,7 +1902,7 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/api/model?slug=<slug> — one model (Venice id, OpenRouter id or slug) + its history
 - ${base}/api/changes — what changed vs the last stored UTC day snapshot (prices, added, removed, diem, antseed) plus \`coverage\` {coverage, overlap, smaller_day, threshold: 0.9, alarm, dropped, added, rule, naming_rule, label} (v16: the coverage alarm — overlap / smaller_day, null when either day is missing or empty, never 0; alarm true below 0.90), \`gates\` {per_row: "always", aggregate: bool, state: "shown" | "low_coverage" | "not_measurable", threshold, rule, naming_rule}, \`low_coverage\`, \`counts\` (the day total: null, never 0, when the aggregate is gated off), \`gap\` {models_with_gap, median_gap_pct, widest, suppressed, alarm, reason} and (v20) \`last_changed\` {day, rule, note, stored_days, counts: {rows, changed_today, flat, no_history, oldest_unchanged_since}, rows_total, rows_truncated, rows[]} — one row per (model, source) priced on the day: last_changed (the most recent stored day its price differed from the previous stored day that held it; the first stored day for a row that never moved; null for a row with no earlier stored day), days_flat, unchanged_since (set only on a flat row), changed_today, history_days, unchanged_label ("unchanged since YYYY-MM-DD (N stored days)"), stalest flat row first, capped at 100 rows; every row in changes.prices carries last_changed = the day shown with unchanged_since null
 - ${base}/api/alerts — the same diff as JSON, for alerts
-- ${base}/api/cheapest?n=20 — matched, priced models ranked by cheapest blended price
+- ${base}/api/cheapest?n=20 — matched, priced models ranked by the cheapest POSTED list price (v25: the Surplus live spot ask is in spot_ask on each entry, never the rank key)
 - ${base}/api/history?slug=<slug> — price per source per UTC day from snapshots
 - ${base}/api/watchlist?slugs=a,b,c — the board rows for a comma-separated slug list (for a watchlist)
 - ${base}/api/diem — DIEM supply, staked, share_pct (stale:true + read_at when served from the last good read)
@@ -1852,8 +1934,8 @@ Read at ${fetchedAt ?? 'request time'}. Rows: ${c.venice_text_priced ?? '?'} pri
 - ${base}/changes — server-rendered page of every price change per UTC day across the stored snapshots (Venice, OpenRouter, AntSeed, Surplus): date header with the count of changed prices and models, then model, source, old → new USD per 1M, % change, direction (rose / cut) and a link to /m/<slug>. A day selector over the stored days, /changes?date=YYYY-MM-DD for one day, an Atom link to /feed.xml, and per-source counts (a source not read on both days is "unavailable", never 0). "no changes" on a day with none. v16: a coverage line ("Coverage: 97% (143 of 147 models matched, 4 dropped)"), the rule ("gap is shown only when at least 90% of the smaller day's models are matched on both days") and the naming rule ("a model is named only when its row is present in both stored days"); below 90% a low-coverage banner says the day total and the gap are not reported (both null, never 0) while every row-backed change stays listed, and an unmeasurable coverage says so instead of printing 0% or 100%. v17: rendered inside the site shell (sticky nav, breadcrumbs, footer); a client that explicitly prefers application/json (Accept lists application/json above text/html) gets the same JSON body as /api/changes from the same route, while a browser or a plain GET with no Accept header gets the page. v20: an "Unchanged since" section lists the flat (model, source) rows — a price the same on this day as on the previous stored day — stalest first, each printing "unchanged since <day>" with its stored days and days flat, plus four tiles (rows priced, changed this day, flat, no earlier day). A flat row is not a re-confirmed price: the day is one read, written whole.
 - ${base}/calculator — interactive workload cost calculator: pick a model, enter input and output tokens per day (millions), get the monthly bill (30 days) on every venue that prices it (Venice, OpenRouter, AntSeed, DeepInfra, Surplus reference and live spot), sorted cheapest first, with the % difference vs the priciest and the cheapest model anywhere for the same workload. Or build a stack of several models (each with its own tokens per day) and see the 30-day bill per venue across the whole stack, which venue is cheapest for the whole stack and the % difference vs the priciest — a venue that does not price one of the stack's models is marked partial, that model is skipped for it and named, never counted as $0. Shareable URL params: ?model=<slug>&in=2&out=0.3 and ?stack=slug:in:out,slug:in:out (tokens in millions per day); reads the same-origin /api/prices, no hand-typed prices, unavailable never 0
 - ${base}/mcp — an MCP (Model Context Protocol) endpoint for AI agents, JSON-RPC 2.0 over Streamable HTTP with JSON responses only (no SSE). POST one JSON-RPC message or a batch array; GET returns the endpoint description as JSON, or the HTML install page when the client asks for text/html (copy-paste config for Claude Desktop / Claude Code, Cursor / VS Code / Windsurf, a raw curl initialize + tools/call with a real result, and every tool's arguments and one example output). Keyless, free, read-only, CORS *. Server card: ${base}/.well-known/mcp.json (alias ${base}/.well-known/mcp/server-card.json), registry manifest in the repo at server.json (io.github.automato-live/price-board). Methods: initialize (returns protocolVersion 2025-06-18 — the client's own version if this server speaks it — serverInfo {name:"inference-price-board", version}, capabilities {tools:{}}), notifications/initialized (HTTP 202, no body), ping, tools/list, tools/call. Tools (tools/list carries each JSON Schema inputSchema):
-  - get_model_price {model} (alias slug) — one model on every source: Venice, OpenRouter, AntSeed, DeepInfra, Surplus (reference, lowest, live spot ask) input/output/blended prices, cheapest, priciest, % gap, prompt-cache price, per-row freshness (each source read time, oldest source + age, stale sources). v18: \`cheapest\` compares posted list prices (plus the Surplus trusted spot ask) and carries a \`note\` saying so; \`cheapest_including_spot\` is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins, blend = 0.75 x input + 0.25 x output, and a note that the spot ask is live and may not be fillable at that size; it equals \`cheapest\` with spot: false when the posted-price cheapest still wins. The same answer also carries \`answer\`: one plain-text sentence naming the posted-price cheapest and, when the Surplus live spot best ask is cheaper, the surplus-spot blend with its input/output and the note that the ask may not be fillable at that size. The Surplus \`spot\` block carries the seller counts under their upstream names — \`sellers_this_model\` (num_sellers: sellers on this model), \`seller_count\`, \`healthy_seller_count\` (counted per provider, so it can be higher than sellers_this_model; never a subset of it) — with \`counts_note\`, and \`depth\` {total_cap, discounted_liquidity_usd, discounted_liquidity_offer_count, uncapped_discounted_offer_count} passed through from /api/markets with a note that it is not a fillable quote (no per-offer remaining size is published by that endpoint). v21: the result carries \`spot_note\`, the definition of a \`spot: true\` flag — ${SPOT_NOTE}. A slug, name, Venice id or OpenRouter id resolves; an unknown model says "not found", never a zero
-  - cheapest_models {n?, max_price?, modality?} — matched priced models ranked by cheapest blended price (n 1-50, default 10; max_price caps the blended price; modality is 'text', the only one the board tracks)
+  - get_model_price {model} (alias slug) — one model on every source: Venice, OpenRouter, AntSeed, DeepInfra, Surplus (reference, lowest, live spot ask) input/output/blended prices, cheapest, priciest, % gap, prompt-cache price, per-row freshness (each source read time, oldest source + age, stale sources). v18: \`cheapest\` compares posted list prices (plus the Surplus trusted spot ask) and carries a \`note\` saying so; \`cheapest_including_spot\` is the same comparison with the Surplus live spot best ask (best_input_per_1m / best_output_per_1m, any seller) added as a candidate — source "surplus-spot", spot: true when it wins, blend = 0.75 x input + 0.25 x output, and a note that the spot ask is live and may not be fillable at that size; it equals \`cheapest\` with spot: false when the posted-price cheapest still wins. The same answer also carries \`answer\`: one plain-text sentence naming the posted-price cheapest and, when the Surplus live spot best ask is cheaper, the surplus-spot blend with its input/output and the note that the ask may not be fillable at that size. The Surplus \`spot\` block carries the seller counts under their upstream names — \`sellers_this_model\` (num_sellers: sellers on this model), \`seller_count\`, \`healthy_seller_count\` (counted per provider, so it can be higher than sellers_this_model; never a subset of it) — with \`counts_note\`, and \`depth\` {total_cap, discounted_liquidity_raw, discounted_liquidity_offer_count, uncapped_discounted_offer_count} passed through from /api/markets with a note that it is not a fillable quote (no per-offer remaining size is published by that endpoint). v21: the result carries \`spot_note\`, the definition of a \`spot: true\` flag — ${SPOT_NOTE}. A slug, name, Venice id or OpenRouter id resolves; an unknown model says "not found", never a zero
+  - cheapest_models {n?, max_price?, modality?} — matched priced models ranked by the cheapest POSTED list price any venue publishes (n 1-50, default 10; max_price caps that posted blended price; modality is 'text', the only one the board tracks). v25: the rank key is a posted list price only (Venice, OpenRouter, AntSeed, DeepInfra, Surplus reference list); the Surplus live spot ask rides in spot_ask on each model and never moves a model up the list; rank_key names the key ranked on
   - price_changes {date?} — one UTC day's price changes vs the previous stored day: slug, name, source, field, from, to, delta_usd, pct, dir (up/down), move (rose/cut), spot; added/removed, DIEM counts, per-source compared status. A day with nothing changed says "no changes"; an un-stored day is unavailable with the stored days listed
   - price_index {} — today's daily index row, the last earlier stored day, the delta vs yesterday, up to 60 stored rows
   - diem {} — DIEM supply, staked and share_pct on Base (counts only, never a price), stale read with its age, staked trend

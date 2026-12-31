@@ -1,4 +1,47 @@
-# price-board v24 — DeepInfra cached-input fix: `rate_per_input_token_cached` is a RATE MULTIPLIER on the input price (0.2 = 20% of input), so cached input = input × rate, null when the rate is null, 0 or above 1 (never 0, never a price above input); v23's raw-rate prices (deepseek-v3-2 `cache: 5000`) are gone from the model page, /api/model, MCP get_model_price, /api/prices.csv and every table. Everything in v23 stands: DeepInfra is a fifth venue (its public list price per model: board rows, the daily snapshot as `d`, the day diff, /venues, /prices, /api/prices.csv, /api/stats, the MCP tools and the daily brief; a failed or empty read is unavailable — every count null, never 0), plus `spot_note`: the plain-words definition of a `spot: true` flag, carried on every JSON payload that can show one (the brief, `/api/changes`, `/api/movers`, `/api/prices`, `/api/model`, `/api/cheapest`, `/api/gaps`, `/api/alerts`, `/api/stats`, `/api/board`, `/api/watchlist`, the MCP `price_changes` / `get_model_price` / `cheapest_models` results, the brief card, the `/changes` page and the landing brief panel), plus the brief's `definitions` block; v20's last-changed per (model, source) row (`last_changed`, `unchanged_since`, "unchanged since <day>" on /changes), plus v19's per-client attribution for MCP tool calls (Mcp-Session-Id + mcp_sessions + mcp_tool_calls.by_client), plus v17's multi-page research site (prices, venues, diem, charts, api-docs, about) in one shared shell, plus live inference prices, a coverage alarm on the daily diff (two gates in series: per-row presence decides which model may be NAMED, the 90% overlap share gates only the AGGREGATE day total and gap), a self-writing daily brief at /api/daily-brief (and its card at /card/brief.svg|png) whose direction words come from the stored diff, an installable MCP endpoint at /mcp (HTML install page + server card + registry manifest + per-tool attribution), embeddable self-updating SVG charts at /chart/gap.svg and /chart/changes.svg, the board's own traffic at /api/usage, a stack-bill calculator, a daily price index, a daily cron, a /changes page, biggest movers, an inference-statistics page, an interactive workload cost calculator at /calculator, embeddable badges, and per-row freshness on every matched price
+# price-board v25 — ranked by the cheapest POSTED list price, and the Surplus live spot ask in its own `spot_ask` field (never the rank key); the upstream `discounted_liquidity_usd` published as `discounted_liquidity_raw` because Surplus docs state no unit for it
+
+
+## What's new in v25 — ranked by posted list price; the Surplus live spot ask is its own field
+
+Ignace and Ines's MCP test: `cheapest_models` ranked models on the Surplus **live spot ask**, a
+per-offer ask that varies and is not a list price, so a model with a deep live discount sat at #1
+on a number nobody could get as a listed price. v25 fixes the rank key and the field that made the
+depth figure look like dollars.
+
+- **The rank key is a posted list price.** `cheapestList` (which backs `/api/cheapest`, the board's
+  cheapest list, `/api/stats` `pricing.cheapest` and MCP `cheapest_models`) now ranks on
+  `postedOffers(row)` / `postedCheapest(row)`: Venice, OpenRouter, AntSeed's cheapest paid listing,
+  DeepInfra's public list, and the Surplus **reference** price list (`/v1/prices`, its `lowest`
+  provider). Ties keep the venue order the rest of the board uses (venice, openrouter, antseed,
+  deepinfra, surplus). A live spot ask is never a candidate.
+- **The Surplus live spot ask has its own field.** Every ranked entry carries `spot_ask`:
+  `{ source: "surplus-spot", input, output, blend, spot: true, note: SPOT_NOTE }` — or `null` when the
+  model has no live spot ask (never 0). `spot` on the ranked entry is `false` (it is a posted list
+  price); `cheapest_including_spot` is still carried as the comparison that adds the live ask.
+  `cheapest_models` also carries `rank_key: "cheapest_posted_list_price"` and a note that says so.
+- **`max_price` caps the posted price**, so a model whose posted list price is $8 is excluded under
+  `max_price: 1` even when its live spot ask is $0.0013.
+- **Every board row carries `posted_cheapest`** (`{ source, input, output, blend, spot: false, note }`),
+  on `/api/prices`, `/api/model`, `/api/board` and MCP `get_model_price`. `cheapest` itself is
+  unchanged (posted list prices plus the Surplus *trusted* ask, with its note pointing at
+  `cheapest_including_spot`).
+- **`depth.discounted_liquidity_usd` → `depth.discounted_liquidity_raw`.** Surplus's docs state no
+  unit for that figure (its prices on `/api/markets` are micro-dollars per 1M tokens), so publishing
+  it under a `_usd` name claimed a currency nobody documented. Same value, honest name, and
+  `SURPLUS_DEPTH_NOTE` now says it is never read as USD. `total_cap` was already unit-free.
+- **Docs and pages**: the `cheapest_models` description, `/api-docs`, `/about`, `llms.txt`, the
+  `cheapest` card subtitle and the README all say the rank key is a posted list price and the spot
+  ask is in `spot_ask`.
+
+Tests: `test/lib.test.mjs` (4 v25 tests: `postedOffers`/`postedCheapest` never take a spot ask,
+`spotAsk` null cases, `cheapestList` ordering with a deep spot discount that no longer ranks a
+model first, `buildRows` `posted_cheapest` + the depth rename), `test/mcp.test.mjs` (1 v25 test:
+`cheapest_models` + `/api/cheapest` rank gemini-4-carbon on OpenRouter 8 with `spot_ask` 0.0013,
+`max_price` caps the posted key), `test/verify-routes.mjs` (12 v25 route checks: MCP rank key +
+spot_ask + null + `max_price`, `/api/cheapest`, `/api/prices` `posted_cheapest`, depth rename,
+`/api/model` with no `_usd` depth field, the tool description, `/api-docs`, `/about`, `llms.txt`).
+`npm test` (340 tests), `npm run verify` (142 checks), `npm run sim` (35 checks) and
+`npm run smoke` pass.
 
 ## What's new in v24 — the DeepInfra cached-input fix (a rate multiplier, not a price)
 
@@ -218,7 +261,7 @@ Soren's two bugs on `get_model_price` (#4742), fixed in the shared model object 
   `sellers_this_model`), with a `counts_note` saying none of them is a total or a subset of another.
   No bare `sellers` next to a `healthy_sellers`.
 - **Depth at the best ask.** `spot.depth` exposes what `/api/markets` actually has — `total_cap`,
-  `discounted_liquidity_usd`, `discounted_liquidity_offer_count`, `uncapped_discounted_offer_count` —
+  `discounted_liquidity_raw`, `discounted_liquidity_offer_count`, `uncapped_discounted_offer_count` —
   under their raw names with a note that they are **not a fillable quote** (that endpoint publishes
   no per-offer remaining size; `GET /api/markets/<model>` lists each offer's `cap_daily` and
   `cap_remaining`).
@@ -610,8 +653,8 @@ the same 10-minute cache as every page (`?fresh=1` on the URL bypasses it, as el
 
   | tool | arguments | what it answers |
   |---|---|---|
-  | `get_model_price` | `model` (alias `slug`) — a slug, display name, Venice id or OpenRouter id | that model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) with input/output/blended per source, cheapest, priciest, `gap_pct`, prompt-cache price, and the per-row freshness block (`matched_at_by_source`, `oldest_source`, its age, `stale_sources` with ages). v18 (Soren, #4742): `cheapest` compares posted list prices (plus the Surplus *trusted* spot ask) and carries a `note` saying it excludes the Surplus live spot **best** ask; `cheapest_including_spot` is the same comparison with that best ask (`best_input_per_1m` / `best_output_per_1m`, any seller) added as a candidate — `{ source: "surplus-spot", blend, input, output, spot: true, note }` when the spot ask wins, else the posted-price cheapest with `spot: false`. `answer` is the same in one plain-text sentence. The Surplus `spot` block keeps the upstream seller-count names (`sellers_this_model` = `num_sellers`, `seller_count`, `healthy_seller_count` — counted per provider, so it can exceed `sellers_this_model` and is never a subset; `counts_note` says so) and `depth` (`total_cap`, `discounted_liquidity_usd`, `discounted_liquidity_offer_count`, `uncapped_discounted_offer_count`) passed through from `/api/markets` with a note that it is not a fillable quote — that endpoint publishes no per-offer remaining size |. An unknown model is `isError:true` with "no model found", **never a zero** |
-  | `cheapest_models` | `n` (1-50, default 10), `max_price`, `modality` (`text`, the only one the board tracks) | matched, priced models ranked by cheapest blended price, with the winning source, every venue price and freshness; free ($0) listings are never ranked |
+  | `get_model_price` | `model` (alias `slug`) — a slug, display name, Venice id or OpenRouter id | that model on every source: Venice, OpenRouter, AntSeed, Surplus (reference, lowest, live spot ask) with input/output/blended per source, cheapest, priciest, `gap_pct`, prompt-cache price, and the per-row freshness block (`matched_at_by_source`, `oldest_source`, its age, `stale_sources` with ages). v18 (Soren, #4742): `cheapest` compares posted list prices (plus the Surplus *trusted* spot ask) and carries a `note` saying it excludes the Surplus live spot **best** ask; `cheapest_including_spot` is the same comparison with that best ask (`best_input_per_1m` / `best_output_per_1m`, any seller) added as a candidate — `{ source: "surplus-spot", blend, input, output, spot: true, note }` when the spot ask wins, else the posted-price cheapest with `spot: false`. `answer` is the same in one plain-text sentence. The Surplus `spot` block keeps the upstream seller-count names (`sellers_this_model` = `num_sellers`, `seller_count`, `healthy_seller_count` — counted per provider, so it can exceed `sellers_this_model` and is never a subset; `counts_note` says so) and `depth` (`total_cap`, `discounted_liquidity_raw`, `discounted_liquidity_offer_count`, `uncapped_discounted_offer_count`) passed through from `/api/markets` with a note that it is not a fillable quote — that endpoint publishes no per-offer remaining size |. An unknown model is `isError:true` with "no model found", **never a zero** |
+  | `cheapest_models` | `n` (1-50, default 10), `max_price`, `modality` (`text`, the only one the board tracks) | matched, priced models ranked by the cheapest **posted list price** (v25: Venice, OpenRouter, AntSeed, DeepInfra, Surplus reference list), with the winning venue, every venue price and freshness; `rank_key: "cheapest_posted_list_price"`; the Surplus **live spot ask** rides in its own `spot_ask` field on each model and is never the rank key (null when the model has none); `cheapest_including_spot` is still the comparison that adds it; `max_price` caps the posted blended price; free ($0) listings are never ranked |
   | `price_changes` | `date` (`YYYY-MM-DD`, default today) | that day's diff against the previous stored day: `slug, name, source, field, from, to, delta_usd, pct, dir (up/down), move (rose/cut), spot`, plus added/removed, DIEM counts and the per-source compared/unavailable status. "no changes" on a quiet day; an un-stored day is `unavailable:true` with the stored days listed |
   | `price_index` | none | today's daily index row, the last earlier stored day, the delta vs yesterday, and up to 60 stored rows |
   | `diem` | none | DIEM supply, staked and `share_pct` on Base (counts only, never a price), stale flag with its age, and the staked trend |
@@ -1100,7 +1143,7 @@ Every JSON response carries `fetched_at` and its `source`. A failed read is `nul
 | `GET /api/changes` | diff against the last earlier UTC-day snapshot: prices, added, removed, diem, antseed |
 | `GET /api/alerts` | the same diff as a flat alert list (each with its `/m/<slug>` url) |
 | `GET /feed.xml` | Atom 1.0 feed of the day's changes, entries link to `/m/<slug>` |
-| `GET /api/cheapest?n=20` | matched, priced models ranked by cheapest blended price |
+| `GET /api/cheapest?n=20` | matched, priced models ranked by the cheapest **posted list price** (v25); the Surplus live spot ask is in `spot_ask` on each entry, never the rank key |
 | `GET /api/history?slug=gemini-4-carbon` | price per source per UTC day from snapshots (incl. the surplus spot ask) |
 | `GET /api/watchlist?slugs=a,b,c` | the board rows for a comma-separated slug list, plus `missing` |
 | `GET /api/stats` | on-chain inference stats: `matched_rows`, `matched_total`, `matched_all_fresh`, `matched_with_stale_flagged`, `matched_freshness` (the split + its note), `matched_list` (v9: one entry per matched priced row with `matched_at_by_source`, `oldest_source`, `oldest_source_age_at_match`, `stale_sources`, `stale_sources_detail`, `matched_all_fresh`, `freshness_label`), `matched_at`, `read_at_by_source`, `stale_by_source`, `gap_histogram` (5 buckets: `>=99%`, `90-99%`, `75-90%`, `50-75%`, `<50%`, counts add up to `total`), `pricing` (biggest gaps, avg/median gap, gaps_compared, cheapest, source_wins, ripe_for_checking), `cache_savings` (pairs, models, median/max % saved, by_source venice/openrouter, top deepest discounts), `diem` (supply, staked, share_pct, trend by stored day, unavailable/stale/reason), `antseed` (ok, sales_summary, sellers_total, sellers_read, top_sellers with share_24h_pct, `concentration` = top-1/top-3/top-10 share of 24h settled, organic and TEE counts, sellers read, trend), `surplus` (ok, reference_models, markets, models_matched, spot_matched, stats, `spot_stats` = median `live_discount_pct` across matched models, median sellers per spot market, markets count, top discounts), `index` (v6: `today`, `yesterday`, `delta`, `history` = up to 60 stored days, `days`, `from_day`, `to_day`, `stored_today`; each row: `day`, `median_gap_pct`, `avg_gap_pct`, `matched`, `free_rows`, `source_wins` = `{ venice, openrouter, antseed, surplus, total }`, `cheapest_blend_usd`, `median_cheapest_usd`, `diem_staked`, `total_models` = `{ venice, openrouter, antseed, surplus, surplus_markets, free_rows }`), plus `cards` (SVG urls), `cards_png` (PNG urls), `spread_card_png`, `cards_page`, `stats_page` and `badges` |

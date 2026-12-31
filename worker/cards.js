@@ -654,7 +654,7 @@ function cardCheapest(s, at, over = null) {
       );
     });
   }
-  return frame({ title: 'Cheapest to run', subtitle: 'matched models ranked by cheapest blended price, USD per 1M tokens', accent: C.accent, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer · free ($0) listings excluded', split: matchedSplit(s), over });
+  return frame({ title: 'Cheapest to run', subtitle: 'matched models ranked by cheapest posted list price, USD per 1M tokens', accent: C.accent, body, at, foot: 'blended = 0.75 x input + 0.25 x output · a Surplus spot ask varies per offer · free ($0) listings excluded', split: matchedSplit(s), over });
 }
 
 function cardAntseed(s, at, over = null) {

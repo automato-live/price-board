@@ -566,6 +566,85 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   stubFetch();
 }
 
+// ---------------- v25: cheapest_models ranks by the cheapest POSTED list price; the Surplus live spot ask in its own field ----------------
+{
+  const parse = (t) => { try { return JSON.parse(t); } catch { return null; } };
+  // gemini-4-carbon carries a Surplus LIVE spot ask of $0.001/$0.002 (blend 0.0013) while its
+  // posted list prices are Venice 5/25, OpenRouter 4/20 (blend 8) and DeepInfra 4/20 (blend 8).
+  // Before v25 that live spot ask was the rank key; now it rides in spot_ask and never ranks.
+  stubFetch({ surplusMarkets: { markets: [
+    { model: 'gemini-4-carbon', best_trusted_input_per_1m: 1000, best_trusted_output_per_1m: 2000, best_input_per_1m: 1000, best_output_per_1m: 2000, direct_input_per_1m: 5000000, direct_output_per_1m: 25000000, best_live_discount_pct: 99.9, median_live_discount_pct: 50, num_sellers: 12, seller_count: 14, healthy_seller_count: 9, total_cap: 3666120000, discounted_liquidity_usd: 3126099930, discounted_liquidity_offer_count: 14, uncapped_discounted_offer_count: 237 },
+  ] } });
+  const w = (await import('../worker/index.js?verify=v25-posted-rank')).default;
+  const env25 = { DB: fakeD1() };
+  const g = async (path, headers = {}) => {
+    const res = await w.fetch(new Request('https://app-runway.example' + path, { headers }), env25, ctx);
+    return { status: res.status, ct: res.headers.get('content-type') ?? '', text: await res.text() };
+  };
+  const mcpPost = async (body) => {
+    const res = await w.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify(body) }), env25, ctx);
+    return { status: res.status, text: await res.text() };
+  };
+  // MCP cheapest_models
+  const cm = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'cheapest_models', arguments: { n: 10 } } });
+  let cp = null;
+  try { cp = JSON.parse(JSON.parse(cm.text).result.content[0].text); } catch { /* ignore */ }
+  const models = cp?.models ?? [];
+  const carbon = models.find((m) => m.slug === 'gemini-4-carbon');
+  const okRank = cm.status === 200 && cp?.rank_key === 'cheapest_posted_list_price'
+    && /POSTED list price/.test(String(cp?.note ?? '')) && /spot_ask/.test(String(cp?.note ?? ''))
+    && models.length >= 1 && models.every((m) => m.spot === false && m.source !== 'surplus-spot' && ('spot_ask' in m))
+    && models.every((m, i) => i === 0 || models[i - 1].blend <= m.blend);
+  push({ label: 'v25 MCP cheapest_models ranks by posted list price', path: '/mcp', status: cm.status, ct: 'json', ok: okRank, notes: okRank ? 'rank_key=cheapest_posted_list_price, no model ranked on a spot ask' : 'rank_key=' + cp?.rank_key + ' models=' + JSON.stringify(models.map((m) => [m.slug, m.source, m.blend, m.spot])) });
+  const okSpot = !!carbon && carbon.source === 'openrouter' && carbon.blend === 8 && carbon.spot === false
+    && carbon.spot_ask && carbon.spot_ask.source === 'surplus-spot' && carbon.spot_ask.spot === true
+    && carbon.spot_ask.input === 0.001 && carbon.spot_ask.output === 0.002 && carbon.spot_ask.blend === 0.0013
+    && carbon.spot_ask.blend < carbon.blend;
+  push({ label: 'v25 spot_ask is its own field, never the rank key', path: '/mcp', status: cm.status, ct: 'json', ok: okSpot, notes: okSpot ? 'gemini-4-carbon ranked openrouter 8; spot_ask surplus-spot 0.0013 in its own field' : 'carbon=' + JSON.stringify(carbon && { source: carbon.source, blend: carbon.blend, spot: carbon.spot, spot_ask: carbon.spot_ask }) });
+  const astra = models.find((m) => m.slug === 'openai-gpt-6-astra');
+  const okNull = !!astra && astra.spot_ask === null && astra.spot === false;
+  push({ label: 'v25 a model with no live spot ask has spot_ask: null', path: '/mcp', status: cm.status, ct: 'json', ok: okNull, notes: okNull ? 'openai-gpt-6-astra spot_ask null, never 0' : 'astra=' + JSON.stringify(astra && { spot: astra.spot, spot_ask: astra.spot_ask }) });
+  const cap = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'cheapest_models', arguments: { max_price: 1 } } });
+  let capP = null;
+  try { capP = JSON.parse(JSON.parse(cap.text).result.content[0].text); } catch { /* ignore */ }
+  const okCap = !!capP && (capP.models ?? []).every((m) => m.blend <= 1) && !(capP.models ?? []).some((m) => m.slug === 'gemini-4-carbon');
+  push({ label: 'v25 max_price caps the posted rank key, not the spot ask', path: '/mcp', status: cap.status, ct: 'json', ok: okCap, notes: okCap ? 'max_price 1 excludes gemini-4-carbon (posted 8, spot 0.0013)' : 'models=' + JSON.stringify((capP?.models ?? []).map((m) => [m.slug, m.blend])) });
+  // REST /api/cheapest carries the same shape
+  const ch = await g('/api/cheapest?n=10');
+  const chj = parse(ch.text);
+  const rc = (chj?.cheapest ?? []).find((c) => c.slug === 'gemini-4-carbon');
+  const okRest = ch.status === 200 && (chj?.cheapest ?? []).every((c) => c.spot === false && ('spot_ask' in c)) && !!rc && rc.source === 'openrouter' && rc.blend === 8 && rc.spot_ask?.source === 'surplus-spot' && rc.spot_ask?.blend === 0.0013;
+  push({ label: 'v25 /api/cheapest ranks by posted list price + spot_ask', path: '/api/cheapest', status: ch.status, ct: 'application/json', ok: okRest, notes: okRest ? 'same shape as the MCP list: openrouter 8 ranked, spot_ask 0.0013 separate' : 'carbon=' + JSON.stringify(rc && { source: rc.source, blend: rc.blend, spot: rc.spot, spot_ask: rc.spot_ask }) });
+  // /api/prices rows carry posted_cheapest, and the depth field is never a _usd name
+  const pr = await g('/api/prices');
+  const pj = parse(pr.text);
+  const pc = (pj?.rows ?? []).find((r) => r.slug === 'gemini-4-carbon');
+  const okPc = pr.status === 200 && !!pc && pc.posted_cheapest && pc.posted_cheapest.source === 'openrouter' && pc.posted_cheapest.blend === 8 && pc.posted_cheapest.spot === false;
+  push({ label: 'v25 /api/prices row carries posted_cheapest', path: '/api/prices', status: pr.status, ct: 'application/json', ok: okPc, notes: okPc ? 'gemini-4-carbon posted_cheapest openrouter 8' : 'posted_cheapest=' + JSON.stringify(pc?.posted_cheapest) });
+  const d = pc?.surplus?.spot?.depth;
+  const okDepth = !!d && d.discounted_liquidity_raw === 3126099930 && d.discounted_liquidity_usd === undefined && /never read as USD/i.test(String(d.note ?? ''));
+  push({ label: 'v25 depth has no _usd field, says raw upstream', path: '/api/prices', status: pr.status, ct: 'application/json', ok: okDepth, notes: okDepth ? 'discounted_liquidity_raw 3126099930, no _usd key, note says never read as USD' : 'depth=' + JSON.stringify(d) });
+  // /api/model exposes no discounted_liquidity_usd anywhere
+  const md = await g('/api/model?slug=gemini-4-carbon');
+  const okModel = md.status === 200 && !md.text.includes('discounted_liquidity_usd') && md.text.includes('discounted_liquidity_raw');
+  push({ label: 'v25 /api/model has no unlabeled _usd depth field', path: '/api/model', status: md.status, ct: 'application/json', ok: okModel, notes: okModel ? 'discounted_liquidity_raw only' : 'FOUND discounted_liquidity_usd in /api/model' });
+  // the MCP tool description and the pages say the rank key is a posted list price
+  const tl = await mcpPost({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+  const cmDesc = (() => { try { return (JSON.parse(tl.text).result.tools.find((t) => t.name === 'cheapest_models').description ?? ''); } catch { return ''; } })();
+  const okDesc = /POSTED list price/.test(cmDesc) && /spot_ask/.test(cmDesc) && /never moves a model up the list/.test(cmDesc);
+  push({ label: 'v25 cheapest_models description states the rank key', path: '/mcp', status: tl.status, ct: 'json', ok: okDesc, notes: okDesc ? 'description names the posted rank key and spot_ask' : 'MISSING the rank-key wording in the tool description' });
+  const ad = await g('/api-docs', { accept: 'text/html' });
+  const okAd = ad.status === 200 && ad.text.includes('POSTED list price') && ad.text.includes('spot_ask');
+  push({ label: 'v25 /api-docs says ranked by posted list price', path: '/api-docs', status: ad.status, ct: 'text/html', ok: okAd, notes: okAd ? 'rank key + spot_ask documented' : 'MISSING the posted-rank wording on /api-docs' });
+  const ab = await g('/about', { accept: 'text/html' });
+  const okAb = ab.status === 200 && ab.text.includes('Ranked by posted list price') && ab.text.includes('spot_ask') && ab.text.includes('discounted_liquidity_raw');
+  push({ label: 'v25 /about states the rank key and the depth rename', path: '/about', status: ab.status, ct: 'text/html', ok: okAb, notes: okAb ? 'rank key + spot_ask + depth note on /about' : 'MISSING the v25 notes on /about' });
+  const ll = await g('/llms.txt');
+  const okLl = ll.status === 200 && ll.text.includes('POSTED list price') && ll.text.includes('spot_ask');
+  push({ label: 'v25 llms.txt states the posted rank key', path: '/llms.txt', status: ll.status, ct: 'text/plain', ok: okLl, notes: okLl ? 'llms.txt updated' : 'MISSING the posted-rank wording in llms.txt' });
+  stubFetch();
+}
+
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------
 {
   globalThis.fetch = async () => new Response('down', { status: 503 });

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {
   normalizeId, compactKey, prefixMatch, parseVenice, parseOpenRouter, parseAntSeed,
   parseSurplusPrices, parseSurplusMarkets, parseDeepInfra, freeRows, paidRows, diemWithFallback,
-  buildRows, cheapestList, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
+  buildRows, cheapestList, postedOffers, postedCheapest, postedCheapestList, spotAsk, makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, blend,
   modelPageHtml, atomFeed, llmsTxt, annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel, round, surplusLowestAsk, surplusSpotEntry,
   modelPriceSummary,
   lastChangedFor, annotateLastChanged, unchangedSinceLabel, LAST_CHANGED_RULE, LAST_CHANGED_NOTE,
@@ -357,7 +357,8 @@ test('parseSurplusMarkets converts micro-dollars per 1M to USD per 1M and keeps 
   assert.equal(oss.healthy_sellers, undefined, 'no `healthy_sellers` key that reads as a subset of sellers');
   // v18: the depth fields the list endpoint does carry, under their own names, with what they are not
   assert.equal(oss.depth.total_cap, 0, 'a real 0 from upstream stays 0');
-  assert.equal(oss.depth.discounted_liquidity_usd, 21133990124);
+  assert.equal(oss.depth.discounted_liquidity_raw, 21133990124, 'v25: the raw upstream figure, never under a _usd name');
+  assert.equal(oss.depth.discounted_liquidity_usd, undefined, 'v25: no unlabeled _usd field');
   assert.equal(oss.depth.discounted_liquidity_offer_count, 34);
   assert.equal(oss.depth.uncapped_discounted_offer_count, 157);
   assert.ok(oss.depth.note && /not a fillable quote/i.test(oss.depth.note), 'depth.note says it is not a fillable quote');
@@ -396,7 +397,8 @@ test('buildRows matches Surplus ids by compact key and by display name', () => {
   assert.ok(oss.surplus.spot.counts_note, 'counts_note rides on the spot object');
   assert.equal(oss.surplus.spot.sellers, undefined, 'no bare sellers key');
   assert.equal(oss.surplus.spot.healthy_sellers, undefined, 'no healthy_sellers key');
-  assert.equal(oss.surplus.spot.depth.discounted_liquidity_usd, 21133990124, 'depth rides under spot.depth');
+  assert.equal(oss.surplus.spot.depth.discounted_liquidity_raw, 21133990124, 'depth rides under spot.depth');
+  assert.equal(oss.surplus.spot.depth.discounted_liquidity_usd, undefined, 'v25: discounted_liquidity_usd is gone');
   assert.ok(/not a fillable quote/i.test(oss.surplus.spot.depth.note));
   assert.equal(oss.surplus.spot.live_discount_pct, 99.9);
   assert.equal(oss.surplus.spot.spot_market, true);
@@ -1149,6 +1151,111 @@ test('v20 lastChangedBlock: rows carry an unchanged_label and the list is capped
   assert.equal(capped.rows_total, 2);
   assert.equal(capped.rows_truncated, true);
   assert.equal(lastChangedBlock(null), null);
+});
+
+
+// ── v25: ranked by the cheapest POSTED list price; the Surplus live spot ask in its own field ──
+test('v25 postedOffers/postedCheapest: only posted list prices are rank candidates, a live spot ask never is', () => {
+  const r = {
+    slug: 'm', matched: true, free: false,
+    venice: { input: 4, output: 20, blend: 8 },
+    openrouter: { input: 4, output: 20, blend: 8 },
+    antseed: { input: 1.98, output: 9.9, blend: 3.96, paid: true },
+    deepinfra: { input: 2.5, output: 10, blend: 4.375 },
+    surplus: { reference: { input: 4, output: 20, blend: 8 }, lowest: { input: 3.5, output: 14, blend: 6.125, provider: 'openrouter' }, spot: { input: 0.99321, output: 4.96605, blend: 1.9864 } },
+    cheapest: { source: 'surplus', blend: 1.9864, input: 0.99321, output: 4.96605, spot: true },
+  };
+  const offers = postedOffers(r);
+  assert.deepEqual(offers.map((o) => o.source), ['antseed', 'deepinfra', 'surplus', 'venice', 'openrouter'], 'sorted by posted list price; the venice/openrouter 8 tie keeps venice (the earlier venue)');
+  assert.equal(offers.some((o) => o.spot === true), false, 'no spot ask is a posted candidate');
+  assert.equal(offers[0].source, 'antseed');
+  assert.equal(offers[0].blend, 3.96);
+  const pc = postedCheapest(r);
+  assert.equal(pc.source, 'antseed', 'the posted rank key is AntSeed 3.96, not the Surplus live spot ask 1.9864');
+  assert.equal(pc.spot, false);
+  assert.ok(/POSTED list price/.test(pc.note) && /spot_ask/.test(pc.note), 'the note says the rank key is a posted list price and where the spot ask lives');
+  // the Surplus reference list (lowest provider) is a posted list price and can win
+  const r2 = { slug: 'm2', matched: true, free: false, venice: { input: 5, output: 25, blend: 10 }, surplus: { lowest: { input: 1, output: 2, blend: 1.25, provider: 'openrouter' } } };
+  assert.equal(postedCheapest(r2).source, 'surplus');
+  assert.equal(postedCheapest(r2).blend, 1.25);
+  assert.equal(postedCheapest(r2).spot, false, 'the reference list price is not a spot ask');
+  // a free row and an unpriced row have no posted cheapest, never a 0
+  assert.equal(postedCheapest({ slug: 'f', free: true, venice: { input: 0, output: 0, blend: 0 } }), null);
+  assert.equal(postedCheapest({ slug: 'n', matched: true, free: false, venice: null }), null);
+  assert.equal(postedCheapest(null), null);
+});
+
+test('v25 spotAsk: the live Surplus spot best ask in its own field, null when the row has none', () => {
+  const withSpot = { surplus: { spot: { input: 0.99321, output: 4.96605, blend: 1.9864, best: { input: 0.99321, output: 4.96605 } } } };
+  const a = spotAsk(withSpot);
+  assert.equal(a.source, 'surplus-spot');
+  assert.equal(a.spot, true);
+  assert.equal(a.blend, 1.9864);
+  assert.equal(a.input, 0.99321);
+  assert.ok(/varies per offer/.test(a.note), 'carries the shared spot definition');
+  assert.equal(spotAsk({ surplus: null }), null);
+  assert.equal(spotAsk({ surplus: { spot: null } }), null);
+  assert.equal(spotAsk({ surplus: { spot: { input: null, output: null, blend: null } } }), null, 'no ask is null, never 0');
+  assert.equal(spotAsk(null), null);
+});
+
+test('v25 cheapestList: a live spot ask never moves a model up the list; it rides in spot_ask', () => {
+  const v = parseVenice({ data: [
+    { id: 'expensive-model', type: 'text', model_spec: { name: 'Expensive', pricing: { input: { usd: 4 }, output: { usd: 20 } } } },
+    { id: 'cheap-model', type: 'text', model_spec: { name: 'Cheap', pricing: { input: { usd: 0.5 }, output: { usd: 1 } } } },
+  ] });
+  const mk = parseSurplusMarkets({ markets: [
+    // expensive-model has a huge live spot discount: it would have ranked #1 before v25
+    { model: 'expensive-model', best_trusted_input_per_1m: 2880000, best_trusted_output_per_1m: 14400000, best_input_per_1m: 993210, best_output_per_1m: 4966050, best_live_discount_pct: 50.5, num_sellers: 43, healthy_seller_count: 47 },
+  ] });
+  // cheap-model is matched on OpenRouter at a higher posted price, so it is a priced matched row
+  const or = parseOpenRouter({ data: [{ id: 'x/cheap-model', name: 'Cheap', pricing: { prompt: '0.000001', completion: '0.000002' } }] });
+  const rs = buildRows(v, or, new Map(), { prices: [], markets: mk });
+  const list = cheapestList(rs, 10);
+  assert.equal(list[0].slug, 'cheap-model', 'the cheaper POSTED list price ranks first, not the spot-discounted one');
+  assert.equal(list[0].source, 'venice');
+  assert.equal(list[0].blend, 0.625, 'venice 0.5/1 blends to 0.625 and is the posted rank key');
+  assert.equal(list[0].spot, false);
+  assert.equal(list[0].spot_ask, null, 'a row with no live spot ask carries null, never a made-up ask');
+  const exp = list.find((x) => x.slug === 'expensive-model');
+  assert.equal(exp.source, 'venice', 'ranked on its posted list price (Venice 4/20 blend 8)');
+  assert.equal(exp.blend, 8);
+  assert.equal(exp.spot, false, 'the ranked entry is never flagged spot: it is a posted list price');
+  assert.ok(exp.spot_ask, 'the live spot ask is carried in its own field');
+  assert.equal(exp.spot_ask.source, 'surplus-spot');
+  assert.equal(exp.spot_ask.spot, true);
+  assert.equal(exp.spot_ask.blend, 1.9864);
+  assert.equal(exp.spot_ask.blend < exp.blend, true, 'the spot ask is cheaper than the posted rank key, and still does not move it');
+  assert.ok(exp.cheapest_including_spot && exp.cheapest_including_spot.source === 'surplus-spot', 'the comparison that includes it is still carried');
+  assert.equal(list[1].slug, 'expensive-model', 'order is posted price ascending: cheap 0.625 then expensive 8');
+  assert.equal(list[0].blend <= list[1].blend, true);
+  assert.equal(exp.posted_rank, true);
+  assert.ok(/POSTED list price/.test(exp.cheapest_note));
+  // max_price now caps the POSTED price: the spot-discounted row is not included under a cap it only meets on the spot ask
+  const capped = cheapestList(rs, 10).filter((x) => x.blend <= 2);
+  assert.deepEqual(capped.map((x) => x.slug), ['cheap-model']);
+  assert.equal(list.length, 2);
+});
+
+test('v25 buildRows: every priced row carries posted_cheapest, and it is never the live spot ask', () => {
+  const r = buildRows(
+    parseVenice({ data: [{ id: 'claude-opus-5-6', type: 'text', model_spec: { name: 'Claude Opus 5.6', pricing: { input: { usd: 4 }, output: { usd: 20 } } } }] }),
+    parseOpenRouter({ data: [{ id: 'anthropic/claude-opus-5.6', name: 'Anthropic: Claude Opus 5.6', pricing: { prompt: '0.000004', completion: '0.00002' } }] }),
+    parseAntSeed([{ seller: '0xaaa', seller_name: 'Apex Ant', model: 'claude-opus-5-6', input_usd_per_m: 1.98, output_usd_per_m: 9.9, trusted: true, live: true }]),
+    { prices: parseSurplusPrices({ models: [{ model: 'claude-opus-5.6', displayName: 'Anthropic: Claude Opus 5.6', providers: [{ provider: 'anthropic', pricing: { input: 4, output: 20 } }] }] }),
+      markets: parseSurplusMarkets({ markets: [{ model: 'claude-opus-5.6', best_trusted_input_per_1m: 2880000, best_trusted_output_per_1m: 14400000, best_input_per_1m: 993210, best_output_per_1m: 4966050, best_live_discount_pct: 50.5, num_sellers: 43, seller_count: 47, healthy_seller_count: 47, total_cap: 0, discounted_liquidity_usd: 0, discounted_liquidity_offer_count: 0, uncapped_discounted_offer_count: 47 }] }) },
+  );
+  const opus = r.find((x) => x.slug === 'claude-opus-5-6');
+  assert.equal(opus.cheapest.source, 'antseed');
+  assert.equal(opus.cheapest.blend, 3.96, 'cheapest stays on posted list prices plus the trusted ask');
+  assert.equal(opus.cheapest_including_spot.source, 'surplus-spot', 'the live spot ask is still in the including-spot comparison');
+  assert.equal(opus.posted_cheapest.source, 'antseed', 'posted_cheapest is the posted list price winner');
+  assert.equal(opus.posted_cheapest.blend, 3.96);
+  assert.equal(opus.posted_cheapest.spot, false);
+  // the depth field is published as a raw upstream figure, never under a _usd name
+  assert.equal(opus.surplus.spot.depth.discounted_liquidity_raw, 0);
+  assert.equal(opus.surplus.spot.depth.discounted_liquidity_usd, undefined);
+  assert.ok(/never read as USD/i.test(opus.surplus.spot.depth.note), 'depth.note says the figure is not USD');
 });
 
 console.log(`\n${passed} tests passed${process.exitCode ? ' (with failures)' : ''}`);

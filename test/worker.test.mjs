@@ -448,7 +448,8 @@ await test('the surplus spot ask is a candidate for cheapest and gap, flagged as
   assert.ok(astra.surplus.spot.counts_note, 'counts_note');
   // v18: depth at the best ask — the raw upstream fields, under their own names, with what they are not
   assert.equal(astra.surplus.spot.depth.total_cap, 0);
-  assert.equal(astra.surplus.spot.depth.discounted_liquidity_usd, 300000000);
+  assert.equal(astra.surplus.spot.depth.discounted_liquidity_raw, 300000000);
+  assert.equal(astra.surplus.spot.depth.discounted_liquidity_usd, undefined, 'v25: no _usd name for a figure with no documented unit');
   assert.equal(astra.surplus.spot.depth.discounted_liquidity_offer_count, 2);
   assert.equal(astra.surplus.spot.depth.uncapped_discounted_offer_count, 155);
   assert.ok(/not a fillable quote/i.test(astra.surplus.spot.depth.note));
@@ -514,7 +515,8 @@ await test('v18: cheapest_including_spot names the Surplus live best ask when it
   assert.ok(/counted per provider/i.test(payload.model.surplus.spot.counts_note), 'counts_note says healthy is counted per provider');
   // depth at the best ask: the raw upstream fields under their own names, with what they are not
   assert.equal(payload.model.surplus.spot.depth.total_cap, 0, 'a real 0 from upstream stays 0');
-  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_usd, 21133990124);
+  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_raw, 21133990124);
+  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_usd, undefined, 'v25: discounted_liquidity_usd is gone');
   assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_offer_count, 34);
   assert.equal(payload.model.surplus.spot.depth.uncapped_discounted_offer_count, 157);
   assert.ok(/not a fillable quote/i.test(payload.model.surplus.spot.depth.note), 'depth.note says it is not a fillable quote');

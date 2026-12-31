@@ -25,7 +25,7 @@
 //   GET /api/changes               what changed vs the last stored UTC day snapshot
 //   GET /api/alerts                the same diff as JSON, shaped for alerts
 //   GET /api/movers?n=12           biggest movers since yesterday: largest price change per 1M tokens
-//   GET /api/cheapest?n=20         matched, priced models ranked by cheapest blended price
+//   GET /api/cheapest?n=20         matched, priced models ranked by cheapest POSTED list price (v25)
 //   GET /api/history?slug=<id>     price per source by day, from snapshots
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
@@ -40,7 +40,7 @@
 import {
   URLS, DIEM, BLEND, BLEND_BASIS,
   parseVenice, parseOpenRouter, parseAntSeed, parseDeepInfra, parseSurplusPrices, parseSurplusMarkets, marketsPayloadList, splitSpotRead,
-  buildRows, cheapestList, freeRows, paidRows, modelPriceSummary,
+  buildRows, cheapestList, postedCheapest, spotAsk, POSTED_RANK_NOTE, freeRows, paidRows, modelPriceSummary,
   makeSnapshot, diffSnapshots, historyFor, findRow, parseDiem, normalizeId, compactKey,
   diemWithFallback, mergeSurplusSnapshots, modelPageHtml, atomFeed, llmsTxt, sitemapXml,
   annotateRowFreshness, ageSeconds, formatAge, staleAgeLabel,
@@ -1846,6 +1846,10 @@ async function mcpToolGetModelPrice(args, env, board) {
         // comparison plus the Surplus live spot best ask, source "surplus-spot")
         cheapest: row.cheapest ?? null,
         cheapest_including_spot: row.cheapest_including_spot ?? null,
+        // v25: the cheapest POSTED list price on its own field, and the live Surplus spot ask as its
+        // own object — neither ever the other's stand-in
+        posted_cheapest: row.posted_cheapest ?? postedCheapest(row),
+        spot_ask: spotAsk(row),
         priciest: row.priciest ?? null,
         gap_pct: row.gap_pct ?? null,
         vs_openrouter: row.vs_openrouter ?? null,
@@ -1878,6 +1882,10 @@ async function mcpToolCheapestModels(args, env, board) {
   if (maxPrice !== null && (!Number.isFinite(maxPrice) || maxPrice < 0)) {
     return { err: 'max_price must be a number >= 0 (USD per 1M tokens, blended)' };
   }
+  // v25 (Ignace and Ines's MCP test): the rank key is the cheapest POSTED list price only —
+  // Venice, OpenRouter, AntSeed's cheapest paid listing, DeepInfra's public list and the Surplus
+  // reference price list. The Surplus live spot ask is a per-offer ask, not a list price, so it
+  // rides in its own `spot_ask` field on each model and never moves a model up the list.
   let list = cheapestList(board.rows, 50);
   if (maxPrice !== null) list = list.filter((r) => r.blend !== null && r.blend !== undefined && r.blend <= maxPrice);
   const total = list.length;
@@ -1886,17 +1894,18 @@ async function mcpToolCheapestModels(args, env, board) {
     ok: {
       fetched_at: board.fetched_at,
       blend_basis: BLEND_BASIS,
+      rank_key: 'cheapest_posted_list_price',
       modality,
       n,
       max_price: maxPrice,
       returned: models.length,
       total_matching: total,
       models,
-      // v21: a ranked model carrying `spot: true` is the live Surplus spot best ask (same sentence
-      // as /api/daily-brief `spot_note`)
+      // v21: a `spot: true` anywhere in this payload is the live Surplus spot best ask (same
+      // sentence as /api/daily-brief `spot_note`)
       spot_note: SPOT_NOTE,
       note: models.length
-        ? 'matched, priced models ranked by the cheapest blended price any source offers; free ($0) listings are never ranked; a missing price is null, never 0'
+        ? 'matched, priced models ranked by the cheapest POSTED list price (Venice, OpenRouter, AntSeed, DeepInfra, Surplus reference price list); a live Surplus spot ask is in spot_ask on each model, never the rank key; free ($0) listings are never ranked; a missing price is null, never 0'
         : (board.errors && Object.keys(board.errors).length
           ? 'no priced model matched: at least one source failed to answer on this read (see errors)'
           : 'no priced model matched this filter'),
@@ -2160,7 +2169,17 @@ async function handleApi(req, env, url, boardIn) {
   }
   if (p === '/api/cheapest') {
     const n = Math.max(1, Math.min(50, Number(url.searchParams.get('n')) || 20));
-    return json({ fetched_at, source: SOURCES, blend_basis: BLEND_BASIS, spot_note: SPOT_NOTE, cheapest: cheapestList(board.rows, n) });
+    // v25: ranked by the cheapest POSTED list price; the Surplus live spot ask is in spot_ask on
+    // each entry and is never the rank key (same shape as the MCP cheapest_models models[])
+    return json({
+      fetched_at,
+      source: SOURCES,
+      blend_basis: BLEND_BASIS,
+      rank_key: 'cheapest_posted_list_price',
+      spot_note: SPOT_NOTE,
+      note: POSTED_RANK_NOTE,
+      cheapest: cheapestList(board.rows, n),
+    });
   }
   if (p === '/api/stats') {
     const s = await statsFor(env, board);

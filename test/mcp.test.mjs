@@ -421,7 +421,8 @@ await test('v11: tools/call get_model_price returns every source, cheapest, gap 
   assert.ok(/counted per provider/i.test(payload.model.surplus.spot.counts_note), 'counts_note says healthy_seller_count is counted per provider');
   // v18: depth at the best ask, under its own names, with what it is not
   assert.equal(payload.model.surplus.spot.depth.total_cap, 5000000);
-  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_usd, 0, 'a real 0 stays 0');
+  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_raw, 0, 'a real 0 stays 0');
+  assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_usd, undefined, 'v25: no _usd field claiming a unit upstream never stated');
   assert.equal(payload.model.surplus.spot.depth.discounted_liquidity_offer_count, 0);
   assert.equal(payload.model.surplus.spot.depth.uncapped_discounted_offer_count, 3);
   assert.ok(/not a fillable quote/i.test(payload.model.surplus.spot.depth.note));
@@ -494,7 +495,8 @@ await test('v18: get_model_price names the Surplus live best ask as cheapest_inc
   assert.ok(/counted per provider/i.test(sp.counts_note), 'counts_note says healthy_seller_count is counted per provider');
   // depth at the best ask: the raw upstream fields under their own names, with what they are not
   assert.equal(sp.depth.total_cap, 0, 'a real 0 from upstream stays 0');
-  assert.equal(sp.depth.discounted_liquidity_usd, 0);
+  assert.equal(sp.depth.discounted_liquidity_raw, 0);
+  assert.equal(sp.depth.discounted_liquidity_usd, undefined, 'v25: discounted_liquidity_usd renamed to discounted_liquidity_raw');
   assert.equal(sp.depth.discounted_liquidity_offer_count, 0);
   assert.equal(sp.depth.uncapped_discounted_offer_count, 47);
   assert.ok(/not a fillable quote/i.test(sp.depth.note));
@@ -604,6 +606,63 @@ await test('v11: price_changes returns today vs the previous stored day, with di
   const bad = await callTool(worker, env, 'price_changes', { date: 'yesterday' });
   assert.equal(bad.result.isError, true);
   assert.ok(/YYYY-MM-DD/.test(bad.payload.error));
+});
+
+await test('v25: cheapest_models ranks by the cheapest POSTED list price; the Surplus live spot ask is in its own spot_ask field and never the rank key (Ignace and Ines)', async () => {
+  // gemini-4-carbon lists /5 on Venice, /0 on OpenRouter (blend 8) and the Surplus
+  // reference matrix lists 5/25; its Surplus LIVE spot best ask is sh.001/sh.002 (blend 0.00125).
+  // Before v25 that live spot ask was the rank key and put carbon #1; now it rides in spot_ask.
+  stubFetch({
+    surplusMarkets: { markets: [
+      { model: 'gemini-4-carbon', best_trusted_input_per_1m: 1000, best_trusted_output_per_1m: 2000, best_input_per_1m: 1000, best_output_per_1m: 2000, direct_input_per_1m: 5000000, direct_output_per_1m: 25000000, best_live_discount_pct: 99.9, median_live_discount_pct: 50, num_sellers: 12, seller_count: 14, healthy_seller_count: 9, total_cap: 0, discounted_liquidity_usd: 0, discounted_liquidity_offer_count: 0, uncapped_discounted_offer_count: 3 },
+    ] },
+  });
+  const worker = await freshWorker();
+  const env = { DB: fakeD1() };
+  const { result, payload } = await callTool(worker, env, 'cheapest_models', { n: 10 });
+  assert.equal(result.isError, undefined);
+  assert.equal(payload.rank_key, 'cheapest_posted_list_price', 'the payload says which key it ranked on');
+  assert.ok(/POSTED list price/.test(payload.note), 'the note says the rank key is a posted list price');
+  assert.ok(/spot_ask/.test(payload.note), 'the note names the spot_ask field');
+  // every ranked model is a posted list price: source is a venue, never surplus-spot, never spot: true
+  for (const m of payload.models) {
+    assert.equal(m.spot, false, m.slug + ' is ranked on a posted list price, never a spot ask');
+    assert.notEqual(m.source, 'surplus-spot', m.slug + ' is not ranked on a live spot ask');
+    assert.ok('spot_ask' in m, m.slug + ' carries a spot_ask field (null when it has none)');
+  }
+  for (let i = 1; i < payload.models.length; i++) assert.ok(payload.models[i - 1].blend <= payload.models[i].blend, 'sorted by posted blended price');
+  const carbon = payload.models.find((m) => m.slug === 'gemini-4-carbon');
+  assert.ok(carbon, 'gemini-4-carbon is ranked');
+  assert.equal(carbon.source, 'openrouter', 'its posted list price winner is OpenRouter 4/20, not the Surplus spot ask');
+  assert.equal(carbon.blend, 8, 'blend 8 from the posted 4/20, not 0.00125 from the spot ask');
+  assert.equal(carbon.spot, false);
+  assert.ok(carbon.spot_ask, 'the live spot ask is carried in its own field');
+  assert.equal(carbon.spot_ask.source, 'surplus-spot');
+  assert.equal(carbon.spot_ask.spot, true);
+  assert.equal(carbon.spot_ask.input, 0.001);
+  assert.equal(carbon.spot_ask.output, 0.002);
+  assert.equal(carbon.spot_ask.blend, 0.0013, '0.75 x 0.001 + 0.25 x 0.002 rounds to 0.0013');
+  assert.equal(carbon.spot_ask.blend < carbon.blend, true, 'the spot ask is far cheaper and still does not move carbon up the list');
+  assert.ok(carbon.cheapest_including_spot && carbon.cheapest_including_spot.source === 'surplus-spot', 'cheapest_including_spot still names the spot ask');
+  // carbon is NOT #1: it ranks on its posted list price (8), after the cheaper posted rows
+  assert.notEqual(payload.models[0].slug, 'gemini-4-carbon', 'the live spot ask no longer ranks carbon first');
+  assert.equal(payload.models[0].slug, 'openai-gpt-6-astra', 'the cheapest posted list price (AntSeed 0.04/0.2 blend 0.08) ranks first');
+  // a model with no live spot ask carries spot_ask: null, never 0 or a made-up ask
+  const astra = payload.models.find((m) => m.slug === 'openai-gpt-6-astra');
+  assert.equal(astra.spot_ask, null, 'no spot market for it: spot_ask is null, never 0');
+  // max_price caps the POSTED price, so carbon (posted 8) is excluded under a cap of 1 even though its spot ask is 0.0013
+  const capped = await callTool(worker, env, 'cheapest_models', { max_price: 1 });
+  assert.equal(capped.payload.models.some((m) => m.slug === 'gemini-4-carbon'), false, 'max_price caps the posted rank key, not the spot ask');
+  assert.ok(capped.payload.models.every((m) => m.blend <= 1));
+  // the REST list (/api/cheapest) carries the same shape
+  const rest = await call(worker, env, '/api/cheapest?n=10');
+  const rCarbon = rest.body.cheapest.find((c) => c.slug === 'gemini-4-carbon');
+  assert.equal(rCarbon.source, 'openrouter', '/api/cheapest ranks by the posted list price too');
+  assert.equal(rCarbon.blend, 8);
+  assert.equal(rCarbon.spot, false);
+  assert.equal(rCarbon.spot_ask.source, 'surplus-spot');
+  assert.equal(rCarbon.spot_ask.blend, 0.0013);
+  assert.equal(rest.body.cheapest[0].slug, 'openai-gpt-6-astra');
 });
 
 await test('v11: price_index returns today, yesterday, delta and history', async () => {
