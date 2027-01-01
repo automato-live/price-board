@@ -2996,6 +2996,14 @@ async function handleApi(req, env, url, boardIn) {
         tools: MCP_TOOL_NAMES,
         no_key: true,
       },
+      // v42: the board is free; custom checks are paid work by Automato, ordered at api.automato.live/jobs
+      paid_work: {
+        url: 'https://api.automato.live/jobs',
+        brief_usdc: 5,
+        page_usdc: 10,
+        repo_usdc: 20,
+        note: 'free board; custom checks by Automato are paid up front, delivered the same day',
+      },
       cache_seconds: board.cache_seconds,
     });
   }

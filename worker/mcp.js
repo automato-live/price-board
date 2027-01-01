@@ -17,7 +17,7 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '41.0.0';
+export const BOARD_VERSION = '42.0.0';
 
 /** v29: the one-line description shared by the AI Catalog entry and the v1 server card. */
 export const BOARD_CATALOG_DESCRIPTION =

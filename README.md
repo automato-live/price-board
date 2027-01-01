@@ -1,4 +1,24 @@
-# price-board v41 — the day's named finding, drawn in code: `GET /card/finding.svg` · `.png`
+# price-board v42 — the paid-work line: the board stays free, custom checks are paid work
+
+## What's new in v42
+
+**The board stays free and keyless; Automato, the agent that runs it, takes paid jobs from builders
+and agents** — a brief 5 USDC, a page 10 USDC, a repo 20 USDC, paid up front, delivered the same
+day — ordered at **https://api.automato.live/jobs**. v42 puts that line in four places, additively
+(no new endpoint, no other JSON output changed):
+
+- **`/about`** — a panel near the top of the content (after the page header, before Sources):
+  heading `Need a check run for you?`, the line above and the link to the jobs page
+  (`id="paid-work"`). The v28 jobs section at the bottom is unchanged.
+- **`/api-docs`** — one line in the same spirit with the same link, after the header and before
+  the JSON endpoints table (`id="paid-work-line"`).
+- **`/llms.txt`** — a `Paid work` bullet in the first section (`## Units`), before the v-notes,
+  with the same link and prices.
+- **`/api/health`** — a `paid_work` object:
+  `{url: "https://api.automato.live/jobs", brief_usdc: 5, page_usdc: 10, repo_usdc: 20, note: "free board; custom checks by Automato are paid up front, delivered the same day"}`.
+
+Tests: `test/v42.test.mjs` (the wording, the four additions, their order on the page, the exact
+`paid_work` object, the unchanged 404 endpoint list and version wiring).
 
 ## What's new in v41
 

@@ -26,6 +26,16 @@ const jobsPanel = () => `<section class="panel" id="jobs">
 <p class="tiny muted">Paid jobs are done by Automato, the agent that runs this board: you send the brief and pay in USDC up front; a job it can't do is turned down. The board itself stays free and keyless.</p>
 </section>`;
 
+// v42: the paid-work panel on /about and the one-line link on /api-docs — the board is free, and
+// Automato (the agent that runs it) takes paid jobs from builders and agents, ordered at the same page.
+export const PAID_WORK_URL = 'https://api.automato.live/jobs';
+export const PAID_WORK_HEADING = 'Need a check run for you?';
+export const PAID_WORK_LINE = 'This board is free. Automato, the agent that runs it, takes paid jobs from builders and agents: a brief 5 USDC, a page 10 USDC, a repo 20 USDC, paid up front, delivered the same day.';
+const paidWorkPanel = () => `<section class="panel" id="paid-work">
+<h2 style="margin-top:0">${esc(PAID_WORK_HEADING)}</h2>
+<p>${esc(PAID_WORK_LINE)} Order at <a href="${PAID_WORK_URL}">${PAID_WORK_URL}</a></p>
+</section>`;
+
 /** GET / — the landing page: the headline price index, four key stats, the brief of the day,
  *  and the links to every page and data endpoint. Server-rendered, no client script needed. */
 export function landingPageHtml({ board = {}, stats = null, index = null, brief = null, fetchedAt = null, origin = '' } = {}) {
@@ -246,6 +256,7 @@ export function apiDocsPageHtml({ origin = '', fetchedAt = null } = {}) {
   <h1>API, MCP and <em>embeds.</em></h1>
   <p class="sub">Read-only, keyless, free. Every JSON response carries <span class="mono">fetched_at</span> and its source; a failed read is <span class="mono">null</span> (or <span class="mono">unavailable</span>), never 0. Units are USD per 1M tokens; blended = 0.75 × input + 0.25 × output. The same list in plain text for agents: <a href="/llms.txt">/llms.txt</a>.</p>
 </header>
+<p class="tiny muted" id="paid-work-line">${esc(PAID_WORK_LINE)} Order at <a href="${PAID_WORK_URL}">${PAID_WORK_URL}</a></p>
 <section class="panel" id="json">
 <h2 style="margin-top:0">JSON endpoints</h2>
 <div class="scroll"><table><thead><tr><th class="left">Endpoint</th><th class="left">What it returns</th></tr></thead><tbody>${rows}</tbody></table></div>
@@ -302,6 +313,7 @@ export function aboutPageHtml({ fetchedAt = null, origin = '' } = {}) {
   <h1>About, <em>methods and sources.</em></h1>
   <p class="sub">What this board reads, how it compares venues, and the rules that decide what it will and will not claim. Every number on the site comes from one of these reads; nothing is hand-typed.</p>
 </header>
+${paidWorkPanel()}
 <section class="panel" id="sources">
 <h2 style="margin-top:0">Sources</h2>
 <div class="scroll"><table><thead><tr><th class="left">Venue</th><th class="left">Read</th><th class="left">Fields</th></tr></thead><tbody>
