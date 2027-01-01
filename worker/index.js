@@ -1843,10 +1843,206 @@ async function readSnapshotsStrict(env, limit = 60) {
   }
 }
 
+// ── v50: the failure guard for the two stored-snapshot read routes ────────────────────────────
+// GET /api/finding and GET /api/daily-brief are computed ONLY from the stored day snapshots in D1,
+// so the one read they depend on is D1 itself (neither route fetches an upstream price list).
+// v50 bounds every D1 read on those two routes to GUARD_READ_TIMEOUT_MS (~4s) and wraps each
+// handler body in try/catch, so neither route can ever 500 or hang:
+//   - a read that REJECTS keeps the route's existing honest 503 (no snapshot stored / snapshots
+//     unreadable), unless a healthy payload was cached in D1 — then that copy is served stale;
+//   - a read that HANGS past the bound, or a handler that throws, is answered from the last healthy
+//     payload cached in D1 (stale:true with its ORIGINAL read_at), else with HTTP 200
+//     { ok:false, unavailable:true, error:'<short class>', read_at:null, source, day, baseline_day }.
+// `error` is one of GUARD_ERROR_CLASSES — never raw upstream text, never a message body, never a
+// stack. Healthy responses are unchanged in shape.
+export const GUARD_READ_TIMEOUT_MS = 4000;
+export const GUARD_ROUTE_BUDGET_MS = 5000;
+export const GUARD_CACHE_WRITE_MS = 600;
+export const GUARD_HEALTHY_CACHE_MS = 300000;
+export const GUARD_SOURCE = 'D1 table snapshots';
+export const GUARD_ERROR_CLASSES = ['timeout', 'd1_read_failed', 'upstream_failed', 'bad_payload', 'unavailable'];
+
+/** v50: a short error CLASS only — never a raw upstream message, never a stack, never a host. */
+export function guardErrorClass(e) {
+  if (e && typeof e === 'object' && typeof e.errorClass === 'string' && GUARD_ERROR_CLASSES.includes(e.errorClass)) return e.errorClass;
+  const s = `${e?.name ?? ''} ${e?.message ?? (typeof e === 'string' ? e : '')}`;
+  if (/timeout|timed out|abort/i.test(s)) return 'timeout';
+  if (/(^|[^a-z0-9])d1([^a-z0-9]|$)|sqlite|\bSQL\b|prepare|database|storage/i.test(s)) return 'd1_read_failed';
+  if (/JSON|parse|unexpected token|bad payload/i.test(s)) return 'bad_payload';
+  if (/fetch|network|\bHTTP\b|socket|upstream/i.test(s)) return 'upstream_failed';
+  return 'unavailable';
+}
+
+/** v50: settle at most `ms` after `p`; resolves { ok:true, value } | { ok:false, timedOut:true,
+ *  error:'timeout', label } | { ok:false, timedOut:false, error:<class>, label }. Never rejects and
+ *  never hangs: the timer always settles it, even if the promise never does. */
+export function withTimeout(p, ms = GUARD_READ_TIMEOUT_MS, label = 'read') {
+  return new Promise((resolve) => {
+    let done = false;
+    let timer = null;
+    const n = Number(ms);
+    const limit = Math.max(1, Number.isFinite(n) ? n : GUARD_READ_TIMEOUT_MS);
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      if (timer !== null) { try { clearTimeout(timer); } catch { /* no timer */ } }
+      resolve(v);
+    };
+    try { timer = setTimeout(() => finish({ ok: false, timedOut: true, error: 'timeout', label }), limit); } catch { finish({ ok: false, timedOut: true, error: 'timeout', label }); }
+    try {
+      Promise.resolve(p).then(
+        (value) => finish({ ok: true, timedOut: false, value }),
+        (err) => finish({ ok: false, timedOut: false, error: guardErrorClass(err), label }),
+      );
+    } catch (err) {
+      finish({ ok: false, timedOut: false, error: guardErrorClass(err), label });
+    }
+  });
+}
+
+/** v50: thrown by a bounded read that HUNG (its promise never settled inside the bound), so a
+ *  route guard can tell a hang (guard failure: cached copy or 200 ok:false) from a D1 rejection
+ *  (which the two routes already answer with their own honest 503 body). */
+export class RouteGuardError extends Error {
+  constructor(errorClass = 'unavailable', label = 'read') {
+    super(`${label} ${GUARD_ERROR_CLASSES.includes(errorClass) ? errorClass : 'unavailable'}`);
+    this.name = 'RouteGuardError';
+    this.errorClass = GUARD_ERROR_CLASSES.includes(errorClass) ? errorClass : 'unavailable';
+    this.label = label;
+  }
+}
+
+/** v50: readSnapshotsStrict, bounded at GUARD_READ_TIMEOUT_MS. Returns the same value (the stored
+ *  snapshots, [] or null) when the read settles in time; a read still hanging at the bound throws a
+ *  RouteGuardError('timeout') instead of hanging the request. */
+async function readSnapshotsStrictBounded(env, limit = 60) {
+  const r = await withTimeout(readSnapshotsStrict(env, limit), GUARD_READ_TIMEOUT_MS, 'snapshots');
+  if (r.ok) return r.value;
+  throw new RouteGuardError(r.error ?? 'unavailable', 'snapshots');
+}
+
+/** v50: the budget left for the next read of one guarded route (the cached-copy read after a
+ *  failure), so the whole handler stays inside GUARD_ROUTE_BUDGET_MS. */
+function guardBudget(started) {
+  const elapsed = Date.now() - (Number.isFinite(started) ? started : Date.now());
+  return Math.min(GUARD_READ_TIMEOUT_MS, Math.max(250, GUARD_ROUTE_BUDGET_MS - elapsed));
+}
+
+// v50: the last healthy payload of each guarded route, in D1 table route_payload_cache, so a failed
+// read can serve that copy stale (stale:true, its original read_at) instead of nothing. One row per
+// (route, key); the write happens on a healthy 200 at most once per GUARD_HEALTHY_CACHE_MS per
+// isolate and is bounded at GUARD_CACHE_WRITE_MS, so it never delays a response and never fails one.
+const GUARD_CACHE_DDL = 'CREATE TABLE IF NOT EXISTS route_payload_cache (route TEXT NOT NULL, key TEXT NOT NULL, read_at TEXT NOT NULL, cached_at INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (route, key))';
+const guardCacheReady = new WeakSet();
+const guardCacheWrote = new WeakMap();
+
+async function ensureGuardCache(env) {
+  try {
+    if (!env?.DB) return false;
+    if (guardCacheReady.has(env)) return true;
+    await env.DB.prepare(GUARD_CACHE_DDL).run();
+    guardCacheReady.add(env);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** v50: insert or replace one cached payload, bounded and silent; true when it was written. */
+async function rememberGuardedPayload(env, route, key, readAt, body) {
+  if (!body || typeof body !== 'object') return false;
+  const stamp = Date.now();
+  let m = guardCacheWrote.get(env);
+  if (!m) { m = new Map(); guardCacheWrote.set(env, m); }
+  const memoKey = `${route}|${key}`;
+  if (m.has(memoKey) && stamp - m.get(memoKey) < GUARD_HEALTHY_CACHE_MS) return true;
+  m.set(memoKey, stamp);
+  let text = null;
+  try { text = JSON.stringify(body); } catch { return false; }
+  if (typeof text !== 'string' || text.length > 200000) return false;
+  try {
+    const r = await withTimeout((async () => {
+      if (!(await ensureGuardCache(env))) return false;
+      await env.DB.prepare('INSERT OR REPLACE INTO route_payload_cache (route, key, read_at, cached_at, payload) VALUES (?, ?, ?, ?, ?)')
+        .bind(route, key, String(readAt ?? nowIso()), stamp, text).run();
+      return true;
+    })(), GUARD_CACHE_WRITE_MS, 'cache_write');
+    return r.ok && r.value === true;
+  } catch {
+    return false;
+  }
+}
+
+/** v50: the cached payload for one route+key, or null. Bounded by `ms`; never throws. */
+async function readGuardedPayload(env, route, key, ms = GUARD_READ_TIMEOUT_MS) {
+  try {
+    const r = await withTimeout((async () => {
+      if (!(await ensureGuardCache(env))) return null;
+      const row = await env.DB.prepare('SELECT read_at, payload FROM route_payload_cache WHERE route = ? AND key = ?').bind(route, key).first();
+      if (!row || typeof row.payload !== 'string') return null;
+      let body = null;
+      try { body = JSON.parse(row.payload); } catch { return null; }
+      if (!body || typeof body !== 'object') return null;
+      return { read_at: typeof row.read_at === 'string' ? row.read_at : null, body };
+    })(), ms, 'cache_read');
+    return r.ok ? r.value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** v50: the cached healthy payload served STALE: the cached copy plus stale:true and its ORIGINAL
+ *  read_at (the time the cached snapshot was read, never now), so a reader can tell its age. */
+async function guardedStalePayload(env, route, key, started) {
+  try {
+    const hit = await readGuardedPayload(env, route, key, guardBudget(started));
+    if (!hit) return null;
+    // a finding already carries its own read_at (the stored snapshot's read time): that IS the
+    // original read_at of the cached copy, so the stale body's read_at never moves. A brief has
+    // no read_at, so it takes the read time the cached row was written with, else its fetched_at.
+    const readAt = (typeof hit.body.read_at === 'string' ? hit.body.read_at : null)
+      ?? hit.read_at ?? (typeof hit.body.fetched_at === 'string' ? hit.body.fetched_at : null);
+    return { ...hit.body, stale: true, read_at: readAt };
+  } catch {
+    return null; // the stale copy is a fallback: it can never fail the route
+  }
+}
+
+/** v50: the cache key of a /api/finding read — the pin it asked for, so a stale copy is only ever
+ *  served for the SAME day / snapshot / read_at that was asked for (never another day's numbers). */
+export function findingCacheKey({ day = null, snapshot = null, read_at = null } = {}) {
+  const clean = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  const d = clean(day);
+  const s = clean(snapshot);
+  const ra = clean(read_at);
+  if (ra) return `read_at=${ra}${d ? `&day=${d}` : ''}${s ? `&snapshot=${s}` : ''}`;
+  if (d) return `day=${d}`;
+  if (s) return `snapshot=${s}`;
+  return 'latest';
+}
+
+/** v50: the guarded-failure body of /api/finding and /api/daily-brief: HTTP 200, ok:false,
+ *  unavailable:true, a SHORT error class only, read_at null (nothing was read), the source that
+ *  failed, the day asked for and the baseline day (null when no snapshot could be read). */
+export function guardedUnavailableBody({ error = 'unavailable', day = null, baseline_day = null, source = GUARD_SOURCE } = {}) {
+  const cls = GUARD_ERROR_CLASSES.includes(String(error)) ? String(error) : guardErrorClass(error);
+  return {
+    ok: false,
+    unavailable: true,
+    error: cls,
+    read_at: null,
+    source,
+    day: typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null,
+    baseline_day: typeof baseline_day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(baseline_day) ? baseline_day : null,
+  };
+}
+
 /** The two snapshots the brief compares: the latest stored day and the stored day before it.
  *  { ok:true, cur, prev } or { ok:false, reason, cur?, prev? } — never a pair of zeros. */
 async function briefPair(env) {
-  const snaps = await readSnapshotsStrict(env, 60);
+  // v50: bounded at GUARD_READ_TIMEOUT_MS; a read that hangs throws RouteGuardError('timeout'),
+  // which the /api/daily-brief guard turns into a cached stale brief or 200 ok:false — never a hang.
+  const snaps = await readSnapshotsStrictBounded(env, 60);
   if (snaps === null) return { ok: false, reason: 'the stored snapshots could not be read from D1' };
   if (snaps.length === 0) return { ok: false, reason: 'no snapshot is stored yet: the brief needs two stored UTC days to compare' };
   const cur = snaps[snaps.length - 1];
@@ -1950,6 +2146,42 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
     briefMem.set(env, { at: now, key, data: body });
   }
   return { status: computed.unavailable ? 503 : 200, body };
+}
+
+/** v50: GET /api/daily-brief, guarded end to end. Every D1 read inside briefFor is bounded at
+ *  GUARD_READ_TIMEOUT_MS and the whole handler at GUARD_ROUTE_BUDGET_MS, so the route can never
+ *  hang or 500. The three outcomes:
+ *   - healthy: the brief, byte-identical in shape (cache-control max-age=BRIEF_CACHE_SECONDS);
+ *   - a brief that is honestly unavailable (one stored day, snapshots unreadable) or a hang / throw:
+ *     the last healthy brief cached in D1 is served STALE (stale:true, its ORIGINAL read_at), else
+ *     the honest 503 body the route already had, else HTTP 200 { ok:false, unavailable:true,
+ *     error:'<short class>', read_at:null, source, day, baseline_day }. */
+async function dailyBriefResponse(env, url) {
+  const started = Date.now();
+  const fresh = url.searchParams.get('fresh') === '1';
+  const origin = url.origin;
+  let failure = 'unavailable';
+  let handled = null;
+  try {
+    const r = await withTimeout(briefFor(env, { fresh, origin }), guardBudget(started), 'daily_brief');
+    if (r.ok) {
+      const out = r.value;
+      if (out.status === 200) {
+        await rememberGuardedPayload(env, 'daily_brief', 'latest', out.body?.fetched_at ?? nowIso(), out.body);
+        return json(out.body, 200, { 'cache-control': `public, max-age=${BRIEF_CACHE_SECONDS}` });
+      }
+      handled = out;
+      failure = guardErrorClass(out.body?.error);
+    } else {
+      failure = r.error ?? 'unavailable';
+    }
+  } catch (e) {
+    failure = guardErrorClass(e);
+  }
+  const stale = await guardedStalePayload(env, 'daily_brief', 'latest', started);
+  if (stale) return json(stale, 200, { 'cache-control': 'no-store' });
+  if (handled) return json(handled.body, handled.status ?? 503, { 'cache-control': 'no-store' });
+  return json(guardedUnavailableBody({ error: failure }), 200, { 'cache-control': 'no-store' });
 }
 
 /** Flat alert list from a diff: one item per change, each with its /m/<slug> link. */
@@ -2418,7 +2650,9 @@ async function findingPayload(env, { day = null, snapshot = null, read_at = null
   // /card/finding.svg|png. Never a fresh read; a pin that is not stored is 404 with `available`.
   const pin = parseFindingPin({ day, snapshot, read_at });
   if (pin.err) return { error: pin.err, status: 400, extra: { hint: 'day or snapshot must be a UTC day as YYYY-MM-DD, e.g. ?day=2026-12-31', ...(pin.extra ?? {}) } };
-  const snaps = await readSnapshotsStrict(env, 60);
+  // v50: bounded at GUARD_READ_TIMEOUT_MS; a read that hangs throws RouteGuardError('timeout'),
+  // which the /api/finding guard turns into a cached stale finding or 200 ok:false — never a hang.
+  const snaps = await readSnapshotsStrictBounded(env, 60);
   if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
   let dayResolved = pin.day;
   if (pin.read_at) {
@@ -2460,18 +2694,53 @@ async function mcpToolDailyFinding(args, env, board) {
  *  catch-all: no board read, no upstream source fetch and no snapshot write, so the answer can
  *  only be what the stored day snapshots already recorded (the same numbers a checker reads). */
 async function findingResponse(env, url) {
+  // v50: guarded end to end. Every D1 read inside is bounded at GUARD_READ_TIMEOUT_MS, the whole
+  // handler at GUARD_ROUTE_BUDGET_MS, and nothing here can throw out of the route: a hang or a
+  // throw is answered from the last healthy finding cached in D1 (stale:true, original read_at) or
+  // with HTTP 200 { ok:false, unavailable:true, error:'<short class>', ... }, never a 500 or a hang.
+  // The healthy body is unchanged: { fetched_at, ...finding }.
+  const started = Date.now();
   const fetched_at = nowIso();
-  const out = await findingPayload(env, {
-    day: url.searchParams.get('day'),
-    snapshot: url.searchParams.get('snapshot'),
-    read_at: url.searchParams.get('read_at'),
-    origin: url.origin,
-    generatedAt: fetched_at,
-  });
-  if (out.error) {
-    return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+  const day = url.searchParams.get('day');
+  const snapshot = url.searchParams.get('snapshot');
+  const read_at = url.searchParams.get('read_at');
+  const origin = url.origin;
+  const cacheKey = findingCacheKey({ day, snapshot, read_at });
+  const askedDay = /^\d{4}-\d{2}-\d{2}$/.test(String(day ?? snapshot ?? '')) ? String(day ?? snapshot) : null;
+  let failure = 'unavailable';
+  let handled = null;
+  try {
+    const r = await withTimeout(
+      findingPayload(env, { day, snapshot, read_at, origin, generatedAt: fetched_at }),
+      guardBudget(started), 'finding',
+    );
+    if (r.ok) {
+      const out = r.value;
+      if (!out.error) {
+        const body = { fetched_at, ...out.finding };
+        // remember the healthy answer (bounded, at most one write per 5 min per isolate)
+        await rememberGuardedPayload(env, 'finding', cacheKey, fetched_at, body);
+        return json(body, 200, { 'cache-control': 'public, max-age=300' });
+      }
+      const status = out.status ?? 503;
+      if (status !== 503) {
+        // a malformed pin (400) or a pin that is not stored (404): a client error, never a stale copy
+        return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, status, { 'cache-control': 'no-store' });
+      }
+      // the stored snapshots could not be read (the route's existing honest 503): a cached healthy
+      // finding for the SAME pin is served stale before that 503 is returned
+      handled = out;
+      failure = guardErrorClass(out.error);
+    } else {
+      failure = r.error ?? 'unavailable';
+    }
+  } catch (e) {
+    failure = guardErrorClass(e);
   }
-  return json({ fetched_at, ...out.finding }, 200, { 'cache-control': 'public, max-age=300' });
+  const stale = await guardedStalePayload(env, 'finding', cacheKey, started);
+  if (stale) return json(stale, 200, { 'cache-control': 'no-store' });
+  if (handled) return json({ error: handled.error, fetched_at, unavailable: true, ...(handled.extra ?? {}) }, 503, { 'cache-control': 'no-store' });
+  return json(guardedUnavailableBody({ error: failure, day: askedDay }), 200, { 'cache-control': 'no-store' });
 }
 
 // ── v38: the price history behind the daily finding (GET /api/history?model=&days=, /history, MCP
@@ -4346,9 +4615,7 @@ async function routeRequest(request, env, ctx) {
       // computed only from the stored snapshots in D1 and never reads a live price list, so it can
       // never claim a move that was not stored (and it answers in one D1 read, with no upstream fetch).
       if (p === '/api/daily-brief' || p === '/api/daily-brief/') {
-        const out = await briefFor(env, { fresh: url.searchParams.get('fresh') === '1', origin: url.origin });
-        if (out.status !== 200) return json(out.body, out.status, { 'cache-control': 'no-store' });
-        return json(out.body, 200, { 'cache-control': `public, max-age=${BRIEF_CACHE_SECONDS}` });
+        return await dailyBriefResponse(env, url);
       }
       // v32: the pinned snapshot read — GET /api/prices?snapshot=<day> or ?read_at=<ISO> serves the
       // STORED day snapshot the venue leaderboard ranked (same numbers, one read_at), with NO live

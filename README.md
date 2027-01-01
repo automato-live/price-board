@@ -1,4 +1,39 @@
-# price-board v49 — a cheapest-venue claim never rests on a stale (carried) venue price silently
+# price-board v50 — the two stored-snapshot read routes can never 500 or hang
+
+## What's new in v50 (on top of v49)
+
+`GET /api/finding` and `GET /api/daily-brief` are computed only from the stored day snapshots in
+D1, so D1 is the one read they depend on. v50 guards both end to end (all additive to the healthy
+payloads; the v39 both-days rule, v45 `venues_lost`, v48 read metadata and v49 `pick_venue_stale`
+are untouched):
+
+- **`withTimeout(promise, ms, label)`** — settles at most `ms` after a promise, never rejects and
+  never hangs: `{ok:true, value}` | `{ok:false, timedOut:true, error:'timeout', label}` |
+  `{ok:false, error:<class>, label}`. Every D1 read on the two routes goes through it
+  (`GUARD_READ_TIMEOUT_MS = 4000`), and each handler is bounded as a whole
+  (`GUARD_ROUTE_BUDGET_MS = 5000`).
+- **`guardErrorClass(e)`** — a short error class only: `timeout`, `d1_read_failed`,
+  `upstream_failed`, `bad_payload`, `unavailable`. Raw upstream text, hosts, tokens and stack
+  traces never reach a response.
+- **On a hung read or a thrown handler** both routes answer **HTTP 200**
+  `{ok:false, unavailable:true, error:'<class>', read_at:null, source:'D1 table snapshots', day, baseline_day}`
+  (`day` is the UTC day that was asked for on `/api/finding`, else null; `baseline_day` is null
+  because no snapshot was read). Never a 500, never a hang.
+- **A cached stale copy** — each healthy payload is remembered in D1 table `route_payload_cache`
+  (one row per route + pin, at most one write per 5 minutes per isolate, bounded at 600 ms and
+  silent on failure; keyed by the pin, so a stale copy is only ever served for the SAME
+  day/snapshot/read_at that was asked for). When a later read fails, that copy is served with
+  `stale:true` and its **original** `read_at` (`cache-control: no-store`).
+- **The existing honest 503s stay**: a stored-snapshot read that rejects (no snapshot stored, one
+  stored day, snapshots unreadable) keeps its curated `503 {error, unavailable:true}` body when
+  nothing is cached; a malformed pin is still 400 and a pin that is not stored is still 404.
+- **Healthy responses are unchanged in shape**: `/api/finding` is still exactly
+  `{fetched_at, ...finding}` and `/api/daily-brief` its usual brief — no `ok`, `stale` or
+  `read_at` added.
+- Version, `/api-docs`, `llms.txt`, the MCP server note and `registry/server.json` move to
+  **50.0.0**; `test/v50.test.mjs` covers the timeout helper, the `ok:false` shape, the
+  never-raw-error rule, the stale cache and that healthy output is unchanged. No new endpoints, no
+  new pages.
 
 ## What's new in v49 (on top of v48)
 
