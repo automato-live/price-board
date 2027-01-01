@@ -609,7 +609,8 @@ await test('MCP: tools/list lists venue_spread (11 tools) with pair, pairs, basi
   assert.deepEqual(tool.inputSchema.properties.scope.enum, ['posted_list', 'with_asks']);
   assert.ok(/ask_included/.test(tool.description) && /both-days rule/.test(tool.description), 'the description names ask_included and the both-days rule');
   const before = calls.length;
-  const call = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'venue_spread', arguments: { pair: 'venice:openrouter', basis: 'input' } } });
+  // v41: pinned to the fixture's stored day so the answer does not depend on today's date
+  const call = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'venue_spread', arguments: { pair: 'venice:openrouter', basis: 'input', snapshot: '2026-12-31' } } });
   assert.equal(call.json.result.isError, undefined);
   const p = JSON.parse(call.json.result.content[0].text);
   assert.equal(p.params.basis, 'input');
@@ -632,10 +633,10 @@ await test('MCP: tools/list lists venue_spread (11 tools) with pair, pairs, basi
 });
 
 // ── 16. docs wiring ──
-await test('docs wiring: version 40.0.0 in package.json / BOARD_VERSION / the server card; nav, /api-docs, /llms.txt, /sitemap.xml, /mcp and the 404 endpoint list name /api/spread, /spread, venue_spread and the card', async () => {
-  assert.equal(PKG.version, '40.0.0');
-  assert.equal(BOARD_VERSION, '40.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '40.0.0');
+await test('docs wiring: version 41.0.0 in package.json / BOARD_VERSION / the server card; nav, /api-docs, /llms.txt, /sitemap.xml, /mcp and the 404 endpoint list name /api/spread, /spread, venue_spread and the card', async () => {
+  assert.equal(PKG.version, '41.0.0');
+  assert.equal(BOARD_VERSION, '41.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '41.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'venue_spread'));
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, env);
   assert.equal(docs.status, 200);

@@ -1,4 +1,49 @@
-# price-board v40 — the venue spread: which of two venues costs less, model by model, from the stored snapshots
+# price-board v41 — the day's named finding, drawn in code: `GET /card/finding.svg` · `.png`
+
+## What's new in v41
+
+**`GET /card/finding.svg` and `GET /card/finding.png`** render the day's named finding — the same
+stored-snapshot payload `GET /api/finding` serves (v33/v36/v39) — as a 1200 × 630 picture, with no
+image model and no fresh read:
+
+- the picked **model name** as the title;
+- **all five venues** in board order, each with its input / output **USD per 1M tokens**, a bar on
+  the input price and the input price bold on the right; **AntSeed is labelled `ask`** (one seller's
+  ask, never a posted list price); a venue that does not list the model says `not listed`, never $0;
+- the **cheapest posted list** (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded) is the
+  claim band at the top and its row is highlighted and tagged `cheapest`;
+- the **change line**: the venue that moved, `input $from -> $to (+/-pct%)` (and the output side
+  when it moved too), `vs <baseline stored day>`; without a move it says so, never a fabricated one;
+- the board URL **app-runway.automato.workers.dev** in the footer, with the stored snapshot day and
+  the ask note.
+
+**Pinning** — `?snapshot=YYYY-MM-DD` or `?read_at=<ISO>` (or `?day=`, the `/api/finding` name) pin a
+stored snapshot with the same stored-snapshot logic as `/api/prices` and `/api/finding`: a pin that
+is not stored is **404** with `available`, a malformed pin is **400**, no stored snapshot at all is
+**503** — never a card of zeros. `GET /api/finding` itself now takes `?snapshot=` and `?read_at=`
+too, and carries the card as **`card_url`** / **`card_svg_url`** pinned to the snapshot day and
+read time the payload describes (so the card can never draw a later day than the JSON).
+
+**A day with no pick** (v39's `pick: null`) draws its reasons and the picking rule — an honest
+no-finding card, never a fake change.
+
+**Where it is** — the `/finding` page embeds the card (`<img src="/card/finding.png?snapshot=…">`)
+and links both formats; the MCP tool `daily_finding` accepts `snapshot` and `read_at` alongside
+`day` and returns `card_url` / `card_svg_url`; `/api-docs`, `/llms.txt`, `/cards` and the `/mcp`
+tool description name it. The drawing reuses the same draw-list → SVG / 5x7 bitmap-font PNG
+pipeline as `/card/model/<slug>.png` (`findingCardDrawList`, `findingCardSvg`, `findingCardPng`,
+`findingCardChange`, `findingCardFooter` in `worker/cards.js`), so the SVG and the PNG are the same
+card and every number is exact. Tests: `test/v41.test.mjs`.
+
+
+### Files (v41)
+
+- `worker/cards.js`: `findingCardDrawList`, `findingCardSvg`, `findingCardPng`, `findingCardChange`, `findingCardFooter`, `FINDING_CARD_NOTE`, `FINDING_CARD_RULE`; `/cards` note.
+- `worker/finding.js`: `parseFindingPin` (`day` / `snapshot` / `read_at`), `dailyFinding` takes `pin` and returns `card_url` / `card_svg_url` pinned to the snapshot day + read time; the `/finding` page embeds the card.
+- `worker/index.js`: `GET /card/finding.svg|png`, `findingPayload` resolves `snapshot` / `read_at`, `/api/finding`, `/finding` and MCP `daily_finding` pass them through; 404 endpoint list.
+- `worker/mcp.js`: `daily_finding` gains `snapshot` / `read_at` and names `card_url`; `BOARD_VERSION` 41.0.0.
+- `worker/lib.js` (llms.txt), `worker/site-pages.js` (/api-docs), `README.md`: the card, the pinning and the fields.
+- `test/v41.test.mjs`: the pure change line, the draw list (five venues, ask label, cheapest highlight, not listed, no-pick card), SVG and PNG output, the routes (pin, 400/404/503), the payload `card_url`, the /finding embed, MCP, docs wiring.
 
 ## What's new in v40
 

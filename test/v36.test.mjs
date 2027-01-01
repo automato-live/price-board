@@ -580,10 +580,12 @@ await test('MCP: daily_finding returns the new fields (skipped, power_of_10_guar
   assert.ok(/seller ask|seller's ask/i.test(tool.description), 'the tool description names AntSeed as a seller ask');
   assert.ok(/moved_venue/.test(tool.description), 'the tool description names moved_venue');
   assert.ok(/pinned_note/.test(tool.description), 'the tool description names pinned_note');
-  const call = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } });
+  // v41: pinned to the fixture's stored day so the answer does not depend on today's date (the /mcp
+  // route stores today's snapshot first, which would otherwise become the latest stored day)
+  const call = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'daily_finding', arguments: { day: '2026-12-31' } } });
   assert.equal(call.json.result.isError, undefined, JSON.stringify(call.json).slice(0, 300));
   const p = JSON.parse(call.json.result.content[0].text);
-  const api = await get('/api/finding');
+  const api = await get('/api/finding?day=2026-12-31');
   assert.deepEqual(Object.keys(p).filter((k) => k !== 'fetched_at').sort(), Object.keys(api.body).filter((k) => k !== 'fetched_at').sort());
   assert.equal(p.headline, api.body.headline);
   assert.deepEqual(p.skipped, api.body.skipped);
@@ -600,10 +602,10 @@ await test('MCP: daily_finding returns the new fields (skipped, power_of_10_guar
   assert.ok(/pinned: true/.test(pinP.pinned_note));
 });
 
-await test('docs wiring: version 40.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the split claims, the power-of-10 guard and the moved venue', async () => {
-  assert.equal(PKG.version, '40.0.0');
-  assert.equal(BOARD_VERSION, '40.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '40.0.0');
+await test('docs wiring: version 41.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the split claims, the power-of-10 guard and the moved venue', async () => {
+  assert.equal(PKG.version, '41.0.0');
+  assert.equal(BOARD_VERSION, '41.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '41.0.0');
   const docs = await get('/api-docs');
   assert.equal(docs.status, 200);
   for (const s of ['/api/finding', 'daily_finding', 'cheapest_posted_list', 'cheapest_including_asks', 'power_of_10_scan', 'power-of-10', 'moved_venue', 'pinned_note', 'seller ask', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {

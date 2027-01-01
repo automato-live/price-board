@@ -37,6 +37,11 @@
 //                                  stored day snapshots only (no upstream read); ?day pins a stored day
 //   GET /finding                   v33: the same finding as a mobile-first page (card, venues, change,
 //                                  runners and the deterministic picking rule)
+//   GET /card/finding.svg|png      v41: the day's named finding drawn in code (no image model) — the
+//                                  model, all five venues in / out (AntSeed labelled "ask"), the
+//                                  cheapest posted list highlighted and the venue that moved; the
+//                                  same stored-snapshot payload as /api/finding, pinned by
+//                                  ?snapshot=<day> / ?read_at=<ISO> / ?day=<day>
 //   GET /api/history?model=<slug>&days=N  v38: one named model's price history day by day, from the
 //                                  stored day snapshots only (per-venue input/output with a
 //                                  missing_reason never $0, cheapest_posted_list vs
@@ -94,7 +99,7 @@ import {
   biggestGaps, sourceWins, diemTrend, antseedTrend, surplusTrend, historySparks, surplusStats, inferenceStats,
   priceIndex, mergePriceIndex, indexDelta, biggestMovers, dayChanges,
 } from './stats.js';
-import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml, modelCardPng, modelCardSvg, costCardPng, costCardSvg, spreadCardPng, spreadCardSvg } from './cards.js';
+import { CARD_NAMES, resolveCardName, statCardSvg, statCardPng, cardsIndexHtml, modelCardPng, modelCardSvg, costCardPng, costCardSvg, spreadCardPng, spreadCardSvg, findingCardPng, findingCardSvg } from './cards.js';
 import { badgeSvg, modelBadge, siteBadge } from './charts.js';
 import {
   parseDays, parseTheme, gapSeries, changesSeries, gapChartSvg, changesChartSvg, unavailableChartSvg,
@@ -115,7 +120,7 @@ import { venueLeaderboard, leaderboardPageHtml, leaderboardSnapshotBlock, parseM
 import { inferenceIndex, indexPageHtml, indexChartSvg, parseIndexArgs, INDEX_BASKET_ID, INDEX_MIN_VENUES } from './basket-index.js';
 // v33: the day's named finding — /api/finding, /finding, MCP daily_finding. One popular model's
 // cheapest posted-list venue, its five-venue prices and what changed, from the stored day snapshots.
-import { dailyFinding, findingPageHtml, parseFindingDay, FINDING_BASIS, FINDING_PICK_RULE } from './finding.js';
+import { dailyFinding, findingPageHtml, parseFindingPin, FINDING_BASIS, FINDING_PICK_RULE } from './finding.js';
 // v35: the agent cost estimator (cache-aware) — /api/cost, /cost, /card/cost/<slug>.png, MCP
 // cost_to_run. Computed from the stored day snapshots only; cached-input prices from the v35
 // snapshot keys (vc, oc, dc), null where a venue publishes none.
@@ -2305,12 +2310,32 @@ async function mcpToolInferenceIndex(args, env, board) {
 // daily brief uses: null when D1 cannot be read, [] when no day is stored. No upstream source read
 // and no snapshot write here: the finding can only say what the stored days recorded.
 // Returns { finding } or { error, status, extra? }.
-async function findingPayload(env, { day = null, origin = '', generatedAt = null } = {}) {
-  const parsed = parseFindingDay(day);
-  if (parsed.err) return { error: parsed.err, status: 400, extra: { hint: 'day must be a UTC day as YYYY-MM-DD, e.g. ?day=2026-12-31' } };
+async function findingPayload(env, { day = null, snapshot = null, read_at = null, origin = '', generatedAt = null } = {}) {
+  // v41: the pin can be ?day=, ?snapshot= (the same stored day) or ?read_at=<ISO> (the stored
+  // snapshot read at that instant) — the stored-snapshot logic of /api/prices, shared with
+  // /card/finding.svg|png. Never a fresh read; a pin that is not stored is 404 with `available`.
+  const pin = parseFindingPin({ day, snapshot, read_at });
+  if (pin.err) return { error: pin.err, status: 400, extra: { hint: 'day or snapshot must be a UTC day as YYYY-MM-DD, e.g. ?day=2026-12-31', ...(pin.extra ?? {}) } };
   const snaps = await readSnapshotsStrict(env, 60);
   if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
-  const out = dailyFinding(snaps, { day: parsed.day, origin, generatedAt });
+  let dayResolved = pin.day;
+  if (pin.read_at) {
+    const ms = Date.parse(pin.read_at);
+    const sorted = snaps.slice().sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
+    const available = sorted.slice(-10).map((s) => ({ day: s.day, read_at: s.fetched_at ?? null }));
+    const hit = sorted.find((s) => s.fetched_at && Date.parse(s.fetched_at) === ms) ?? null;
+    if (!hit || (dayResolved && hit.day !== dayResolved)) {
+      const what = dayResolved
+        ? `no stored snapshot for day ${dayResolved} with read_at ${pin.read_at}`
+        : `no stored snapshot with read_at ${pin.read_at}`;
+      return { error: `${what}: the finding is computed from stored snapshots only`, status: 404, extra: { available } };
+    }
+    dayResolved = hit.day;
+  }
+  const pinText = pin.read_at
+    ? `read_at=${pin.read_at}${dayResolved ? ` (stored day ${dayResolved})` : ''}`
+    : (dayResolved ? `${snapshot && !day ? 'snapshot' : 'day'}=${dayResolved}` : null);
+  const out = dailyFinding(snaps, { day: dayResolved, origin, generatedAt, pin: pinText });
   if (out.error) return { error: out.error, status: out.status ?? 503, extra: out.extra ?? null };
   return { finding: out };
 }
@@ -2318,7 +2343,13 @@ async function findingPayload(env, { day = null, origin = '', generatedAt = null
 async function mcpToolDailyFinding(args, env, board) {
   // v33: the same payload GET /api/finding serves, from the same stored snapshots. A bad day, no
   // snapshot or no basket model is an honest tool error, never a payload of zeros.
-  const out = await findingPayload(env, { day: args.day, origin: BOARD_CANONICAL_ORIGIN, generatedAt: nowIso() });
+  const out = await findingPayload(env, {
+    day: args?.day ?? null,
+    snapshot: args?.snapshot ?? null,
+    read_at: args?.read_at ?? null,
+    origin: BOARD_CANONICAL_ORIGIN,
+    generatedAt: nowIso(),
+  });
   if (out.error) return { err: out.error, extra: { unavailable: true, ...(out.extra ?? {}) } };
   return { ok: { fetched_at: board.fetched_at, ...out.finding } };
 }
@@ -2328,7 +2359,13 @@ async function mcpToolDailyFinding(args, env, board) {
  *  only be what the stored day snapshots already recorded (the same numbers a checker reads). */
 async function findingResponse(env, url) {
   const fetched_at = nowIso();
-  const out = await findingPayload(env, { day: url.searchParams.get('day'), origin: url.origin, generatedAt: fetched_at });
+  const out = await findingPayload(env, {
+    day: url.searchParams.get('day'),
+    snapshot: url.searchParams.get('snapshot'),
+    read_at: url.searchParams.get('read_at'),
+    origin: url.origin,
+    generatedAt: fetched_at,
+  });
   if (out.error) {
     return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
   }
@@ -3025,7 +3062,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/finding', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -3295,6 +3332,53 @@ async function routeRequest(request, env, ctx) {
           },
         });
       }
+      // v41: the day's named finding card — /card/finding.svg and .png: the model, all five venues
+      // (in / out, AntSeed labelled "ask"), the cheapest posted list highlighted and the venue that
+      // moved, drawn in code from the same stored-snapshot payload GET /api/finding serves (no
+      // fresh read, no image model). ?snapshot=<day> / ?read_at=<ISO> / ?day=<day> pin a stored
+      // snapshot; a pin that is not stored is 404, no stored snapshot 503 — never a card of zeros.
+      const fcMatch = /^\/card\/finding\.(svg|png)\/?$/i.exec(p);
+      if (fcMatch) {
+        const fetched_at = nowIso();
+        const out = await findingPayload(env, {
+          day: url.searchParams.get('day'),
+          snapshot: url.searchParams.get('snapshot'),
+          read_at: url.searchParams.get('read_at'),
+          origin: url.origin,
+          generatedAt: fetched_at,
+        });
+        if (out.error) {
+          return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, out.status ?? 503, { 'cache-control': 'no-store' });
+        }
+        const finding = out.finding;
+        const format = fcMatch[1].toLowerCase();
+        const opts = { at: finding.read_at ?? null };
+        if (format === 'png') {
+          const memKey = `finding:${finding.day ?? ''}:${finding.read_at ?? ''}`;
+          const hit = pngMem.get(memKey);
+          let pngBytes = hit && Date.now() - hit.at < CACHE_MS ? hit.bytes : null;
+          if (!pngBytes) {
+            const outPng = await findingCardPng(finding, opts);
+            pngBytes = outPng.png;
+            pngMem.set(memKey, { at: Date.now(), bytes: pngBytes });
+            if (pngMem.size > PNG_MEM_MAX) pngMem.delete(pngMem.keys().next().value);
+          }
+          return new Response(pngBytes, {
+            headers: {
+              'content-type': 'image/png',
+              'cache-control': 'public, max-age=600',
+              'access-control-allow-origin': '*',
+            },
+          });
+        }
+        return new Response(findingCardSvg(finding, opts), {
+          headers: {
+            'content-type': 'image/svg+xml; charset=utf-8',
+            'cache-control': 'public, max-age=600',
+            'access-control-allow-origin': '*',
+          },
+        });
+      }
       // v40: the venue-spread finding card — /card/venue-spread.svg and .png: the headline pair's
       // number ("<Venue> costs less on N of M shared models, median X%") drawn in code from the
       // same stored-snapshot payload GET /api/spread serves (no fresh read, no image model).
@@ -3452,7 +3536,13 @@ async function routeRequest(request, env, ctx) {
       // v33: the day's named finding page — the same payload /api/finding serves, from the stored
       // day snapshots only (no upstream read here either). An error renders the unavailable panel.
       if (p === '/finding' || p === '/finding/') {
-        const out = await findingPayload(env, { day: url.searchParams.get('day'), origin: url.origin, generatedAt: nowIso() });
+        const out = await findingPayload(env, {
+          day: url.searchParams.get('day'),
+          snapshot: url.searchParams.get('snapshot'),
+          read_at: url.searchParams.get('read_at'),
+          origin: url.origin,
+          generatedAt: nowIso(),
+        });
         const f = out.error ? { error: out.error, status: out.status ?? 503 } : out.finding;
         return html(findingPageHtml({ f, origin: url.origin, fetchedAt: f.read_at ?? nowIso() }));
       }

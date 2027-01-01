@@ -834,7 +834,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const pgt = await pg.text();
   const okPg = pg.status === 200 && pgt.includes('id="claims"') && pgt.includes('id="skipped"') && pgt.includes('exact_power_of_10_both_sides') && pgt.includes('Power-of-10 scan') && pgt.includes('seller ask');
   push({ label: 'v36 GET /finding (claims, skipped moves, scan)', path: '/finding', status: pg.status, ct: 'text/html', ok: okPg, notes: okPg ? `${pgt.length}b` : 'MISSING claims/skipped/scan' });
-  const mres = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 95, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }) }), env36, ctx);
+  const mres = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 95, method: 'tools/call', params: { name: 'daily_finding', arguments: { day: '2026-12-31' } } }) }), env36, ctx);
   let okM = false; let mn = '';
   try { const p = JSON.parse(JSON.parse(await mres.text()).result.content[0].text); okM = Array.isArray(p.skipped) && p.skipped.length === 1 && !!p.cheapest_posted_list && !!p.cheapest_including_asks && !!p.pricing_rule && !!p.pinned_note && p.power_of_10_scan?.count === 2; mn = okM ? `skipped ${p.skipped.length}, scan ${p.power_of_10_scan.count}` : ''; } catch { okM = false; }
   push({ label: 'v36 MCP daily_finding', path: '/mcp', status: mres.status, ct: 'json', ok: okM, notes: okM ? mn : 'MCP tool failed or missing v36 fields' });
@@ -957,7 +957,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
     && b39b?.change?.cheapest_posted_list_change_kind === 'moved' && (b39b?.change?.venues_added ?? []).includes('deepinfra') && (b39b?.change?.venues_added ?? []).includes('surplus')
     && typeof b39b?.headline === 'string' && /Venice cut deepseek-v4-flash-0731/.test(b39b.headline);
   push({ label: 'v39 /api/finding: a genuine both-day move is picked and the mover named', path: '/api/finding', status: res39b.status, ct: 'application/json', ok: ok39b, notes: ok39b ? `${b39b.model.name} picked; moved ${b39b.change.moved_venue.label}; venues_added ${b39b.change.venues_added.join(', ')}` : 'MISSING the v39 pick or moved venue' });
-  const m39 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 98, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }) }), env39, ctx);
+  const m39 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 98, method: 'tools/call', params: { name: 'daily_finding', arguments: { day: '2026-12-31' } } }) }), env39, ctx);
   let okM39 = false; let n39 = '';
   try { const t = JSON.parse(JSON.parse(await m39.text()).result.content[0].text); okM39 = t?.pick?.slug === 'deepseek-v4-flash-0731' && t?.change?.cheapest_posted_list_change_kind === 'moved' && !!t?.coverage?.venues && Array.isArray(t?.reasons) && t.reasons.length === 0; n39 = okM39 ? `${t.pick.slug} picked, reasons []` : ''; } catch { okM39 = false; }
   push({ label: 'v39 MCP daily_finding (both-day contract)', path: '/mcp', status: m39.status, ct: 'json', ok: okM39, notes: okM39 ? n39 : 'MCP tool failed or missing v39 fields' });
@@ -1001,7 +1001,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const cardt40 = await card40.text();
   const okCard40 = card40.status === 200 && (card40.headers.get('content-type') || '').includes('image/svg+xml') && cardt40.includes('Venue spread');
   push({ label: 'v40 /card/venue-spread.svg (the headline pair drawn in code)', path: '/card/venue-spread.svg', status: card40.status, ct: (card40.headers.get('content-type') || '-'), ok: okCard40, notes: okCard40 ? `${cardt40.length}b` : 'MISSING the venue-spread card' });
-  const m40 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'venue_spread', arguments: { basis: 'input' } } }) }), env40, ctx);
+  const m40 = await worker.fetch(new Request('https://app-runway.example/mcp', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'venue_spread', arguments: { basis: 'input', snapshot: '2026-12-31' } } }) }), env40, ctx);
   let okM40 = false; let n40 = '';
   try { const t = JSON.parse(JSON.parse(await m40.text()).result.content[0].text); okM40 = Array.isArray(t?.pairs) && t.pairs.length === 6 && t?.snapshot?.day === '2026-12-31' && !!t?.ask_included; n40 = okM40 ? `${t.pairs.length} pairs, day ${t.snapshot.day}` : ''; } catch { okM40 = false; }
   push({ label: 'v40 MCP venue_spread', path: '/mcp', status: m40.status, ct: 'json', ok: okM40, notes: okM40 ? n40 : 'MCP tool failed or missing v40 fields' });
@@ -1009,6 +1009,36 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   const llms40 = await get('/llms.txt');
   const okD40 = docs40.status === 200 && docs40.text.includes('/api/spread') && docs40.text.includes('venue_spread') && docs40.text.includes('ask_included') && llms40.status === 200 && llms40.text.includes('/api/spread') && llms40.text.includes('venue_spread') && llms40.text.includes('ask_included');
   push({ label: 'v40 /api-docs + /llms.txt name /api/spread, /spread, venue_spread and ask_included', path: '/api-docs', status: docs40.status, ct: docs40.ct, ok: okD40, notes: okD40 ? 'docs + llms.txt updated' : 'MISSING v40 docs' });
+}
+
+// ---------------- v41: the code-drawn finding card (/card/finding.svg|png) ----------------
+{
+  const db41 = fakeD1();
+  const env41 = { DB: db41 };
+  const row41 = (slug, v = null, o = null, a = null, d = null, p = null) => ({ k: slug.replace(/[^a-z0-9]/g, ''), s: slug, v, o, a, d, p, x: null, f: 0 });
+  const snap41 = (day, rows) => ({ day, fetched_at: `${day}T05:00:00.000Z`, rows });
+  const prev41 = snap41('2026-12-30', [row41('gpt-4o-mini', [0.15, 0.6], [0.15, 0.6], [0.12, 0.24], [0.2, 0.8], [0.13, 0.52])]);
+  const cur41 = snap41('2026-12-31', [row41('gpt-4o-mini', [0.15, 0.6], [0.15, 0.6], [0.12, 0.24], [0.1, 0.4], [0.13, 0.52])]);
+  for (const sn of [prev41, cur41]) db41.rows.set(sn.day, { day: sn.day, json: JSON.stringify(sn), created_at: sn.fetched_at });
+  const find41 = await worker.fetch(new Request('https://app-runway.example/api/finding?snapshot=2026-12-31'), env41, ctx);
+  let b41 = null; try { b41 = JSON.parse(await find41.text()); } catch { /* noop */ }
+  const ok41 = find41.status === 200 && b41?.pick?.slug === 'gpt-4o-mini' && typeof b41?.card_url === 'string' && b41.card_url.includes('/card/finding.png?snapshot=2026-12-31&read_at=') && typeof b41?.card_svg_url === 'string' && b41.card_svg_url.includes('/card/finding.svg?snapshot=2026-12-31&read_at=');
+  push({ label: 'v41 /api/finding?snapshot= carries card_url / card_svg_url pinned to the snapshot', path: '/api/finding?snapshot=2026-12-31', status: find41.status, ct: 'application/json', ok: ok41, notes: ok41 ? `${b41.pick.slug} picked; card pinned to day ${b41.day}` : 'MISSING card_url / card_svg_url' });
+  const card41 = await worker.fetch(new Request('https://app-runway.example/card/finding.svg?snapshot=2026-12-31'), env41, ctx);
+  const cardt41 = await card41.text();
+  const okC41 = card41.status === 200 && (card41.headers.get('content-type') || '').includes('image/svg+xml') && cardt41.includes('gpt-4o-mini') && cardt41.includes('cheapest posted list: DeepInfra') && cardt41.includes('app-runway.automato.workers.dev') && cardt41.includes('AntSeed') && cardt41.includes('ask');
+  push({ label: 'v41 /card/finding.svg (the day\'s finding drawn in code)', path: '/card/finding.svg', status: card41.status, ct: (card41.headers.get('content-type') || '-'), ok: okC41, notes: okC41 ? `${cardt41.length}b` : 'MISSING the finding card' });
+  const png41 = await worker.fetch(new Request('https://app-runway.example/card/finding.png?snapshot=2026-12-31'), env41, ctx);
+  const pngb41 = new Uint8Array(await png41.arrayBuffer());
+  const okP41 = png41.status === 200 && (png41.headers.get('content-type') || '').includes('image/png') && pngb41[0] === 0x89 && pngb41[1] === 0x50 && pngb41[2] === 0x4e && pngb41[3] === 0x47 && pngb41.length > 2000;
+  push({ label: 'v41 /card/finding.png (1200x630 PNG, no image model)', path: '/card/finding.png', status: png41.status, ct: (png41.headers.get('content-type') || '-'), ok: okP41, notes: okP41 ? `${pngb41.length}b` : 'MISSING the finding card PNG' });
+  const miss41 = await worker.fetch(new Request('https://app-runway.example/card/finding.svg?snapshot=2020-01-01'), env41, ctx);
+  const okM41 = miss41.status === 404;
+  push({ label: 'v41 /card/finding.svg: a pin that is not stored is 404, never a card of zeros', path: '/card/finding.svg', status: miss41.status, ct: (miss41.headers.get('content-type') || '-'), ok: okM41, notes: okM41 ? '404 with available' : 'expected 404' });
+  const docs41 = await get('/api-docs');
+  const llms41 = await get('/llms.txt');
+  const okD41 = docs41.status === 200 && docs41.text.includes('/card/finding.png') && docs41.text.includes('card_url') && llms41.status === 200 && llms41.text.includes('/card/finding.png') && llms41.text.includes('card_svg_url');
+  push({ label: 'v41 /api-docs + /llms.txt name /card/finding.png and card_url', path: '/api-docs', status: docs41.status, ct: docs41.ct, ok: okD41, notes: okD41 ? 'docs + llms.txt updated' : 'MISSING v41 docs' });
 }
 
 // ---------------- a second pass with every upstream failing: no page 500s, no zero claim ----------------

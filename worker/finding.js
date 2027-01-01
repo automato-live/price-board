@@ -230,6 +230,39 @@ export function parseFindingDay(raw) {
   return { day: d };
 }
 
+/** v41: the pin for a finding read (GET /api/finding, /card/finding.svg|png, MCP daily_finding):
+ *  ?day=<YYYY-MM-DD>, ?snapshot=<YYYY-MM-DD> (the same stored day, named the way /api/prices names
+ *  it) or ?read_at=<ISO> (the stored snapshot whose read time is that instant). Returns
+ *  { day, read_at } (day null = the latest stored day) or { err, extra }. Pure. */
+export function parseFindingPin(raw = {}) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const pick = (k) => (r[k] === null || r[k] === undefined ? '' : String(r[k]).trim());
+  const day = pick('day');
+  const snapshot = pick('snapshot');
+  const read_at = pick('read_at');
+  if (day && snapshot && day !== snapshot) {
+    return {
+      err: `day (${day.slice(0, 20)}) and snapshot (${snapshot.slice(0, 20)}) disagree: give one stored UTC day`,
+      extra: { example: '/card/finding.png?snapshot=2026-12-31' },
+    };
+  }
+  const d = day || snapshot;
+  if (d && !/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+    const what = day ? 'day' : 'snapshot';
+    return {
+      err: `${what} must be a UTC day as YYYY-MM-DD (got "${d.slice(0, 40)}")`,
+      extra: { example: '/card/finding.png?snapshot=2026-12-31' },
+    };
+  }
+  if (read_at && !Number.isFinite(Date.parse(read_at))) {
+    return {
+      err: `read_at must be an ISO timestamp (got "${read_at.slice(0, 40)}")`,
+      extra: { example: '/card/finding.png?read_at=2026-12-31T00:11:31.740Z' },
+    };
+  }
+  return { day: d || null, read_at: read_at || null };
+}
+
 /** v36: the exact power of ten between two positive prices in micro-dollars: returns the integer
  *  exponent k (cur / prev = 10^k within FINDING_POW10_TOL relative) when k is a non-zero integer,
  *  else null. Pure. */
@@ -771,7 +804,7 @@ const runnerOf = (c, rank, origin) => ({
 /** The whole daily finding from the stored day snapshots (oldest first). Returns the payload or
  *  { error, status } — 503 when there is no stored snapshot or no basket model, 404 for a pinned
  *  day that is not stored, 400 for a malformed day. Never zeros. */
-export function dailyFinding(snapshots, { day = null, origin = '', generatedAt = null } = {}) {
+export function dailyFinding(snapshots, { day = null, origin = '', generatedAt = null, pin = null } = {}) {
   const base = String(origin ?? '').replace(/\/+$/, '');
   const parsed = parseFindingDay(day);
   if (parsed.err) return { error: parsed.err, status: 400 };
@@ -851,9 +884,13 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
   const scan = prev
     ? { days: [prevDay, cur.day], ...powerOfTenScan(cur.rows, prev.rows) }
     : { days: [null, cur.day], rows_compared: 0, count: null, listed: [], capped: false, cap: FINDING_POW10_SCAN_CAP, reason: 'no earlier stored day: nothing to compare' };
+  const pinLabel = pin ? String(pin) : `day=${parsed.day}`;
   const pinnedNote = parsed.day
-    ? `pinned: true — ?day=${parsed.day} asked for this stored day; the finding was computed from snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}, and the stored day before it is the change baseline`
+    ? `pinned: true — ?${pinLabel} asked for this stored day; the finding was computed from snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}, and the stored day before it is the change baseline`
     : `pinned: false — no day was requested, so the finding was computed from the latest stored snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}`;
+  // v41: the code-drawn finding card for THIS stored snapshot — pinned to the snapshot day and
+  // read time the payload describes, so the card can never draw a later day's numbers than the JSON.
+  const cardQuery = `snapshot=${encodeURIComponent(cur.day)}${readAt ? `&read_at=${encodeURIComponent(readAt)}` : ''}`;
   const fallback = ranked[0] ?? null;
   const runnerStart = winner ? 2 : 1;
   const runners = (winner ? eligible.filter((c) => c !== winner) : eligible).slice(0, FINDING_RUNNERS).map((c, i) => runnerOf(c, i + runnerStart, base));
@@ -872,6 +909,8 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     day: cur.day,
     read_at: readAt,
     snapshot_url: snapshot.snapshot_url,
+    card_url: `${base}/card/finding.png?${cardQuery}`,
+    card_svg_url: `${base}/card/finding.svg?${cardQuery}`,
     pinned: Boolean(parsed.day),
     pinned_note: pinnedNote,
     baseline_day: prevDay ?? null,
@@ -913,7 +952,7 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
       model_page_url: `${base}/m/${encodeURIComponent(fallback.slug)}`,
       note: 'the top-ranked basket candidate by the same order — NOT a pick: it is here so a reader (or /history) has a model to look at when nothing was picked today',
     } : null,
-    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap. ?day=<YYYY-MM-DD> pins a stored day (pinned).',
+    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap. ?day=<YYYY-MM-DD> (or ?snapshot=<YYYY-MM-DD>) pins a stored day and ?read_at=<ISO> pins the stored snapshot read at that instant (pinned). card_url / card_svg_url are the code-drawn 1200x630 card for THIS stored snapshot (/card/finding.png|svg, pinned to its day and read time).',
   };
   if (!winner) return basePayload;
   const winnerKey = basket[winner.order]?.key;
@@ -1080,6 +1119,8 @@ function noPickPageBody(f, base) {
   <p class="fd-sub">Snapshot read ${esc(when(readAt))} UTC · snapshot day ${esc(f.day)} · pinned: ${esc(String(f.pinned === true))} — ${esc(String(f.pinned_note ?? ''))} · skipped by the power-of-10 guard: ${esc(String((f.skipped ?? []).length))}</p>
   <p class="fd-head" id="fd-nopick">No named finding for ${esc(f.day)}: no popular model's cheapest posted-list price moved on a venue stored on both stored days.</p>
   <p class="tiny muted">Machine-readable, and the exact numbers: <a href="/api/finding" class="mono">/api/finding</a> · snapshot rows: <a href="/api/prices?snapshot=${esc(f.day)}" class="mono">/api/prices?snapshot=${esc(f.day)}</a> · pick: <b>null</b> · headline: <b>null</b>.</p>
+  <p class="fd-card"><a href="${esc(String(f.card_url ?? '/card/finding.png').replace(base, ''))}"><img src="${esc(String(f.card_url ?? '/card/finding.png').replace(base, ''))}" alt="No named finding on ${esc(f.day)}: the day's reasons, drawn in code" width="1200" height="630" loading="lazy"></a></p>
+  <p class="tiny muted">The picture is the finding card for this stored snapshot, drawn in code from the same JSON (no image model): <a href="${esc(String(f.card_url ?? '/card/finding.png').replace(base, ''))}" class="mono">/card/finding.png</a> · <a href="${esc(String(f.card_svg_url ?? '/card/finding.svg').replace(base, ''))}" class="mono">/card/finding.svg</a></p>
 </section>
 <section class="panel" id="nopick">
 <h2 style="margin-top:0">Why nothing was picked <span class="tiny muted">— reasons[]</span></h2>
@@ -1177,7 +1218,8 @@ export function findingPageHtml({ f = null, origin = '', fetchedAt = null } = {}
   <p class="fd-sub">Snapshot read ${esc(when(readAt))} UTC · snapshot day ${esc(f.day)} · ${esc(String(f.venues_listed))} of 5 venues listing · pinned: ${esc(String(f.pinned === true))} — ${esc(String(f.pinned_note ?? ''))} · skipped by the power-of-10 guard: ${esc(String(skipped.length))}</p>
   <p class="fd-head" id="fd-headline">${esc(f.headline)}</p>
   <p class="tiny muted">Machine-readable, and the exact numbers: <a href="/api/finding" class="mono">/api/finding</a> · snapshot rows: <a href="${esc(String(f.snapshot_url ?? '/api/prices').replace(base, ''))}" class="mono">/api/prices?snapshot=${esc(f.day)}</a> · model page: <a href="/m/${encodeURIComponent(f.model.slug)}" class="mono">/m/${esc(f.model.slug)}</a></p>
-  <p class="fd-card"><a href="${esc(f.model.card_url.replace(base, ''))}"><img src="${esc(f.model.card_url.replace(base, ''))}" alt="${esc(f.model.name)} prices across the five venues" width="1200" height="630" loading="lazy"></a></p>
+  <p class="fd-card"><a href="${esc(String(f.card_url ?? `/card/finding.png`).replace(base, ''))}"><img src="${esc(String(f.card_url ?? '/card/finding.png').replace(base, ''))}" alt="${esc(f.model.name)} on five venues: the day's finding card, cheapest posted list ${esc(cpl ? `${cpl.label} ${p1m(cpl.input_usd)} in` : 'none')}" width="1200" height="630" loading="lazy"></a></p>
+  <p class="tiny muted">The picture is the finding card, drawn in code from this same stored snapshot (no image model, every number from the JSON above): <a href="${esc(String(f.card_url ?? '/card/finding.png').replace(base, ''))}" class="mono">/card/finding.png</a> · <a href="${esc(String(f.card_svg_url ?? '/card/finding.svg').replace(base, ''))}" class="mono">/card/finding.svg</a> · model card: <a href="${esc(f.model.card_url.replace(base, ''))}" class="mono">/card/model/${esc(f.model.slug)}.png</a></p>
 </section>
 <section class="panel" id="claims">
 <h2 style="margin-top:0">Two claims, never confused <span class="tiny muted">— USD per 1M tokens</span></h2>

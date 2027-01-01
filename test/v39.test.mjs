@@ -451,10 +451,11 @@ await test('MCP: daily_finding carries the v39 contract (pick null + reasons + c
     assert.ok(tool.description.includes(needle), `the daily_finding description names ${needle}`);
   }
   assert.ok(/NULL when pick is null/.test(tool.description), 'the description says the headline is null when pick is null');
-  const call = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }, envNone);
+  // v41: pinned to the fixture's stored day so the answer does not depend on today's date
+  const call = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'daily_finding', arguments: { day: '2026-12-31' } } }, envNone);
   assert.equal(call.json.result.isError, undefined, JSON.stringify(call.json).slice(0, 300));
   const p = JSON.parse(call.json.result.content[0].text);
-  const api = await get('/api/finding', {}, envNone);
+  const api = await get('/api/finding?day=2026-12-31', {}, envNone);
   assert.deepEqual(Object.keys(p).filter((k) => k !== 'fetched_at').sort(), Object.keys(api.body).filter((k) => k !== 'fetched_at').sort());
   assert.equal(p.pick, null);
   assert.equal(p.headline, null);
@@ -464,17 +465,17 @@ await test('MCP: daily_finding carries the v39 contract (pick null + reasons + c
   assert.equal(p.coverage.venues.surplus.appeared_today, true);
   assert.deepEqual(p.reasons, api.body.reasons);
   // on the genuine-move pair the same tool returns the pick
-  const call2 = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'daily_finding', arguments: {} } }, envPicked);
+  const call2 = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'daily_finding', arguments: { day: '2026-12-31' } } }, envPicked);
   const p2 = JSON.parse(call2.json.result.content[0].text);
   assert.equal(p2.pick.slug, 'deepseek-v4-flash-0731');
   assert.equal(p2.change.moved_venue.venue, 'venice');
   assert.deepEqual(p2.reasons, []);
 });
 
-await test('docs wiring: version 40.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the both-days rule, the reasons and the coverage block', async () => {
-  assert.equal(PKG.version, '40.0.0');
-  assert.equal(BOARD_VERSION, '40.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '40.0.0');
+await test('docs wiring: version 41.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the both-days rule, the reasons and the coverage block', async () => {
+  assert.equal(PKG.version, '41.0.0');
+  assert.equal(BOARD_VERSION, '41.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '41.0.0');
   const docs = await get('/api-docs', {}, envPicked);
   assert.equal(docs.status, 200);
   for (const s of ['tie_added', 'rows_both_days', 'rows_prev_day', 'appeared_today', 'no_both_day_venue_cheapest_move', 'venues_added_unpriced', 'coverage_growth', 'both_day_rule', 'baseline_day', 'fallback_model', 'pick_kind']) {

@@ -12,6 +12,7 @@ import {
   drawListToSvg, pngFromDrawList, fitText, wrapText, measureWidth, asciiText,
 } from './draw.js';
 import { embedGalleryHtml } from './chart.js';
+import { FINDING_REASONS } from './finding.js';
 
 export const CARD_NAMES = ['overview', 'index', 'brief', 'gaps', 'diem', 'cheapest', 'antseed', 'surplus', 'sources', 'cache', 'spread'];
 export const CARD_TITLES = {
@@ -1239,6 +1240,150 @@ export async function spreadCardPng(spread, opts = {}) {
   return { png, width: list.width, height: list.height, title: list.title };
 }
 
+// ── v41: the day's named finding card (GET /card/finding.svg|png) ──
+// The finding payload GET /api/finding serves (the dailyFinding object), drawn in code: the model,
+// all five venues with input / output USD per 1M tokens (AntSeed labelled "ask"), the cheapest
+// posted list highlighted, the venue that moved (from -> to) and the board URL. No image model and
+// no fresh read: every number is the stored snapshot's, so the card and the JSON say the same
+// thing. A day with no pick draws its reasons — never a card of zeros.
+
+export const FINDING_CARD_NOTE = "AntSeed = one seller's ask, never a posted list price · a missing price is never $0";
+export const FINDING_CARD_RULE = 'picked only when the cheapest posted-list price moved on a venue stored on both days';
+
+/** The footer line: board host · the stored snapshot day · posted list prices. */
+export function findingCardFooter(f) {
+  const day = f?.day ?? null;
+  return `${MODEL_CARD_HOST} · stored snapshot ${day ?? 'unknown'} · posted list prices`;
+}
+
+const signedPct = (p) => (p === null || p === undefined || !Number.isFinite(Number(p)) ? '' : ` (${Number(p) > 0 ? '+' : ''}${round(Number(p), 1)}%)`);
+
+/** v41: the change line — the venue that moved, from -> to, on the input and/or output side.
+ *  `compact` drops the percentages and shortens input/output to in/out, for a long line that
+ *  would not fit the card at 17px (never truncating the numbers themselves). */
+export function findingCardChange(f, { compact = false } = {}) {
+  const ch = f?.change ?? null;
+  const vs = ch?.vs_day ? ` vs ${ch.vs_day}` : '';
+  if (!ch) return { text: 'no earlier stored day to compare', color: C.dim2 };
+  const mv = ch.moved_venue ?? null;
+  if (mv && (mv.input || mv.output)) {
+    const bits = [];
+    const side = (name, m) => `${compact ? (name === 'input' ? 'in' : 'out') : name} ${price(m.from)} -> ${price(m.to)}${compact ? '' : signedPct(m.pct)}`;
+    if (mv.input) bits.push(side('input', mv.input));
+    if (mv.output) bits.push(side('output', mv.output));
+    return { text: `moved${vs}: ${mv.label ?? mv.venue} ${bits.join(', ')}`, color: C.amber };
+  }
+  const prev = ch.previous_cheapest_posted_list ?? null;
+  const cpl = f?.cheapest_posted_list ?? null;
+  if (prev && cpl) {
+    return { text: `cheapest posted list${vs}: ${prev.label} ${price(prev.input_usd)} -> ${cpl.label} ${price(cpl.input_usd)}`, color: C.amber };
+  }
+  return { text: 'no venue repriced on both stored days', color: C.dim2 };
+}
+
+/** v41: the day's named finding as a backend-neutral draw list (1200x630). Never null: a finding
+ *  with no pick draws the day's reasons and the rule, never a card of zeros. */
+export function findingCardDrawList(finding, { at = null, over = null } = {}) {
+  const f = finding && typeof finding === 'object' ? finding : null;
+  const day = f?.day ?? null;
+  const foot = findingCardFooter(f);
+  const base = { accent: C.blue, at: null, over, foot };
+  if (!f || !f.model) {
+    const col = C.amber;
+    const body = [];
+    body.push(R(44, 178, 1112, 110, col, { r: 16, opacity: 0.14, stroke: col, strokeWidth: 1 }));
+    body.push(T(70, 226, `No named finding on ${day ?? 'this stored day'}`, 34, { weight: 700, color: C.txt, maxW: 1060 }));
+    body.push(T(70, 264, "no popular model's cheapest posted-list price moved on a venue stored on both days", 20, { color: C.dim, maxW: 1060 }));
+    const reasons = Array.isArray(f?.reasons) ? f.reasons : [];
+    const lines = [];
+    for (const code of reasons.slice(0, 4)) {
+      const meaning = FINDING_REASONS[code] ?? String(code);
+      for (const ln of wrapText(`- ${meaning}`, 19, 1088, 2)) {
+        if (lines.length < 6) lines.push(ln);
+      }
+    }
+    if (!lines.length) lines.push('- no reason recorded');
+    let y = 336;
+    for (const ln of lines) {
+      body.push(T(56, y, ln, 19, { color: C.dim, maxW: 1088 }));
+      y += 28;
+    }
+    body.push({ t: 'line', x1: 44, y1: 506, x2: 1156, y2: 506, color: C.line, width: 1 });
+    body.push(T(56, 542, FINDING_CARD_RULE, 19, { color: C.dim2, maxW: 1088 }));
+    return frame({
+      ...base,
+      accent: col,
+      title: "The day's finding",
+      subtitle: `stored snapshot ${day ?? 'unknown'} · nothing picked · prices per 1M tokens`,
+      body,
+    });
+  }
+  const venues = Array.isArray(f.venues) ? f.venues : [];
+  const cpl = f.cheapest_posted_list ?? null;
+  const cia = f.cheapest_including_asks ?? null;
+  const accent = cpl ? (SRC[cpl.venue] ?? C.blue) : C.blue;
+  const body = [];
+  // the claim band: the cheapest posted list, then the cheapest including AntSeed's ask
+  body.push(R(44, 178, 1112, 100, accent, { r: 16, opacity: 0.14, stroke: accent, strokeWidth: 1 }));
+  const bandLine = cpl
+    ? `cheapest posted list: ${cpl.label} ${price(cpl.input_usd)} in / ${price(cpl.output_usd)} out`
+    : 'no posted-list venue lists this model';
+  body.push(T(70, 224, bandLine, 30, { weight: 700, color: C.txt, maxW: 1060 }));
+  const subLine = cia && cia.kind === 'ask'
+    ? `including AntSeed's seller ask: ${cia.label} ${price(cia.input_usd)} in / ${price(cia.output_usd)} out (ask, not a list price)`
+    : (cia ? 'no seller ask undercuts the posted list' : 'no venue lists this model');
+  body.push(T(70, 260, subLine, 20, { color: C.dim, maxW: 1060 }));
+  // five venue rows: label, in / out, a bar on the input price, the input price, and the tag
+  const listedInputs = venues.filter((v) => v && v.listed && Number.isFinite(Number(v.input_usd))).map((v) => Number(v.input_usd));
+  const maxIn = listedInputs.length ? Math.max(...listedInputs) : 0;
+  venues.forEach((v, i) => {
+    const y = 320 + i * 46;
+    const col = SRC[v.venue] ?? C.blue;
+    const isCheapPost = Boolean(cpl && cpl.venue === v.venue);
+    if (isCheapPost) body.push(R(44, y - 28, 1112, 42, col, { r: 12, opacity: 0.14, stroke: col, strokeWidth: 1 }));
+    body.push(T(64, y, v.label ?? v.venue, 24, { weight: 600, color: v.listed ? col : C.dim2, maxW: 170 }));
+    if (!v.listed) {
+      body.push(T(250, y, 'not listed', 22, { color: C.dim2, maxW: 300 }));
+      return;
+    }
+    body.push(T(250, y, `${price(v.input_usd)} in / ${price(v.output_usd)} out`, 22, { color: C.txt, maxW: 340 }));
+    const w = maxIn > 0 ? Math.max(8, (Number(v.input_usd) / maxIn) * 220) : 8;
+    body.push(R(620, y - 20, 220, 16, C.panel, { r: 8 }));
+    body.push(R(620, y - 20, round(w, 1), 16, col, { r: 8, opacity: 0.9 }));
+    body.push(T(980, y, price(v.input_usd), 26, { weight: 700, color: C.txt, anchor: 'end' }));
+    if (isCheapPost) body.push(T(1144, y, 'cheapest', 16, { color: col, anchor: 'end' }));
+    else if (v.venue === 'antseed') body.push(T(1144, y, 'ask', 16, { color: C.amber, anchor: 'end' }));
+  });
+  // the change line: which venue moved, from -> to, and the baseline stored day. Drawn at 17px;
+  // when the full line (with percentages) is wider than the card, the compact form is drawn
+  // instead (no percentages), so the numbers themselves are never cut.
+  let chg = findingCardChange(f);
+  if (measureWidth(chg.text, 17) > 1080) chg = findingCardChange(f, { compact: true });
+  body.push(T(56, 548, chg.text, 17, { color: chg.color, maxW: 1088 }));
+  // the ask note: AntSeed is a seller ask and a missing price is "not listed", never $0
+  body.push(T(56, 576, FINDING_CARD_NOTE, 16, { color: C.dim2, maxW: 1088 }));
+  return frame({
+    ...base,
+    accent,
+    title: f.model.name ?? f.model.slug ?? 'Model price',
+    subtitle: `the day's named finding · USD per 1M tokens · stored snapshot ${day ?? 'unknown'}`,
+    body,
+  });
+}
+
+/** v41: the day's named finding card as a standalone SVG string (GET /card/finding.svg). */
+export function findingCardSvg(finding, opts = {}) {
+  return drawListToSvg(findingCardDrawList(finding, opts));
+}
+
+/** v41: the day's named finding card as PNG bytes ({ png, width, height, title }). Pure JS, the
+ *  same 5x7 bitmap font and zlib step as /card/model/<slug>.png — no image model. */
+export async function findingCardPng(finding, opts = {}) {
+  const list = findingCardDrawList(finding, opts);
+  const png = await pngFromDrawList(list, { compress: opts.compress });
+  return { png, width: list.width, height: list.height, title: list.title };
+}
+
 /** The gallery page listing every card with its preview (HTML, self-contained), plus the v13
  *  embeddable section: the badges and the two live SVG charts with copy-paste Markdown + HTML
  *  snippets that link back to the board (absolute URLs from `origin` when given). */
@@ -1285,6 +1430,7 @@ ${items}
 ${embeds}
 <div class="note">Also in JSON: <a href="/api/stats">/api/stats</a> (the same numbers), <a href="/api/board">/api/board</a>, and <a href="/llms.txt">/llms.txt</a> for agents. Names: ${CARD_NAMES.map((n) => `<span class="mono">${n}</span>`).join(', ')}.
 And v40's venue-spread card, the headline pair drawn by code from the stored snapshot: <span class="mono">/card/venue-spread.svg</span> · <span class="mono">/card/venue-spread.png</span> (optional <span class="mono">basis</span>, <span class="mono">scope</span>, <span class="mono">pairs</span>, <span class="mono">snapshot</span>), on the page <a href="/spread">/spread</a>.
+And v41's finding card, the day's named finding drawn by code from the stored snapshot: <span class="mono">/card/finding.svg</span> · <span class="mono">/card/finding.png</span> (optional <span class="mono">snapshot=YYYY-MM-DD</span> or <span class="mono">read_at=ISO</span> pins a stored snapshot), on the page <a href="/finding">/finding</a>.
 One model across the five venues, drawn by code for a finding post: <span class="mono">/card/model/&lt;slug&gt;.png</span> (1200 × 630 PNG) or <span class="mono">/card/model/&lt;slug&gt;.svg</span> — the posted list price in / out per 1M tokens, the posted-cheapest venue row highlighted, the Surplus live spot ask on its own line labelled <i>spot</i>, and “not listed” for a venue with no price, never $0. Every model page links its own card; <span class="mono">/api/model?slug=&lt;slug&gt;</span> carries <span class="mono">card_png_url</span>.</div>
 </body>
 </html>`;
