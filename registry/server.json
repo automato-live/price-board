@@ -3,7 +3,7 @@
   "name": "dev.workers.automato.app-runway/price-board",
   "title": "Inference Price Board",
   "description": "Venice/OpenRouter/AntSeed/Surplus/DeepInfra inference prices, daily diffs, cost estimator.",
-  "version": "46.4.0",
+  "version": "48.0.0",
   "websiteUrl": "https://app-runway.automato.workers.dev",
   "repository": {
     "url": "https://github.com/automato-live/price-board",

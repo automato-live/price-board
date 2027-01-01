@@ -239,6 +239,15 @@ export function fakeD1(opts = {}) {
           }
           return { results: [...g.entries()].map(([referer_host, hits]) => ({ referer_host, hits })).sort((a, b) => b.hits - a.hits) };
         }
+        // v47: the same per-tool count for one UTC day (what /api/usage runs for today)
+        if (/SELECT path AS tool, SUM\(hits\) AS hits FROM request_log WHERE path_group = 'mcp_tool' AND day = \? GROUP BY path/.test(sql)) {
+          const g = new Map();
+          for (const r of reqLog.values()) {
+            if (r.day !== args[0] || r.path_group !== 'mcp_tool') continue;
+            g.set(r.path, (g.get(r.path) ?? 0) + r.hits);
+          }
+          return { results: [...g.entries()].map(([tool, hits]) => ({ tool, hits })).sort((a, b) => b.hits - a.hits) };
+        }
         if (/SELECT path AS tool, SUM\(hits\) AS hits, MAX\(day\) AS last_day FROM request_log WHERE path_group = 'mcp_tool'/.test(sql)) {
           const [from, to] = args;
           const g = new Map();

@@ -1,4 +1,55 @@
-# price-board v46.4 — AntSeed cleared USDC beside the asks: per-model settled volume (`GET /api/cleared`) and the per-seller read (`GET /api/antseed-cleared`)
+# price-board v48 — per-venue read dates in /api/finding coverage + the priced_but_stale venue state
+
+## What's new in v48 (asked on Farcaster)
+
+An outside checker asked when each venue's numbers were last actually fetched, and whether a venue's
+priced rows today could be carried from an older read. v48 adds, all additive (the v39 both-days
+rule and v45 venues_lost are untouched):
+
+- **`coverage.per_venue`** — one entry per venue in the two stored snapshots: `read_at`, `read_date`,
+  `age_days` (at the snapshot's own reference time), `fresh_today`, `stale`, `carried`,
+  `carried_from_day`, `last_fresh_day` (the snapshot day it was last freshly read) and `read_source`
+  (`snapshot_venue_reads` | `snapshot_read_at_by_source` | `snapshot_fetched_at` | `unrecorded` —
+  never invented), with `today` and `prev_day` blocks.
+- **`coverage.venues_stale`** — the `priced_but_stale` line: venues with priced rows today
+  (`rows_today > 0`) whose rows are carried from an older read (`read_date` older than the snapshot
+  day, or the snapshot metadata marks the read stale/carried): `count`, `venues`, `labels`,
+  `state: "priced_but_stale"`, `reason_code: "stale_venue_carried_rows"`, `not_newly_added`,
+  `not_lost`, `affected_models` (every basket model the venue prices today, with whether its carried
+  price is in today's cheapest set), `rows_affected`, `affects_cheapest_set`,
+  `affects_including_asks` and a `reason` in words. A `priced_but_stale` venue is **not back** (not
+  newly added: `venues_added`) and **not stale-lost** (not lost: `venues_lost` — it has priced rows
+  today): its rows are carried from an older read, so they are not a fresh read of this day; its
+  stored rows still take part in the comparison.
+- **Each `coverage.venues[<venue>]`** gains `read_at`, `read_date`, `age_days`, `fresh_today`,
+  `stale`, `carried`, `carried_from_day`, `last_fresh_day`, `read_source`, `state`,
+  `priced_but_stale`, `stale_reason` and `read_prev_day`.
+- **The stored snapshot** now records `venue_reads` (`makeSnapshot`, from the board's
+  `read_at_by_source` / `stale_by_source`), served on `GET /api/prices?snapshot=<day>` as
+  `venue_reads`; a board with no read metadata stores no `venue_reads` key.
+- **`/finding`** shows the line as `id="venues-stale"` and each row's read date/age; when nothing
+  was picked and a stale venue was in today's cheapest set, `reasons[]` carries
+  `stale_venue_carried_rows`. Docs (`/api-docs`), `llms.txt`, the MCP `daily_finding` description
+  and the version wiring move to **48.0.0**. Test: `test/v48.test.mjs`.
+
+> **v46.4 (previous): AntSeed cleared USDC beside the asks** — `GET /api/cleared` and
+> `GET /api/antseed-cleared` (per seller and per model), the Cleared lines on /venues, /prices and
+> /finding, the guarded 4s timeouts and the optional `?onchain=1` cross-check. Details below.
+
+
+> **v47 (in this tree): `/api/usage` MCP tool-call scope.** The 2027-01-01 inconsistency — the day row
+> said `mcp_tool_calls: 7`, the `mcp_tool_calls` block said `total: 45` — was two windows, not a double
+> count or a stale cache: `days[].mcp_tool_calls` is ONE UTC day (the `GROUP BY day, path_group` row)
+> and `mcp_tool_calls.total` / `.tools` are the whole 14-day window (the `toolRows` query). Nothing was
+> wrong with the numbers; the payload did not say which was which. v47 labels it and adds the day:
+> `mcp_tool_calls.scope: "window"`, `window_days`, `window_from`, `window_to`, `day`, `note`;
+> `mcp_tool_calls.today {day, total, by_tool}` (one UTC day, from the same day rows the day row uses);
+> `today.mcp_tool_calls`; `tools_total`. `mcp_tool_calls.total` is now bounded by the day rows
+> (`sum(days[].mcp_tool_calls) === total`), `mcp_tool_calls.today.total === days[today].mcp_tool_calls
+> === today.mcp_tool_calls`, and `mcp_tool_calls.today.by_tool` sums to that day (null when the read
+> carried no per-day tool rows, never a made-up empty list). No existing key changed meaning or shape;
+> `/api/usage` adds one small per-day D1 query and stays ~10.8 KB. The `source` note, `note`,
+> `/api-docs`, `llms.txt` and the MCP initialize note say the same. Test: `test/v47-usage-scope.test.mjs`.
 
 ## What's new in v46 (v46.4 = the current shape of `GET /api/antseed-cleared`)
 

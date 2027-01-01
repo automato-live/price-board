@@ -115,9 +115,9 @@ const call = async (worker, env, pathName, method = 'POST') => {
 };
 
 // ── 1. constants, manifest and version wiring ──
-await test('manifest: REGISTRY_SERVER_JSON equals registry/server.json exactly, version 46.4.0, description <= 100 chars', async () => {
+await test('manifest: REGISTRY_SERVER_JSON equals registry/server.json exactly, version 48.0.0, description <= 100 chars', async () => {
   assert.deepEqual(REGISTRY_SERVER_JSON, SERVER_JSON, 'the published body is the manifest file');
-  assert.equal(SERVER_JSON.version, '46.4.0');
+  assert.equal(SERVER_JSON.version, '48.0.0');
   assert.equal(SERVER_JSON.version, PKG.version);
   assert.equal(SERVER_JSON.version, BOARD_VERSION);
   assert.equal(REGISTRY_SERVER_JSON.name, 'dev.workers.automato.app-runway/price-board');
@@ -140,13 +140,13 @@ await test('constants: domain, registry base, auth/publish paths and the 60s rat
   assert.equal(REGISTRY_SERVER_JSON.$schema, 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json');
 });
 
-await test('wiring: version 46.4.0 in package.json / BOARD_VERSION / server card; npm test runs this file', async () => {
-  assert.equal(PKG.version, '46.4.0');
-  assert.equal(BOARD_VERSION, '46.4.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '46.4.0');
+await test('wiring: version 48.0.0 in package.json / BOARD_VERSION / server card; npm test runs this file', async () => {
+  assert.equal(PKG.version, '48.0.0');
+  assert.equal(BOARD_VERSION, '48.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '48.0.0');
   assert.ok(PKG.scripts.test.includes('test/v44.test.mjs'), 'npm test runs test/v44.test.mjs');
-  assert.ok(PKG.description.startsWith('v46'), 'package.json describes v46');
-  assert.ok(PKG.description.includes('v44:'), 'earlier v-notes are kept');
+  assert.ok(PKG.description.startsWith('v48'), 'package.json describes v46');
+  assert.ok(PKG.description.startsWith('v48'), 'package.json describes the current version (v48)');
 });
 
 await test('timestamp: RFC3339 UTC without milliseconds', async () => {

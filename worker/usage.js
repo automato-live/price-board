@@ -16,7 +16,11 @@
 
 export const USAGE_WINDOW_DAYS = 14;
 export const USAGE_CACHE_SECONDS = 600; // 10 minutes, the same as the board cache
-export const USAGE_NOTE = 'A day with recorded:false has no rows in request_log (the log started 2026-12-29, or no request arrived): that is not a measured zero. OPTIONS preflight is not counted.';
+export const USAGE_NOTE = 'A day with recorded:false has no rows in request_log (the log started 2026-12-29, or no request arrived): that is not a measured zero. OPTIONS preflight is not counted. Scope of the MCP tool call counts (v47): days[].mcp_tool_calls (and today.mcp_tool_calls, and mcp_tool_calls.today.total) are ONE UTC DAY, the row of that day; mcp_tool_calls.total and mcp_tool_calls.tools are the whole 14-day window (mcp_tool_calls.scope "window", window_from..window_to), never one day. The two agree by construction: sum(days[].mcp_tool_calls) = mcp_tool_calls.total, and mcp_tool_calls.today.total = the today row\'s mcp_tool_calls.';
+
+// v47: what mcp_tool_calls.total and mcp_tool_calls.tools cover — the whole window, not the day
+export const MCP_TOOL_CALLS_SCOPE = 'window';
+export const MCP_TOOL_CALLS_NOTE = 'total, tools and tools_total are summed over the whole 14-day window (window_from..window_to); today (today.total, today.by_tool) is one UTC day and always equals the today row\'s mcp_tool_calls (days[].mcp_tool_calls for that day) and today.mcp_tool_calls. For one day use mcp_tool_calls.today or the day row; tools_total is the calls covered by the listed tool names (top 20), total counts every mcp_tool row of the window. today.by_tool is null when the read did not carry per-day tool rows, never a made-up empty list. A day with no tools/call row has 0 and does not mean no traffic.';
 
 // v19: the client label on a tools/call row whose Mcp-Session-Id matched no initialize
 export const UNATTRIBUTED = 'unattributed';
@@ -515,6 +519,21 @@ export function summarizeUsage(input, { today, days } = {}) {
     .map((r) => ({ tool: String(r?.tool ?? r?.path ?? ''), calls: num(r?.hits), last_day: r?.last_day ?? null }))
     .filter((t) => t.tool && t.calls > 0)
     .sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool));
+  // v47: one UTC day's tool calls, from the SAME day rows the day row reports (so the two can never
+  // disagree about a day). toolRows above are the whole 14-day window, which is what 2027-01-01's
+  // "7 in the day row vs 45 in the block" was: the block's total is the window, the row is the day.
+  const toolSum = tools.reduce((s, t) => s + t.calls, 0);
+  const windowDayToolCalls = dayArr.reduce((s, d) => s + num(d.mcp_tool_calls), 0);
+  // the day rows are the canonical per-day count: when they carry mcp_tool rows they bound the
+  // window total (the tools list is capped at 20 names); with no day rows at all (a partial read
+  // in a test fixture) the listed tools are all we have
+  const mcpToolTotal = Math.max(toolSum, windowDayToolCalls);
+  const todayToolTotal = num(todayRec.mcp_tool_calls);
+  const todayToolsKnown = Array.isArray(input?.todayToolRows);
+  const todayTools = (todayToolsKnown ? input.todayToolRows : [])
+    .map((r) => ({ tool: String(r?.tool ?? r?.path ?? ''), calls: num(r?.hits) }))
+    .filter((t) => t.tool && t.calls > 0)
+    .sort((a, b) => b.calls - a.calls || a.tool.localeCompare(b.tool));
   // v14: which JSON-RPC methods and which clients (initialize params.clientInfo.name) reached /mcp
   const methods = (Array.isArray(input?.methodRows) ? input.methodRows : [])
     .map((r) => ({ method: String(r?.method ?? r?.path ?? ''), calls: num(r?.hits), last_day: r?.last_day ?? null }))
@@ -558,7 +577,7 @@ export function summarizeUsage(input, { today, days } = {}) {
     : mcpSessionSummary({
       callRows: Array.isArray(callRowsIn) ? callRowsIn : [],
       sessionRows: Array.isArray(sessionRowsIn) ? sessionRowsIn : [],
-      totalCalls: tools.reduce((s, t) => s + t.calls, 0),
+      totalCalls: mcpToolTotal,
     });
   return {
     day: today,
@@ -581,12 +600,26 @@ export function summarizeUsage(input, { today, days } = {}) {
       sitemap_hits: todayRec.sitemap_hits,
       tool_calls: todayRec.tool_calls,
       other: todayRec.other,
+      // v47: the same per-day tool call count as days[today].mcp_tool_calls (one UTC day), so the
+      // today block never has to be read from the 14-day window figure in mcp_tool_calls.total
+      mcp_tool_calls: todayRec.mcp_tool_calls,
       top_paths: topPaths,
       top_referers: refs(input?.refererTodayRows),
     },
     top_referers_14d: refs(input?.refererRangeRows),
     mcp_tool_calls: {
-      total: tools.reduce((s, t) => s + t.calls, 0),
+      // v47: scope is spelled out because total/tools cover the whole 14-day window, never one
+      // day: sum(days[].mcp_tool_calls) = total, and today (one UTC day) = days[today].mcp_tool_calls
+      // = today.mcp_tool_calls. For a single day read today.total, today.by_tool or the day row.
+      total: mcpToolTotal,
+      scope: MCP_TOOL_CALLS_SCOPE,
+      window_days: dayList.length,
+      window_from: dayList[0] ?? null,
+      window_to: dayList[dayList.length - 1] ?? null,
+      day: today,
+      today: { day: today, total: todayToolTotal, by_tool: todayToolsKnown ? todayTools : null },
+      tools_total: toolSum,
+      note: MCP_TOOL_CALLS_NOTE,
       tools,
       // v19: client -> { tool -> calls }, from the Mcp-Session-Id the tools/call carried. A call
       // with no known session is 'unattributed' (never guessed); unattributed is its call count.

@@ -1403,6 +1403,9 @@ async function loadUsage(env, today) {
     const refererTodayRows = await env.DB.prepare("SELECT referer_host, SUM(hits) AS hits FROM request_log WHERE day = ? AND referer_host <> '' GROUP BY referer_host ORDER BY SUM(hits) DESC LIMIT 20").bind(today).all();
     const refererRangeRows = await env.DB.prepare("SELECT referer_host, SUM(hits) AS hits FROM request_log WHERE day >= ? AND day <= ? AND referer_host <> '' GROUP BY referer_host ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
     const toolRows = await env.DB.prepare("SELECT path AS tool, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_tool' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
+    // v47: the same per-tool count for TODAY only — the day row's mcp_tool_calls is one UTC day
+    // while toolRows above is the whole 14-day window; this makes the block carry both, labelled
+    const todayToolRows = await env.DB.prepare("SELECT path AS tool, SUM(hits) AS hits FROM request_log WHERE path_group = 'mcp_tool' AND day = ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(today).all();
     // v14: which JSON-RPC methods and which clients reached POST /mcp (same shape as toolRows)
     const methodRows = await env.DB.prepare("SELECT path AS method, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_method' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
     const clientRows = await env.DB.prepare("SELECT path AS client, SUM(hits) AS hits, MAX(day) AS last_day FROM request_log WHERE path_group = 'mcp_client' AND day >= ? AND day <= ? GROUP BY path ORDER BY SUM(hits) DESC LIMIT 20").bind(from, today).all();
@@ -1433,6 +1436,7 @@ async function loadUsage(env, today) {
       refererTodayRows: refererTodayRows?.results ?? [],
       refererRangeRows: refererRangeRows?.results ?? [],
       toolRows: toolRows?.results ?? [],
+      todayToolRows: todayToolRows?.results ?? [],
       methodRows: methodRows?.results ?? [],
       clientRows: clientRows?.results ?? [],
       byClientRows: byClientRows?.results ?? [],
@@ -2331,6 +2335,9 @@ export function pinnedPricesPayload(snapshot, { origin = '', requestedBy = 'snap
     },
     row_keys: SNAPSHOT_ROW_KEYS,
     counts: snapshot?.counts ?? null,
+    // v48: per-venue read metadata the stored snapshot recorded (read_at / read_date / stale /
+    // carried_from_day / last_fresh_day per venue) — null on a snapshot stored before v48.
+    venue_reads: snapshot?.venue_reads ?? null,
     diem: snapshot?.diem ?? null,
     antseed: snapshot?.antseed ?? null,
     surplus: snapshot?.surplus ?? null,
@@ -3524,7 +3531,7 @@ async function handleApi(req, env, url, boardIn) {
     }
     const data = {
       fetched_at,
-      source: 'D1 request_log: one upserted count row per (day, path_group, path, referer_host, ua_class) — for mcp_tool rows ua_class is the client label from the request\'s Mcp-Session-Id (D1 table mcp_sessions) or "unattributed"; the day is UTC. mcp_tool_calls.sessions / .calls (v22) come from D1 table mcp_calls: one row per tools/call with the argument and result entity tokens (a model slug, source name, venue or model id, at most 40 a side), joined per session id in row order; a call with no session id, or with an id no initialize here issued, is stored sessionless and counted unattributed, never classified',
+      source: 'D1 request_log: one upserted count row per (day, path_group, path, referer_host, ua_class) — for mcp_tool rows ua_class is the client label from the request\'s Mcp-Session-Id (D1 table mcp_sessions) or "unattributed"; the day is UTC. mcp_tool_calls.sessions / .calls (v22) come from D1 table mcp_calls: one row per tools/call with the argument and result entity tokens (a model slug, source name, venue or model id, at most 40 a side), joined per session id in row order; a call with no session id, or with an id no initialize here issued, is stored sessionless and counted unattributed, never classified. v47 scope: days[].mcp_tool_calls, today.mcp_tool_calls and mcp_tool_calls.today.total are ONE UTC day (the today row\'s count, from the same day rows); mcp_tool_calls.total, .tools and .tools_total are the whole 14-day window (scope "window", window_from..window_to) — sum(days[].mcp_tool_calls) = mcp_tool_calls.total, and mcp_tool_calls.today.by_tool is that day\'s calls per tool name',
       cache_seconds: USAGE_CACHE_SECONDS,
       cached: false,
       ...summarizeUsage(raw, { today, days: usageDayWindow(today, USAGE_WINDOW_DAYS) }),

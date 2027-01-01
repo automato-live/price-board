@@ -77,7 +77,7 @@ await test('title and description: title is the board display name; description 
 await test('version: equals package.json and BOARD_VERSION, a concrete semver (never "latest")', async () => {
   assert.equal(DOC.version, PKG.version);
   assert.equal(DOC.version, BOARD_VERSION);
-  assert.equal(DOC.version, '46.4.0');
+  assert.equal(DOC.version, '48.0.0');
   assert.notEqual(DOC.version, 'latest');
   assert.match(DOC.version, /^\d+\.\d+\.\d+$/, 'a specific version, no range');
   assert.ok(DOC.version.length <= 255);
