@@ -22,7 +22,7 @@
 //   (4) a stored snapshot now records venue_reads (makeSnapshot, from the board's
 //       read_at_by_source / stale_by_source) and /api/prices?snapshot= serves it as venue_reads;
 //   (5) /finding shows the line as id="venues-stale"; docs, llms.txt, MCP tool note and version
-//       wiring move to 48.0.0; when nothing was picked and a stale venue was in today's cheapest
+//       wiring move to 49.0.0; when nothing was picked and a stale venue was in today's cheapest
 //       set, reasons[] carries stale_venue_carried_rows.
 
 import assert from 'node:assert/strict';
@@ -492,14 +492,14 @@ await test('MCP: daily_finding returns the same coverage.per_venue and coverage.
   assert.equal(p.coverage.per_venue.deepinfra.read_date, '2026-12-31');
 });
 
-await test('docs wiring (v48): version 48.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name per_venue, venues_stale, priced_but_stale and stale_venue_carried_rows; npm test runs this file', async () => {
-  assert.equal(PKG.version, '48.0.0');
-  assert.equal(BOARD_VERSION, '48.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '48.0.0');
-  assert.ok(PKG.description.startsWith('v48'), 'package.json describes v48');
+await test('docs wiring (v48): version 49.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name per_venue, venues_stale, priced_but_stale and stale_venue_carried_rows; npm test runs this file', async () => {
+  assert.equal(PKG.version, '49.0.0');
+  assert.equal(BOARD_VERSION, '49.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '49.0.0');
+  assert.ok(PKG.description.startsWith('v49'), 'package.json describes v48');
   assert.ok(PKG.scripts.test.includes('test/v48.test.mjs'), 'npm test runs test/v48.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '48.0.0');
+  assert.equal(manifest.version, '49.0.0');
   const docs = await get('/api-docs', {}, envFresh);
   assert.equal(docs.status, 200);
   for (const s of ['coverage.per_venue', 'venues_stale', 'priced_but_stale', 'stale_venue_carried_rows', 'age_days', 'last_fresh_day', 'venue_reads', 'read_source']) {

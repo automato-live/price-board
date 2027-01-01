@@ -1,4 +1,23 @@
-# price-board v48 — per-venue read dates in /api/finding coverage + the priced_but_stale venue state
+# price-board v49 — a cheapest-venue claim never rests on a stale (carried) venue price silently
+
+## What's new in v49 (on top of v48)
+
+v48 says which venues are `priced_but_stale`. v49 makes `/api/finding` and `/api/daily-brief` say so
+whenever the day's cheapest-venue claim rests on one (all additive; the v39 both-days rule, v45
+`venues_lost` and v48 read metadata are untouched):
+
+- **`/api/finding`**: `pick_venue_stale` (boolean) and `pick_stale` (`{venue, label, read_date,
+  age_days}` or `null`) are set when the pick's cheapest venue — `cheapest` and
+  `cheapest_including_asks` (tied venues and the posted-list claim included) — is in
+  `coverage.venues_stale`. `reasons_detail` then carries the code `pick_venue_price_carried`. A
+  fresh pick venue has `pick_venue_stale: false` and `pick_stale: null`.
+- **`/finding`** prints one line `id="pick-stale"` naming the venue and the date its price was read
+  (or that the pick's cheapest venue was read fresh / there was no pick).
+- **`/api/daily-brief`**: the auto-post caption (`post.text`) appends ` (Venue price as of <date>)`
+  **only** when the pick venue is stale; otherwise the caption text is unchanged. `post` also carries
+  `pick_venue_stale` and `pick_stale`.
+- Version, `/api-docs`, `llms.txt`, MCP descriptions and `registry/server.json` move to **49.0.0**;
+  `test/v49.test.mjs` covers fresh vs stale pick venues. No new endpoints, no new pages.
 
 ## What's new in v48 (asked on Farcaster)
 

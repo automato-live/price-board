@@ -119,7 +119,12 @@ export const FINDING_REASONS = {
   all_candidates_skipped_by_power_of_10_guard: 'every candidate with a both-day cheapest move was skipped by the power-of-ten guard (see skipped)',
   lost_venue_affects_cheapest_set: 'a venue that had rows on the baseline day has none today (see coverage.venues_lost) and it was in the baseline day\'s cheapest set for a basket model: it is not a both-day venue, so the cheapest price it posted on the baseline day is not compared against today\'s — the remaining both-day venues are',
   stale_venue_carried_rows: 'a venue lists priced rows today whose rows are carried from a read older than the snapshot day (or its read is marked stale/carried in the snapshot metadata): see coverage.venues_stale — it is priced_but_stale, NOT newly added and NOT lost, but its carried prices are not a fresh read of this day',
+  // v49: the pick's own cheapest venue is priced_but_stale — the claim is flagged, not hidden
+  pick_venue_price_carried: 'the pick\'s cheapest venue (cheapest / cheapest_including_asks, tied venues included) is priced_but_stale: its price was carried from a read older than the snapshot day (see coverage.venues_stale and pick_stale) — the cheapest-venue claim rests on that carried price, not a fresh read of this day',
 };
+
+/** v49: the reason code carried in reasons_detail when the pick's cheapest venue is priced_but_stale. */
+export const FINDING_PICK_STALE_REASON = 'pick_venue_price_carried';
 
 /** The pricing rule, carried in the JSON as `basis` and printed on the page. */
 export const FINDING_BASIS = {
@@ -1262,6 +1267,9 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     pick: null,
     pick_kind: null,
     pick_reason: null,
+    // v49: true when the pick's cheapest venue is priced_but_stale (default false: no pick)
+    pick_venue_stale: false,
+    pick_stale: null,
     reasons,
     reasons_detail: reasons.map((code) => ({ code, meaning: FINDING_REASONS[code] ?? null })),
     model: null,
@@ -1297,7 +1305,7 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
       model_page_url: `${base}/m/${encodeURIComponent(fallback.slug)}`,
       note: 'the top-ranked basket candidate by the same order — NOT a pick: it is here so a reader (or /history) has a model to look at when nothing was picked today',
     } : null,
-    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap, plus venues_lost (v45: the counted coverage-loss line — venues with rows on the previous stored day and none today, split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when a lost venue was in the baseline day\'s cheapest set for a basket model; a lost venue is never a both-day venue and never a price change). v48: coverage.per_venue carries each venue\'s own read time and age (read_at, read_date, age_days, last_fresh_day, read_source, fresh_today, stale, carried, carried_from_day, with today and prev_day blocks), and coverage.venues_stale is the priced_but_stale line — venues with priced rows today whose rows are carried from an older read (read_date older than the snapshot day, or the snapshot metadata marks the read stale/carried): count, venues, labels, state "priced_but_stale", reason_code "stale_venue_carried_rows", affected_models, rows_affected, affects_cheapest_set / affects_including_asks and a reason in words. A priced_but_stale venue is NOT newly added (venues_added) and NOT lost (venues_lost): it has priced rows today, just not a fresh read of this day; its stored rows still take part in the comparison. ?day=<YYYY-MM-DD> (or ?snapshot=<YYYY-MM-DD>) pins a stored day and ?read_at=<ISO> pins the stored snapshot read at that instant (pinned). card_url / card_svg_url are the code-drawn 1200x630 card for THIS stored snapshot (/card/finding.png|svg, pinned to its day and read time).',
+    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap, plus venues_lost (v45: the counted coverage-loss line — venues with rows on the previous stored day and none today, split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when a lost venue was in the baseline day\'s cheapest set for a basket model; a lost venue is never a both-day venue and never a price change). v48: coverage.per_venue carries each venue\'s own read time and age (read_at, read_date, age_days, last_fresh_day, read_source, fresh_today, stale, carried, carried_from_day, with today and prev_day blocks), and coverage.venues_stale is the priced_but_stale line — venues with priced rows today whose rows are carried from an older read (read_date older than the snapshot day, or the snapshot metadata marks the read stale/carried): count, venues, labels, state "priced_but_stale", reason_code "stale_venue_carried_rows", affected_models, rows_affected, affects_cheapest_set / affects_including_asks and a reason in words. A priced_but_stale venue is NOT newly added (venues_added) and NOT lost (venues_lost): it has priced rows today, just not a fresh read of this day; its stored rows still take part in the comparison. ?day=<YYYY-MM-DD> (or ?snapshot=<YYYY-MM-DD>) pins a stored day and ?read_at=<ISO> pins the stored snapshot read at that instant (pinned). card_url / card_svg_url are the code-drawn 1200x630 card for THIS stored snapshot (/card/finding.png|svg, pinned to its day and read time). v49: when the pick\'s cheapest venue (cheapest / cheapest_including_asks, tied venues included) is in coverage.venues_stale, pick_venue_stale is true, pick_stale names it {venue, label, read_date, age_days}, reasons_detail carries the code pick_venue_price_carried, and the /finding page prints the line id="pick-stale" naming the venue and the date its price was read; a fresh pick venue has pick_venue_stale false and pick_stale null — a cheapest-venue claim never rests on a carried venue price without saying so.',
   };
   if (!winner) return basePayload;
   const winnerKey = basket[winner.order]?.key;
@@ -1329,13 +1337,38 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     card_svg_url: `${base}/card/model/${encodeURIComponent(winner.slug)}.svg`,
     model_page_url: `${base}/m/${encodeURIComponent(winner.slug)}`,
   };
+  // v49: never present a cheapest-venue claim that rests on a priced_but_stale venue price without
+  // saying so. The pick's cheapest venue (cheapest / cheapest_including_asks, tied venues and the
+  // posted-list claim included) is checked against coverage.venues_stale.
+  const staleVenues = Array.isArray(coverage.venues_stale?.venues) ? coverage.venues_stale.venues : [];
+  const stalePickVenue = (claim) => {
+    if (!claim) return null;
+    const cands = [claim.venue, ...(Array.isArray(claim.tied_with) ? claim.tied_with : [])].filter(Boolean);
+    return cands.find((v) => staleVenues.includes(v)) ?? null;
+  };
+  const pickedStaleVenue = stalePickVenue(winner.cheapest)
+    ?? stalePickVenue(winner.cheapest_including_asks)
+    ?? stalePickVenue(winner.cheapest_posted_list);
+  const pick_venue_stale = pickedStaleVenue !== null;
+  const pick_stale = pickedStaleVenue
+    ? {
+      venue: pickedStaleVenue,
+      label: coverage.per_venue?.[pickedStaleVenue]?.label ?? coverage.venues?.[pickedStaleVenue]?.label ?? labelOf(pickedStaleVenue),
+      read_date: coverage.per_venue?.[pickedStaleVenue]?.read_date ?? coverage.venues?.[pickedStaleVenue]?.read_date ?? null,
+      age_days: coverage.per_venue?.[pickedStaleVenue]?.age_days ?? coverage.venues?.[pickedStaleVenue]?.age_days ?? null,
+    }
+    : null;
   const payload = {
     ...basePayload,
     pick: model,
     pick_kind: 'both_day_venue_cheapest_move',
     pick_reason: 'posted_list_cheapest_price_moved_on_both_day_venues',
+    pick_venue_stale,
+    pick_stale,
     reasons: [],
-    reasons_detail: [],
+    reasons_detail: pick_venue_stale
+      ? [{ code: FINDING_PICK_STALE_REASON, meaning: FINDING_REASONS[FINDING_PICK_STALE_REASON] ?? null }]
+      : [],
     model,
     venues,
     cheapest: winner.cheapest,
@@ -1375,6 +1408,20 @@ const FINDING_CSS = `<style>
 const usd2 = (v) => (v === null || v === undefined ? 'not listed' : p1m(v));
 const claimOf = (c) => (c ? `${c.label} at ${p1m(c.input_usd)} in / ${p1m(c.output_usd)} out` : 'none');
 const tieTxt = (c) => (c && c.tied ? ` (tied with ${(c.tied_with ?? []).map(labelOf).join(', ')})` : '');
+
+// v49: the one line on /finding that says whether the pick's cheapest venue price was carried
+// from an older read (id="pick-stale"), naming the venue and the date its price was read.
+function pickStaleHtml(f) {
+  const ps = f?.pick_stale ?? null;
+  if (f?.pick_venue_stale === true && ps) {
+    const age = ps.age_days === null || ps.age_days === undefined ? '' : ` (age ${esc(String(ps.age_days))} day${Number(ps.age_days) === 1 ? '' : 's'})`;
+    return `<p class="tiny" id="pick-stale"><span class="pill bad">pick venue price carried</span> The pick's cheapest venue, <b>${esc(ps.label ?? labelOf(ps.venue))}</b>, was read on ${esc(ps.read_date ?? 'an unrecorded date')}${age}, not a fresh read of ${esc(f.day ?? 'this snapshot day')}: the cheapest-venue claim rests on that carried price. <span class="mono">${esc(FINDING_PICK_STALE_REASON)}</span></p>`;
+  }
+  if (f?.model) {
+    return `<p class="tiny muted" id="pick-stale">The pick's cheapest venue was read fresh for ${esc(f.day ?? 'this snapshot day')}: its cheapest-venue claim does not rest on a carried (stale) venue price.</p>`;
+  }
+  return `<p class="tiny muted" id="pick-stale">No pick on ${esc(f?.day ?? 'this stored day')}: no cheapest-venue claim rests on a carried (stale) venue price.</p>`;
+}
 
 // v39: shared page blocks (used by the picked page and the no-pick page).
 function findingSkippedHtml(f) {
@@ -1498,6 +1545,7 @@ function noPickPageBody(f, base, cleared = null) {
 <h2 style="margin-top:0">Why nothing was picked <span class="tiny muted">— reasons[]</span></h2>
 <ul class="tiny">${reasonsRows || '<li>no reason recorded</li>'}</ul>
 <p class="tiny muted">A model is picked only when the cheapest posted-list price itself moved between the two stored days on a posted-list venue stored on BOTH days. Otherwise pick is null and the reasons above say why: the board never turns a venue appearing, a growing tie or a missing day into a change.</p>
+${pickStaleHtml(f)}
 </section>
 ${coveragePanelHtml(f, cleared)}
 ${findingSkippedHtml(f)}
@@ -1601,6 +1649,7 @@ export function findingPageHtml({ f = null, origin = '', fetchedAt = null, clear
 <div class="fd-claim"><div class="k">cheapest including asks — all five venues, AntSeed's seller ask included</div>
 <div class="v">${esc(cia ? `${cia.label} · ${p1m(cia.input_usd)} in / ${p1m(cia.output_usd)} out${cia.kind === 'ask' ? ' (seller ask)' : ''}` : 'not listed')}</div>
 <div class="n">${esc(cia ? `kind: ${cia.kind}${cia.tied ? ` · tied with ${(cia.tied_with ?? []).map(labelOf).join(', ')}` : ''}${cia.kind === 'ask' ? ' — AntSeed is ONE SELLER\'S ASK, never a posted list price' : ''}` : 'not listed')}</div></div>
+${pickStaleHtml(f)}
 <p class="tiny muted">${esc(FINDING_PRICING_RULE)}</p>
 </section>
 <section class="panel" id="venues">

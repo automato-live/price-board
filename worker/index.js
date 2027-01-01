@@ -1902,6 +1902,17 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
     };
   }
   const base = String(origin ?? '').replace(/\/+$/, '') || BRIEF_BOARD_URL;
+  // v49: the auto-post caption must say when the pick's cheapest venue price is carried from an
+  // older read. The finding is computed from the same two stored snapshots; with a fresh pick
+  // venue (or no pick) the caption text is unchanged.
+  let pickStale = null;
+  try {
+    const finding = dailyFinding([pair.prev, pair.cur].filter(Boolean), { origin: base });
+    if (finding && finding.pick_venue_stale === true && finding.pick_stale) pickStale = finding.pick_stale;
+  } catch { pickStale = null; }
+  const captionText = pickStale
+    ? `${computed.text} (Venue price as of ${pickStale.read_date ?? 'an earlier read'})`
+    : computed.text;
   const body = {
     fetched_at,
     source: 'D1 table snapshots: one row per UTC day, written by the daily cron at 00:05 UTC or the first request of the day',
@@ -1914,13 +1925,17 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
     post: {
       day: computed.day,
       prev_day: computed.prev_day,
-      text: computed.text,
-      text_chars: computed.text.length,
+      text: captionText,
+      text_chars: captionText.length,
       headline: computed.headline,
       card_png: `${base}/card/brief.png`,
       card_svg: `${base}/card/brief.svg`,
       board_url: base,
-      checked: checkTextAgainstBrief(computed, computed.text).ok === true,
+      checked: checkTextAgainstBrief(computed, captionText).ok === true,
+      // v49: true only when the pick's cheapest venue price is carried from an older read; the
+      // caption then ends with "(Venue price as of <date>)"
+      pick_venue_stale: Boolean(pickStale),
+      pick_stale: pickStale,
       // v16 (gohort's rule): on a low-coverage day the one direction word a post may carry is the
       // one read off the row-backed move it names; the day total and the gap are never posted
       direction_words: computed.low_coverage === true

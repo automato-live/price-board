@@ -12,7 +12,7 @@
 //   (3) when nothing was picked and a lost venue was in the baseline day's cheapest set for a
 //       basket model, reasons[] carries lost_venue_affects_cheapest_set;
 //   (4) the /finding page shows the counted line (id="venues-lost"); docs, MCP description and the
-//       version wiring move to 48.0.0.
+//       version wiring move to 49.0.0.
 // A lost venue is NOT a both-day venue: it is never compared and never a price change.
 //
 // Fixtures: a DeepInfra read that failed today (counts.deepinfra_priced null) after listing rows on
@@ -416,14 +416,14 @@ await test('MCP: daily_finding returns the same coverage.venues_lost as /api/fin
   assert.deepEqual(p.coverage.venues_lost.venues, ['deepinfra']);
 });
 
-await test('docs wiring: version 48.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name venues_lost; npm test runs this file', async () => {
-  assert.equal(PKG.version, '48.0.0');
-  assert.equal(BOARD_VERSION, '48.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '48.0.0');
-  assert.ok(PKG.description.startsWith('v48'), 'package.json describes v48 (v45 wiring kept: venues_lost still named below)');
+await test('docs wiring: version 49.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name venues_lost; npm test runs this file', async () => {
+  assert.equal(PKG.version, '49.0.0');
+  assert.equal(BOARD_VERSION, '49.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '49.0.0');
+  assert.ok(PKG.description.startsWith('v49'), 'package.json describes v48 (v45 wiring kept: venues_lost still named below)');
   assert.ok(PKG.scripts.test.includes('test/v45.test.mjs'), 'npm test runs test/v45.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '48.0.0');
+  assert.equal(manifest.version, '49.0.0');
   const docs = await get('/api-docs', {}, envNormal);
   assert.equal(docs.status, 200);
   for (const s of ['venues_lost', 'v45 coverage loss', 'lost_reason', 'source_unavailable', 'no_rows_today', 'affected_models', 'lost_venue_affects_cheapest_set', 'source_today']) {
