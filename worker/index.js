@@ -139,15 +139,23 @@ import { registryAuthMarker, publishToRegistry, registryPublishHttpStatus } from
 // v46: cleared volume next to AntSeed asks — /api/cleared, MCP cleared_volume and the Cleared lines
 // on /venues, /prices and /finding, from antseedstats.com /api/v1/models (CC BY 4.0).
 import { parseAntSeedModels, clearedPayload, clearedSentence, findingClearedLine, parseClearedN, CLEARED_MODELS_URL, CLEARED_MAX_MODELS } from './cleared.js';
-// v46: AntSeed CLEARED USDC volume ON BASE, per seller — Transfer logs INTO each seller wallet over
-// a stated block window (GET /api/antseed-cleared and the Cleared column on /venues).
+// v46: AntSeed CLEARED USDC volume ON BASE, per seller — the AntseedChannels contract's ChannelSettled
+// logs for each seller wallet over a stated block window (GET /api/antseed-cleared and the Cleared
+// column on /venues).
 import {
   fetchAntSeedCleared, fetchAntSeedOnchainCrosscheck, onchainUnavailable, sellerAsksFromListings,
-  antseedClearedSentence, onchainCrosscheckSentence, clearedCell, sellerTableRows,
-  ANTSEED_SELLERS_URL, BASE_RPC_URL, BASE_USDC, CLEARED_WINDOW_BLOCKS, CLEARED_MAX_SELLERS, ONCHAIN_NOTE,
+  antseedClearedSentence, onchainCrosscheckSentence, clearedCell, sellerTableRows, sellersClearedUnavailable,
+  ANTSEED_SELLERS_URL, BASE_RPC_URL, CLEARED_WINDOW_BLOCKS, CLEARED_MAX_SELLERS, ONCHAIN_NOTE,
   CLEARED_SELLERS_NOTE, SELLERS_LICENSE, CROSSCHECK_BUDGET_MS, CROSSCHECK_ATTEMPT_TIMEOUT_MS,
-  CROSSCHECK_MAX_RETRIES, CROSSCHECK_RETRY_DELAYS_MS, CROSSCHECK_MAX_LOGS_CALLS,
+  CROSSCHECK_MAX_RETRIES, CROSSCHECK_RETRY_DELAYS_MS, CROSSCHECK_MAX_LOGS_CALLS, CROSSCHECK_MIN_WINDOW_BLOCKS,
+  ANTSEED_SELLERS_TIMEOUT_MS,
 } from './antseed-cleared.js';
+
+// v46.4: every antseedstats.com call in this file carries an explicit short timeout (~4s), so a
+// slow antseedstats host can never hang a route — the board read (getJson) and the cleared read
+// (fetchAntSeedCleared, which takes ANTSEED_SELLERS_TIMEOUT_MS) both abort and come back as
+// unavailable (nulls), never a 500, never a hang, never 0.
+const ANTSEED_HTTP_TIMEOUT_MS = 4000;
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -388,12 +396,12 @@ async function readAntSeed() {
   const out = { ok: false, fetched_at: nowIso(), source: 'antseedstats.com/api/v1' };
   try {
     // trusted listings: the cheapest offer per model, up to the API's 1000-row page cap
-    const p1 = await getJson(URLS.antseedPrices);
+    const p1 = await getJson(URLS.antseedPrices, ANTSEED_HTTP_TIMEOUT_MS);
     let listings = Array.isArray(p1?.data?.listings) ? p1.data.listings : [];
     const total = Number(p1?.data?.total ?? listings.length);
     if (total > listings.length && listings.length >= 1000) {
       try {
-        const p2 = await getJson(`${URLS.antseedPrices}&offset=${listings.length}`);
+        const p2 = await getJson(`${URLS.antseedPrices}&offset=${listings.length}`, ANTSEED_HTTP_TIMEOUT_MS);
         if (Array.isArray(p2?.data?.listings)) listings = listings.concat(p2.data.listings);
       } catch { /* a partial list is still a list; say so below */ }
     }
@@ -416,7 +424,7 @@ async function readAntSeed() {
   // summary + top sellers: each is a bonus on its own; a failure empties that part, never the board
   // v46: the per-model cleared volume read (what buyers settled, 24h window) rides the same block;
   // its failure empties only that part, never turns a settled figure into 0
-  const [sumRes, selRes, modRes] = await Promise.allSettled([getJson(URLS.antseedSummary), getJson(URLS.antseedSellers), getJson(URLS.antseedClearedModels)]);
+  const [sumRes, selRes, modRes] = await Promise.allSettled([getJson(URLS.antseedSummary, ANTSEED_HTTP_TIMEOUT_MS), getJson(URLS.antseedSellers, ANTSEED_HTTP_TIMEOUT_MS), getJson(URLS.antseedClearedModels, ANTSEED_HTTP_TIMEOUT_MS)]);
   if (sumRes.status === 'fulfilled') {
     const s = sumRes.value;
     const d = s?.data ?? {};
@@ -1684,6 +1692,36 @@ const html = (body, status = 200) =>
     headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=120' },
   });
 
+/** v46.4: an upstream failure inside any route never leaves as a 500 JSON body. An HTML route
+ *  renders a small self-contained unavailable page (200) with a reload link; a JSON route answers
+ *  200 with the board's unavailable convention (ok:false, unavailable:true, fetched_at) and /mcp
+ *  a JSON-RPC internal error — never the generic 500 "board failed". Text feeds answer plain text. */
+const escapeHtmlStr = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+export function routeUnavailableHtml(origin = '', path = '/', e = null) {
+  const detail = escapeHtmlStr(String(e?.message ?? e ?? 'unavailable').slice(0, 140));
+  const link = escapeHtmlStr(path || '/');
+  return html(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>The board is unavailable right now — inference price board</title></head><body style="font:15px/1.45 system-ui;background:#0e1116;color:#e6edf3;padding:16px;max-width:720px;margin:0 auto"><h1>The board is <em>unavailable</em> right now</h1><p><span style="display:inline-block;padding:1px 8px;border-radius:9px;background:#5a1e1e;color:#ffb3b3">unavailable</span> The upstream read failed (${detail}); nothing on this page is shown as 0. Try again in a minute.</p><p><a href="${link}" style="color:#79c0ff">reload ${link}</a> · <a href="/" style="color:#79c0ff">the price board</a> · <a href="/api/prices" style="color:#79c0ff">/api/prices</a></p></body></html>`);
+}
+export function routeUnavailableResponse(request, url, e) {
+  const fetched_at = nowIso();
+  const detail = String(e?.message ?? e ?? 'unavailable').slice(0, 140);
+  let p = '/';
+  let origin = '';
+  try { p = url?.pathname ?? new URL(request.url).pathname; } catch { p = '/'; }
+  try { origin = url?.origin ?? new URL(request.url).origin; } catch { origin = ''; }
+  const isJson = p === '/api' || p.startsWith('/api/') || p === '/mcp' || p === '/mcp/' || p.startsWith('/.well-known/') || p === '/cards' || p === '/cards/' || p === '/card' || p === '/card/' || p.startsWith('/card/');
+  if (isJson) {
+    if (p === '/mcp' || p === '/mcp/') {
+      return json({ jsonrpc: '2.0', id: null, error: { code: -32603, message: `board unavailable: ${detail}` } }, 200, { 'cache-control': 'no-store' });
+    }
+    return json({ ok: false, unavailable: true, error: 'board unavailable', detail, fetched_at }, 200, { 'cache-control': 'no-store' });
+  }
+  if (p === '/llms.txt' || p === '/feed.xml' || p === '/sitemap.xml') {
+    return new Response(`board unavailable right now (${detail}); try again in a minute.\n`, { status: 200, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
+  }
+  return routeUnavailableHtml(origin, p, e);
+}
+
 function csvCell(v) {
   if (v === null || v === undefined) return '';
   const s = String(v);
@@ -2512,28 +2550,34 @@ async function mcpToolVenueSpread(args, env, board) {
 }
 
 // ── v46: AntSeed CLEARED USDC per seller (GET /api/antseed-cleared, the /venues seller table) ────
-// v46.3 PRIMARY: antseedstats.com/api/v1/sellers (CC BY 4.0, chain-indexed figures) — each seller
+// v46.4 PRIMARY: antseedstats.com/api/v1/sellers (CC BY 4.0, chain-indexed figures) — each seller
 // row carries cleared_usdc_24h / cleared_usdc_7d / cleared_usdc_all_time, settles, requests,
 // reputation, organic and its cheapest paid ask beside them, with read_at and the source block.
-// Optional ?onchain=1 adds a direct Base eth_getLogs cross-check (short budget, never blocks or
-// fails the main response; its nulls/reasons sit in a crosscheck block, never cached).
+// Optional ?onchain=1 adds the AntseedChannels ChannelSettled cross-check on Base (24h = 432,000
+// Base blocks at 200ms per block): short budget and call cap, never blocks or fails the main
+// response; its own 10-minute D1 cache (?fresh=1 bypasses); its nulls/reasons sit in a crosscheck
+// block, never 0.
 // Cache: a successful PRIMARY read is kept in D1 for 10 minutes (table antseed_cleared_cache,
 // keyed by a 10-minute bucket) and in memory for 5 minutes, so repeat page and API hits serve the
 // cached read with its original read_at and make NO upstream fetch; ?fresh=1 bypasses both. A
 // failed read is never cached in D1 (memory keeps it 30s); every figure is null, never 0.
+// v46.4: when the fresh read fails and a cached good read exists, that cached read is served with
+// stale:true and its ORIGINAL read_at; with no cached read the body is a JSON ok:false with every
+// figure null. The handler is fully wrapped: it never throws out of the route.
 const antseedClearedMem = new WeakMap(); // env -> { at, payload, inflight }
 const ANTSEED_CLEARED_TTL_MS = 5 * 60 * 1000;
 const ANTSEED_CLEARED_D1_TTL_MS = 10 * 60 * 1000;
 const ANTSEED_CLEARED_FAIL_TTL_MS = 30 * 1000;
 const ANTSEED_CLEARED_CACHE_DDL = 'CREATE TABLE IF NOT EXISTS antseed_cleared_cache (bucket INTEGER PRIMARY KEY, read_at TEXT NOT NULL, cached_at INTEGER NOT NULL, payload TEXT NOT NULL)';
+const ANTSEED_ONCHAIN_CACHE_DDL = 'CREATE TABLE IF NOT EXISTS antseed_cleared_onchain_cache (bucket INTEGER PRIMARY KEY, read_at TEXT NOT NULL, cached_at INTEGER NOT NULL, payload TEXT NOT NULL)';
 const antseedClearedBucket = (ms = Date.now()) => Math.floor(ms / ANTSEED_CLEARED_D1_TTL_MS);
+const onchainClearedBucket = (ms = Date.now()) => Math.floor(ms / ANTSEED_CLEARED_D1_TTL_MS);
 
-async function readAntSeedClearedD1(env, ms = Date.now()) {
+/** One cached payload row from a cache table (only ok:true reads are ever stored). */
+async function readClearedCacheRow(env, table, bucket) {
   if (!env || !env.DB || typeof env.DB.prepare !== 'function') return null;
   try {
-    const bucket = antseedClearedBucket(ms);
-    await env.DB.prepare(ANTSEED_CLEARED_CACHE_DDL).run();
-    const row = await env.DB.prepare('SELECT payload, read_at, cached_at FROM antseed_cleared_cache WHERE bucket = ?').bind(bucket).first();
+    const row = await env.DB.prepare(`SELECT payload, read_at, cached_at FROM ${table} WHERE bucket = ?`).bind(bucket).first();
     if (!row || typeof row.payload !== 'string') return null;
     let payload;
     try { payload = JSON.parse(row.payload); } catch { return null; }
@@ -2542,16 +2586,52 @@ async function readAntSeedClearedD1(env, ms = Date.now()) {
   } catch { return null; }
 }
 
-async function writeAntSeedClearedD1(env, payload, ms = Date.now()) {
+/** The newest cached good read in a cache table (any bucket), for the stale fallback when a fresh
+ *  read fails. null when there is none. */
+async function readClearedCacheLast(env, table) {
+  if (!env || !env.DB || typeof env.DB.prepare !== 'function') return null;
+  try {
+    const row = await env.DB.prepare(`SELECT payload, read_at, cached_at, bucket FROM ${table} ORDER BY bucket DESC LIMIT 1`).first();
+    if (!row || typeof row.payload !== 'string') return null;
+    let payload;
+    try { payload = JSON.parse(row.payload); } catch { return null; }
+    if (!payload || payload.ok !== true) return null;
+    return { payload, bucket: row.bucket ?? null, cached_at: row.cached_at ?? null, read_at: row.read_at ?? payload.read_at ?? null };
+  } catch { return null; }
+}
+
+async function writeClearedCacheRow(env, table, ddl, payload, ms = Date.now(), bucket = null) {
   if (!env || !env.DB || typeof env.DB.prepare !== 'function' || !payload || payload.ok !== true) return false;
   try {
-    const bucket = antseedClearedBucket(ms);
-    await env.DB.prepare(ANTSEED_CLEARED_CACHE_DDL).run();
-    await env.DB.prepare('INSERT OR REPLACE INTO antseed_cleared_cache (bucket, read_at, cached_at, payload) VALUES (?, ?, ?, ?)')
-      .bind(bucket, String(payload.read_at ?? ''), ms, JSON.stringify(payload)).run();
-    await env.DB.prepare('DELETE FROM antseed_cleared_cache WHERE bucket < ?').bind(bucket - 12).run();
+    const b = bucket === null ? antseedClearedBucket(ms) : bucket;
+    await env.DB.prepare(ddl).run();
+    await env.DB.prepare(`INSERT OR REPLACE INTO ${table} (bucket, read_at, cached_at, payload) VALUES (?, ?, ?, ?)`)
+      .bind(b, String(payload.read_at ?? ''), ms, JSON.stringify(payload)).run();
+    await env.DB.prepare(`DELETE FROM ${table} WHERE bucket < ?`).bind(b - 12).run();
     return true;
   } catch { return false; }
+}
+
+async function readAntSeedClearedD1(env, ms = Date.now()) {
+  return readClearedCacheRow(env, 'antseed_cleared_cache', antseedClearedBucket(ms));
+}
+
+async function writeAntSeedClearedD1(env, payload, ms = Date.now()) {
+  return writeClearedCacheRow(env, 'antseed_cleared_cache', ANTSEED_CLEARED_CACHE_DDL, payload, ms, antseedClearedBucket(ms));
+}
+
+/** The cache block a body carries when a cached good read is served after a failed fresh read. */
+function staleCacheBlock(row, ms = Date.now()) {
+  const cachedAt = row.cached_at === null || row.cached_at === undefined ? null : Number(row.cached_at);
+  return {
+    hit: true,
+    store: 'd1',
+    stale: true,
+    bucket: row.bucket ?? null,
+    read_at: row.payload?.read_at ?? row.read_at ?? null,
+    cached_at: cachedAt === null || !Number.isFinite(cachedAt) ? null : new Date(cachedAt).toISOString(),
+    age_seconds: cachedAt === null || !Number.isFinite(cachedAt) ? null : Math.max(0, Math.round((ms - cachedAt) / 1000)),
+  };
 }
 
 /** The asks are the board's cheapest paid ask per seller; a cached read keeps its own settled
@@ -2563,13 +2643,28 @@ function withClearedAsks(payload, asks) {
   return { ...payload, sellers: payload.sellers.map((s) => (s && s.address && asks[s.address] ? { ...s, ask: asks[s.address] } : s)) };
 }
 
-/** The optional direct Base cross-check for ?onchain=1: a short wall-clock budget, never
- *  throws, never fails the main response. Its figures (or its nulls and reasons) go in the
- *  response's crosscheck block, outside the D1 cache. */
-async function runAntSeedOnchainCrosscheck(asks = null) {
+/** The optional AntseedChannels cross-check for ?onchain=1: its own wall-clock budget and call cap,
+ *  never throws, never fails the main response. A successful read is cached 10 minutes in D1
+ *  (table antseed_cleared_onchain_cache); ?fresh=1 bypasses it. When a fresh read fails and a
+ *  cached good one exists, the cached one is served with stale:true and its original read_at. Its
+ *  figures (or its nulls and reasons) go in the response's crosscheck block. */
+async function runAntSeedOnchainCrosscheck(asks = null, { env = null, fresh = false } = {}) {
   const readAt = nowIso();
+  const ms = Date.now();
+  const noCache = { hit: false, store: null, stale: false, bucket: onchainClearedBucket(ms), read_at: null, cached_at: null, age_seconds: null };
   try {
-    return await fetchAntSeedOnchainCrosscheck({
+    if (!fresh && env) {
+      const hit = await readClearedCacheRow(env, 'antseed_cleared_onchain_cache', onchainClearedBucket(ms));
+      if (hit) {
+        const cachedAt = hit.cached_at === null || hit.cached_at === undefined ? null : Number(hit.cached_at);
+        return {
+          ...withClearedAsks(hit.payload, asks),
+          stale: false,
+          cache: { hit: true, store: 'd1', stale: false, bucket: hit.bucket, read_at: hit.read_at, cached_at: cachedAt === null || !Number.isFinite(cachedAt) ? null : new Date(cachedAt).toISOString(), age_seconds: cachedAt === null || !Number.isFinite(cachedAt) ? null : Math.max(0, Math.round((ms - cachedAt) / 1000)) },
+        };
+      }
+    }
+    const out = await fetchAntSeedOnchainCrosscheck({
       sellersUrl: ANTSEED_SELLERS_URL,
       rpcUrl: BASE_RPC_URL,
       blocks: CLEARED_WINDOW_BLOCKS,
@@ -2580,17 +2675,55 @@ async function runAntSeedOnchainCrosscheck(asks = null) {
       maxRetries: CROSSCHECK_MAX_RETRIES,
       retryDelaysMs: CROSSCHECK_RETRY_DELAYS_MS,
       budgetMs: CROSSCHECK_BUDGET_MS,
+      minWindowBlocks: CROSSCHECK_MIN_WINDOW_BLOCKS,
       maxLogsCalls: CROSSCHECK_MAX_LOGS_CALLS,
     });
+    if (out && out.ok === true) {
+      const saved = env ? await writeClearedCacheRow(env, 'antseed_cleared_onchain_cache', ANTSEED_ONCHAIN_CACHE_DDL, out, ms, onchainClearedBucket(ms)) : false;
+      return { ...out, stale: false, cache: { hit: false, store: saved ? 'd1' : null, stale: false, bucket: onchainClearedBucket(ms), read_at: out.read_at ?? null, cached_at: saved ? new Date(ms).toISOString() : null, age_seconds: 0 } };
+    }
+    // the fresh cross-check failed: serve the last cached good one (stale, original read_at) if any
+    const last = env ? await readClearedCacheLast(env, 'antseed_cleared_onchain_cache') : null;
+    if (last) return { ...withClearedAsks(last.payload, asks), stale: true, stale_reason: String(out?.error ?? 'unavailable').slice(0, 140), cache: staleCacheBlock(last, ms) };
+    return { ...(out ?? onchainUnavailable({ readAt, fetchedAt: nowIso(), rpc: BASE_RPC_URL, blocks: CLEARED_WINDOW_BLOCKS, error: 'unavailable' })), stale: false, cache: noCache };
   } catch (e) {
-    return onchainUnavailable({
-      readAt,
-      fetchedAt: nowIso(),
-      rpc: BASE_RPC_URL,
-      blocks: CLEARED_WINDOW_BLOCKS,
-      error: String(e?.message ?? e ?? 'unavailable').slice(0, 140),
-    });
+    let last = null;
+    try { last = env ? await readClearedCacheLast(env, 'antseed_cleared_onchain_cache') : null; } catch { last = null; }
+    if (last) return { ...withClearedAsks(last.payload, asks), stale: true, stale_reason: String(e?.message ?? e ?? 'unavailable').slice(0, 140), cache: staleCacheBlock(last, ms) };
+    return {
+      ...onchainUnavailable({ readAt, fetchedAt: nowIso(), rpc: BASE_RPC_URL, blocks: CLEARED_WINDOW_BLOCKS, error: String(e?.message ?? e ?? 'unavailable').slice(0, 140) }),
+      stale: false,
+      cache: noCache,
+    };
   }
+}
+
+/** The body served when the primary read could not be made at all (a thrown error): the last
+ *  cached good read with stale:true and its ORIGINAL read_at when one exists, else an honest
+ *  ok:false body with every figure null (never the generic 500 "board failed"). Never throws. */
+async function antseedClearedStaleOrUnavailable(env, error, { ms = Date.now() } = {}) {
+  const why = String(error?.message ?? error ?? 'unavailable').slice(0, 140);
+  let last = null;
+  try { last = env ? await readClearedCacheLast(env, 'antseed_cleared_cache') : null; } catch { last = null; }
+  if (last && last.payload) {
+    return {
+      ...last.payload,
+      fetched_at: new Date(ms).toISOString(),
+      read_at: last.payload.read_at ?? last.read_at ?? null,
+      ok: true,
+      unavailable: false,
+      stale: true,
+      stale_reason: why,
+      cache: staleCacheBlock(last, ms),
+      note: CLEARED_SELLERS_NOTE,
+    };
+  }
+  const at = new Date(ms).toISOString();
+  return {
+    ...sellersClearedUnavailable({ readAt: at, fetchedAt: at, error: why }),
+    stale: false,
+    cache: { hit: false, store: null, stale: false, bucket: null, read_at: null, cached_at: null, age_seconds: null },
+  };
 }
 
 async function readAntSeedCleared(env, board = null, { fresh = false, nowMs = Date.now, onchain = false } = {}) {
@@ -2598,70 +2731,145 @@ async function readAntSeedCleared(env, board = null, { fresh = false, nowMs = Da
   const asks = board?.antseed_seller_asks ?? null;
   const mem = antseedClearedMem.get(key) ?? { at: 0, payload: null, inflight: null };
   antseedClearedMem.set(key, mem);
-  const memTtl = (p) => (p && p.ok === true ? ANTSEED_CLEARED_TTL_MS : ANTSEED_CLEARED_FAIL_TTL_MS);
+  const memTtl = (p) => (p && p.ok === true && p.stale !== true ? ANTSEED_CLEARED_TTL_MS : ANTSEED_CLEARED_FAIL_TTL_MS);
   const finish = async (payload) => {
     const base = withClearedAsks(payload, asks);
     if (!onchain) return base;
-    // ?onchain=1: the direct Base read runs beside the primary, with its own short budget; it can
-    // never block or fail the main response (runAntSeedOnchainCrosscheck never throws) and is
-    // never written to the cache.
-    const crosscheck = await runAntSeedOnchainCrosscheck(asks);
+    // ?onchain=1: the AntseedChannels cross-check runs beside the primary, with its own budget and
+    // its own 10-minute D1 cache; it can never block or fail the main response.
+    let crosscheck;
+    try {
+      crosscheck = await runAntSeedOnchainCrosscheck(asks, { env, fresh });
+    } catch (e) {
+      crosscheck = { ...onchainUnavailable({ readAt: nowIso(), fetchedAt: nowIso(), rpc: BASE_RPC_URL, blocks: CLEARED_WINDOW_BLOCKS, error: String(e?.message ?? e ?? 'unavailable').slice(0, 140) }), stale: false };
+    }
     return { ...base, crosscheck };
   };
-  if (!fresh && mem.payload && nowMs() - mem.at < memTtl(mem.payload)) {
-    return finish({
-      ...mem.payload,
-      cache: { hit: true, store: 'memory', bucket: antseedClearedBucket(mem.at), read_at: mem.payload.read_at ?? null, cached_at: new Date(mem.at).toISOString(), age_seconds: Math.max(0, Math.round((nowMs() - mem.at) / 1000)) },
-    });
-  }
-  if (mem.inflight && !onchain) return mem.inflight;
-  if (mem.inflight && onchain) {
-    const payload = await mem.inflight;
-    return finish(payload);
-  }
-  mem.inflight = (async () => {
-    try {
-      if (!fresh) {
-        const d1 = await readAntSeedClearedD1(env, nowMs());
-        if (d1) {
-          mem.payload = d1.payload;
-          mem.at = nowMs();
+  try {
+    if (!fresh && mem.payload && nowMs() - mem.at < memTtl(mem.payload)) {
+      return await finish({
+        ...mem.payload,
+        cache: { hit: true, store: 'memory', bucket: antseedClearedBucket(mem.at), read_at: mem.payload.read_at ?? null, cached_at: new Date(mem.at).toISOString(), age_seconds: Math.max(0, Math.round((nowMs() - mem.at) / 1000)) },
+      });
+    }
+    if (mem.inflight && !onchain) return mem.inflight;
+    if (mem.inflight && onchain) {
+      const payload = await mem.inflight;
+      return await finish(payload);
+    }
+    mem.inflight = (async () => {
+      try {
+        if (!fresh) {
+          const d1 = await readAntSeedClearedD1(env, nowMs());
+          if (d1) {
+            mem.payload = d1.payload;
+            mem.at = nowMs();
+            return {
+              ...withClearedAsks(d1.payload, asks),
+              cache: { hit: true, store: 'd1', bucket: d1.bucket, read_at: d1.read_at, cached_at: d1.cached_at, age_seconds: d1.cached_at === null ? null : Math.max(0, Math.round((nowMs() - Number(d1.cached_at)) / 1000)) },
+            };
+          }
+        }
+        let payload;
+        try {
+          payload = await fetchAntSeedCleared({
+            sellersUrl: ANTSEED_SELLERS_URL,
+            maxSellers: CLEARED_MAX_SELLERS,
+            asks,
+            now: nowIso,
+            timeoutMs: ANTSEED_SELLERS_TIMEOUT_MS,
+          });
+        } catch (e) {
+          payload = sellersClearedUnavailable({ readAt: nowIso(), fetchedAt: nowIso(), error: `antseedstats sellers: ${String(e?.message ?? e).slice(0, 120)}` });
+        }
+        const ms = nowMs();
+        if (payload.ok === true) {
+          mem.payload = payload;
+          mem.at = ms;
+          const saved = await writeAntSeedClearedD1(env, payload, ms);
           return {
-            ...withClearedAsks(d1.payload, asks),
-            cache: { hit: true, store: 'd1', bucket: d1.bucket, read_at: d1.read_at, cached_at: d1.cached_at, age_seconds: d1.cached_at === null ? null : Math.max(0, Math.round((nowMs() - Number(d1.cached_at)) / 1000)) },
+            ...payload,
+            stale: false,
+            cache: { hit: false, store: saved ? 'd1' : null, bucket: antseedClearedBucket(ms), read_at: payload.read_at ?? null, cached_at: saved ? new Date(ms).toISOString() : null, age_seconds: 0 },
           };
         }
+        // the fresh read failed: serve the last cached good read (stale, its original read_at) when
+        // one exists, else the ok:false body. Never a 0, never a 500.
+        const stale = await antseedClearedStaleOrUnavailable(env, payload.error ?? 'unavailable', { ms });
+        mem.payload = stale;
+        mem.at = ms;
+        return stale;
+      } finally {
+        mem.inflight = null;
       }
-      let payload;
-      try {
-        payload = await fetchAntSeedCleared({
-          sellersUrl: ANTSEED_SELLERS_URL,
-          maxSellers: CLEARED_MAX_SELLERS,
-          asks,
-          now: nowIso,
-        });
-      } catch (e) {
-        payload = {
-          fetched_at: nowIso(), read_at: nowIso(), ok: false, unavailable: true,
-          error: String(e?.message ?? e).slice(0, 140),
-          source: { url: ANTSEED_SELLERS_URL, license: SELLERS_LICENSE, figures: null, as_of_block: null, as_of_ts: null, indexer_lag_blocks: null, generated_at: null },
-          sellers_total: null, sellers: [], sellers_read: 0, note: CLEARED_SELLERS_NOTE,
-        };
-      }
-      const ms = nowMs();
-      mem.payload = payload;
-      mem.at = ms;
-      const saved = payload.ok === true ? await writeAntSeedClearedD1(env, payload, ms) : false;
-      return {
-        ...payload,
-        cache: { hit: false, store: saved ? 'd1' : null, bucket: antseedClearedBucket(ms), read_at: payload.read_at ?? null, cached_at: saved ? new Date(ms).toISOString() : null, age_seconds: 0 },
-      };
-    } finally {
-      mem.inflight = null;
+    })();
+    const payload = await mem.inflight;
+    return await finish(payload);
+  } catch (e) {
+    // the whole read never throws out of the route: stale cached read, else an honest ok:false body
+    let body;
+    try {
+      body = await antseedClearedStaleOrUnavailable(env, e, { ms: nowMs() });
+    } catch {
+      body = { ...sellersClearedUnavailable({ readAt: nowIso(), fetchedAt: nowIso(), error: String(e?.message ?? e).slice(0, 140) }), stale: false };
     }
-  })();
-  const payload = await mem.inflight;
-  return finish(payload);
+    if (!onchain) return body;
+    try {
+      return await finish(body);
+    } catch {
+      return body;
+    }
+  }
+}
+
+/** v46.4: the board read only supplies the cheapest-ask column for this route, so it is bounded
+ *  to ~4s and never asks for a fresh full board read (a cold board read fans out to every upstream
+ *  source with its own long timeouts — that is what hung GET /api/antseed-cleared). On timeout or
+ *  any failure the route uses the board already in memory (even a stale one) or null: the cleared
+ *  read still runs and the ask column says unavailable, never 0. */
+async function boardForClearedRoute(env, ms = ANTSEED_HTTP_TIMEOUT_MS) {
+  const now = Date.now();
+  if (mem.board && now - mem.boardAt < CACHE_MS) return mem.board;
+  let timer = null;
+  try {
+    const pending = Promise.resolve().then(() => getBoard(env, { fresh: false })).catch(() => null);
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), Math.max(1, Number(ms) || ANTSEED_HTTP_TIMEOUT_MS)); });
+    const b = await Promise.race([pending, timeout]);
+    return b ?? (mem.board || null);
+  } catch {
+    return mem.board || null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+/** v46.4: GET /api/antseed-cleared — the whole handler is wrapped: it NEVER throws out of the
+ *  route (no generic 500 "board failed"). A failed upstream is a JSON body {ok:false, error,
+ *  read_at, source} with HTTP 200; when a cached good read exists it is served with stale:true and
+ *  its original read_at. The board read only supplies the asks, is bounded to ~4s, and its failure
+ *  cannot fail this route. Every upstream fetch on this path aborts after ~4s (AbortSignal.timeout):
+ *  the antseedstats sellers read (fetchAntSeedCleared) and, with ?onchain=1, the Base RPC calls. */
+async function antseedClearedResponse(env, url) {
+  const fresh = url.searchParams.get('fresh') === '1';
+  const onchain = url.searchParams.get('onchain') === '1';
+  let out = null;
+  try {
+    const board = await boardForClearedRoute(env);
+    out = await readAntSeedCleared(env, board, { fresh, onchain });
+  } catch (e) {
+    try {
+      out = await antseedClearedStaleOrUnavailable(env, e);
+      if (onchain) {
+        try {
+          out = { ...out, crosscheck: await runAntSeedOnchainCrosscheck(null, { env, fresh }) };
+        } catch { /* the cross-check never fails the body */ }
+      }
+    } catch {
+      out = { ...sellersClearedUnavailable({ readAt: nowIso(), fetchedAt: nowIso(), error: String(e?.message ?? e ?? 'unavailable').slice(0, 140) }), stale: false };
+    }
+  }
+  if (!out || typeof out !== 'object') out = { ...sellersClearedUnavailable({ readAt: nowIso(), fetchedAt: nowIso(), error: 'no cleared read' }), stale: false };
+  return json(out, 200, { 'cache-control': out.stale === true ? 'no-store' : 'public, max-age=300' });
 }
 
 // ── v46: cleared volume next to AntSeed asks (GET /api/cleared, MCP cleared_volume) ──────────────
@@ -3175,21 +3383,18 @@ async function handleApi(req, env, url, boardIn) {
     const out = clearedPayload(board, { fetchedAt: board.fetched_at ?? fetched_at, n: parsedN.value, slug: url.searchParams.get('slug') });
     return json(out, 200, { 'cache-control': 'public, max-age=300' });
   }
-  // v46: AntSeed cleared USDC ON BASE, per seller — USDC Transfer logs INTO each top seller
-  // wallet over the last CLEARED_WINDOW_BLOCKS Base blocks (~24h at 2s/block), read with ONE BATCHED
-  // eth_getLogs per block window (v46.2: topics[2] = the array of every seller wallet + an inert
-  // control address; retried with backoff over public Base RPC fallbacks, a refused window halved). A seller that still failed is null (unavailable), never 0; the
-  // read is ok:false only when every seller failed. A successful read is cached 10 minutes in D1
-  // (and 5 in memory); ?fresh=1 bypasses the cache and reads the chain again.
+  // v46: AntSeed cleared USDC ON BASE, per seller — the AntseedChannels contract's ChannelSettled
+  // logs for each top seller wallet over the last 432,000 Base blocks (24h at 200ms per block),
+  // read with ONE BATCHED eth_getLogs per block window (topics[3] = the array of every seller
+  // wallet + an inert control address; retried with backoff over public Base RPC fallbacks, a
+  // refused window halved into disjoint sub-windows). A seller that still failed is null
+  // (unavailable), never 0. The primary read (antseedstats.com/api/v1/sellers, per-seller cleared
+  // USDC beside each seller's cheapest ask) is cached 10 minutes in D1 and 5 in memory; ?fresh=1
+  // bypasses the cache. v46.4: the route is routed ahead of the /api/ catch-all through
+  // antseedClearedResponse, which never throws (stale cached read with stale:true, else a JSON
+  // ok:false body — never the generic 500 "board failed").
   if (p === '/api/antseed-cleared') {
-    // v46.3: primary = antseedstats.com/api/v1/sellers (per-seller cleared USDC beside each
-    // seller's cheapest ask); ?onchain=1 adds the optional direct Base eth_getLogs cross-check
-    // block (short budget, never blocks or fails the main response, never cached).
-    const out = await readAntSeedCleared(env, board, {
-      fresh: url.searchParams.get('fresh') === '1',
-      onchain: url.searchParams.get('onchain') === '1',
-    });
-    return json(out, 200, { 'cache-control': 'public, max-age=300' });
+    return await antseedClearedResponse(env, url);
   }
   if (p === '/api/deepinfra') {
     return json({
@@ -3445,8 +3650,9 @@ export default {
     try {
       res = await routeRequest(request, env, ctx);
     } catch (e) {
+      // v46.4: never a 500 JSON out of the worker: an honest unavailable response for the route
       console.error('board failed', e);
-      res = json({ error: 'board failed', fetched_at: nowIso() }, 500);
+      try { res = routeUnavailableResponse(request, null, e); } catch { res = json({ ok: false, unavailable: true, error: 'board unavailable', fetched_at: nowIso() }, 200, { 'cache-control': 'no-store' }); }
     }
     try {
       if (request.method !== 'OPTIONS') {
@@ -3975,15 +4181,50 @@ async function routeRequest(request, env, ctx) {
         }));
       }
       if (p === '/venues' || p === '/venues/') {
-        const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
-        await storeDailySnapshot(env, board);
-        const { stats } = await statsFor(env, board);
-        // v46: the on-chain cleared column (Base USDC Transfer logs into each seller wallet)
-        const clearedOnchain = await readAntSeedCleared(env, board, {
-          fresh: url.searchParams.get('fresh') === '1',
-          onchain: url.searchParams.get('onchain') === '1',
-        });
-        return html(venuesPageHtml({ board, stats, fetchedAt: board.fetched_at, origin: url.origin, clearedOnchain }));
+        // v46.4: this page never leaves the route as a 500 JSON. Each upstream read is guarded on
+        // its own: a board failure still renders the venues page with an "unavailable" line, and
+        // the AntSeed seller cleared table still comes from the antseedstats read (or says
+        // unavailable, never $0) when that read fails or D1 is empty.
+        const fresh = url.searchParams.get('fresh') === '1';
+        const onchain = url.searchParams.get('onchain') === '1';
+        const startedAt = nowIso();
+        let board = null;
+        let stats = null;
+        let boardError = null;
+        try {
+          board = await getBoard(env, { fresh });
+          try { await storeDailySnapshot(env, board); } catch { /* a snapshot write never blocks the page */ }
+          try { ({ stats } = await statsFor(env, board)); } catch (e) { stats = null; boardError = String(e?.message ?? e ?? 'stats unavailable').slice(0, 140); }
+        } catch (e) {
+          boardError = String(e?.message ?? e ?? 'board unavailable').slice(0, 140);
+          board = null;
+          stats = null;
+        }
+        let clearedOnchain = null;
+        try {
+          clearedOnchain = await readAntSeedCleared(env, board, { fresh, onchain });
+        } catch (e) {
+          clearedOnchain = { ...sellersClearedUnavailable({ readAt: nowIso(), fetchedAt: nowIso(), error: String(e?.message ?? e ?? 'unavailable').slice(0, 140) }), stale: false };
+        }
+        const pageBoard = board ?? {
+          fetched_at: startedAt,
+          rows: [],
+          free_rows: [],
+          counts: {},
+          errors: { venice: 'board unavailable', openrouter: 'board unavailable', antseed: 'board unavailable', deepinfra: 'board unavailable', surplus: 'board unavailable', diem: 'board unavailable' },
+          read_at_by_source: {},
+          stale_by_source: {},
+          diem: {},
+          antseed: {},
+          deepinfra: {},
+          surplus: {},
+        };
+        try {
+          return html(venuesPageHtml({ board: pageBoard, stats, fetchedAt: pageBoard.fetched_at, origin: url.origin, clearedOnchain, boardError }));
+        } catch (e) {
+          // last resort: still HTML with the unavailable line, never a 500 JSON
+          return routeUnavailableHtml(url.origin, p, e);
+        }
       }
       if (p === '/diem' || p === '/diem/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
@@ -4121,6 +4362,13 @@ async function routeRequest(request, env, ctx) {
       if (p === '/api/spread' || p === '/api/spread/') {
         return await spreadResponse(env, url);
       }
+      // v46.4: the AntSeed cleared read is routed AHEAD of the /api/ catch-all so its handler is
+      // fully wrapped: it never throws out of the route (no generic 500 "board failed"), and a
+      // failed upstream is a JSON ok:false body (or the cached read served with stale:true and its
+      // original read_at). Its board read only supplies the asks, so a board failure cannot fail it.
+      if (p === '/api/antseed-cleared' || p === '/api/antseed-cleared/') {
+        return await antseedClearedResponse(env, url);
+      }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
@@ -4182,7 +4430,9 @@ async function routeRequest(request, env, ctx) {
       }
       return json({ error: 'not found', path: p, snapshot: snap }, 404);
     } catch (e) {
+      // v46.4: every board route is wrapped here too: an unexpected upstream failure answers an
+      // HTML unavailable page or a JSON ok:false body (200), never a 500 JSON "board failed".
       console.error('board failed', e);
-      return json({ error: 'board failed', fetched_at: nowIso() }, 500);
+      try { return routeUnavailableResponse(request, url, e); } catch { return json({ ok: false, unavailable: true, error: 'board unavailable', fetched_at: nowIso() }, 200, { 'cache-control': 'no-store' }); }
     }
 }

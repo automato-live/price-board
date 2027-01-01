@@ -129,6 +129,8 @@ export function fakeD1(opts = {}) {
   let mcpCallsReady = false;
   const dailyChanges = new Map(); // v13: day -> { day, changes, models, rose, cut, against_day }
   const clearedCache = new Map(); // v46.1: bucket -> { bucket, read_at, cached_at, payload } (antseed_cleared_cache)
+  const clearedOnchainCache = new Map(); // v46.4: the same shape for antseed_cleared_onchain_cache
+  const cacheTable = (name) => (name === 'antseed_cleared_onchain_cache' ? clearedOnchainCache : clearedCache);
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
   // the table's columns: v7 by default, or a v6 table from before the spot columns existed
@@ -159,10 +161,19 @@ export function fakeD1(opts = {}) {
         if (/^SELECT client FROM mcp_sessions WHERE session_id = \?$/.test(sql)) {
           return sessions.has(args[0]) ? { client: sessions.get(args[0]).client } : null;
         }
-        // v46.1: the AntSeed cleared-on-Base read cache (one row per 10-minute bucket)
-        if (/^SELECT payload, read_at, cached_at FROM antseed_cleared_cache WHERE bucket = \?$/.test(sql)) {
-          const r = clearedCache.get(args[0]);
-          return r ? { payload: r.payload, read_at: r.read_at, cached_at: r.cached_at } : null;
+        // v46.1/v46.4: the AntSeed cleared read caches (one row per 10-minute bucket)
+        {
+          const m = /^SELECT payload, read_at, cached_at FROM (antseed_cleared_(?:onchain_)?cache) WHERE bucket = \?$/.exec(sql);
+          if (m) {
+            const r = cacheTable(m[1]).get(args[0]);
+            return r ? { payload: r.payload, read_at: r.read_at, cached_at: r.cached_at } : null;
+          }
+          const last = /^SELECT payload, read_at, cached_at, bucket FROM (antseed_cleared_(?:onchain_)?cache) ORDER BY bucket DESC LIMIT 1$/.exec(sql);
+          if (last) {
+            const keys = [...cacheTable(last[1]).keys()].sort((a, b) => b - a);
+            const r = keys.length ? cacheTable(last[1]).get(keys[0]) : null;
+            return r ? { payload: r.payload, read_at: r.read_at, cached_at: r.cached_at, bucket: r.bucket } : null;
+          }
         }
         return null;
       },
@@ -306,19 +317,24 @@ export function fakeD1(opts = {}) {
           return { success: true };
         }
         if (/CREATE TABLE IF NOT EXISTS mcp_sessions/.test(sql)) return { success: true };
-        // v46.1: the AntSeed cleared-on-Base read cache
-        if (/CREATE TABLE IF NOT EXISTS antseed_cleared_cache/.test(sql)) {
+        // v46.1/v46.4: the AntSeed cleared read caches
+        if (/CREATE TABLE IF NOT EXISTS antseed_cleared_(?:onchain_)?cache/.test(sql)) {
           if (opts.clearedCacheFails) sqlError('antseed_cleared_cache write failed');
           return { success: true };
         }
-        if (/^INSERT OR REPLACE INTO antseed_cleared_cache \(bucket, read_at, cached_at, payload\) VALUES \(\?, \?, \?, \?\)$/.test(sql)) {
-          if (opts.clearedCacheFails) sqlError('antseed_cleared_cache write failed');
-          clearedCache.set(args[0], { bucket: args[0], read_at: args[1], cached_at: args[2], payload: args[3] });
-          return { success: true };
-        }
-        if (/^DELETE FROM antseed_cleared_cache WHERE bucket < \?$/.test(sql)) {
-          for (const k of [...clearedCache.keys()]) if (k < args[0]) clearedCache.delete(k);
-          return { success: true };
+        {
+          const ins = /^INSERT OR REPLACE INTO (antseed_cleared_(?:onchain_)?cache) \(bucket, read_at, cached_at, payload\) VALUES \(\?, \?, \?, \?\)$/.exec(sql);
+          if (ins) {
+            if (opts.clearedCacheFails) sqlError('antseed_cleared_cache write failed');
+            cacheTable(ins[1]).set(args[0], { bucket: args[0], read_at: args[1], cached_at: args[2], payload: args[3] });
+            return { success: true };
+          }
+          const del = /^DELETE FROM (antseed_cleared_(?:onchain_)?cache) WHERE bucket < \?$/.exec(sql);
+          if (del) {
+            const tbl = cacheTable(del[1]);
+            for (const k of [...tbl.keys()]) if (k < args[0]) tbl.delete(k);
+            return { success: true };
+          }
         }
         if (/CREATE TABLE IF NOT EXISTS mcp_calls/.test(sql)) { mcpCallsReady = true; return { success: true }; }
         if (/CREATE INDEX IF NOT EXISTS mcp_calls_session/.test(sql)) return { success: true };
@@ -370,7 +386,7 @@ export function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, cronRuns, reqLog, sessions, mcpCalls, dailyChanges, clearedCache, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, reqLog, sessions, mcpCalls, dailyChanges, clearedCache, clearedOnchainCache, prepare: stmt,
     // D1's batch(): run every statement in one round trip (the worker's usage flush uses it)
     async batch(stmts) {
       if (opts.batchFails) throw new Error('batch failed');

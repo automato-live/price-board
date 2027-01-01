@@ -17,7 +17,7 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '46.3.0';
+export const BOARD_VERSION = '46.4.0';
 
 /** Official MCP Registry domain-verification key (GET /.well-known/mcp-registry-auth): the raw
  *  32-byte Ed25519 public key (base64); the matching private key signs a timestamp for server.json. */

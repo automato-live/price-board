@@ -13,7 +13,7 @@ import { fmtNum, fmtUsd } from './stats.js';
 // same board read, never hardcoded; an unavailable read says so, never $0
 import { clearedPayload, clearedSentence } from './cleared.js';
 // v46: per-seller cleared USDC (antseedstats.com, chain-indexed) beside each seller's cheapest ask
-import { antseedClearedSentence } from './antseed-cleared.js';
+import { antseedClearedSentence, onchainCrosscheckSentence } from './antseed-cleared.js';
 import { diemLineSvg } from './charts.js';
 
 /** USD per 1M tokens, more decimals for a small price and never padded past 2. null -> '—'. */
@@ -246,8 +246,14 @@ ${free.length ? `<section class="panel" id="free">
 
 /** GET /venues — one section per venue: what it listed, which models it is cheapest on, its read
  *  time and a failed-read state. Every number from the board read and the /api/stats payload. */
-export function venuesPageHtml({ board = {}, stats = null, fetchedAt = null, origin = '', clearedOnchain = null } = {}) {
+export function venuesPageHtml({ board = {}, stats = null, fetchedAt = null, origin = '', clearedOnchain = null, boardError = null } = {}) {
   const readAt = fetchedAt ?? board.fetched_at ?? null;
+  // v46.4: when the board read itself failed the route still renders this page (200 HTML) with
+  // the cleared table from the antseedstats read and an explicit unavailable line here — the
+  // venue tables below say unavailable, never 0.
+  const boardUnavailableLine = boardError
+    ? `<p id="board-unavailable"><span class="pill bad">unavailable</span> <span class="tiny muted">The board read failed right now (${esc(String(boardError).slice(0, 140))}); the venue tables below are empty, not zero. The AntSeed seller cleared table is read separately and is shown below when it answered. <a href="/venues">Try again</a>.</span></p>`
+    : '';
   const st = stats ?? {};
   const counts = board.counts ?? {};
   const errs = board.errors ?? {};
@@ -296,14 +302,35 @@ export function venuesPageHtml({ board = {}, stats = null, fetchedAt = null, ori
   const onchainTxt = antseedClearedSentence(clearedOnchain);
   const clearedSellers = Array.isArray(clearedOnchain?.sellers) ? clearedOnchain.sellers : [];
   const clearedSellersOk = clearedOnchain?.ok === true && clearedSellers.length > 0;
+  // v46.4: the optional AntseedChannels cross-check (?onchain=1): ChannelSettled logs per seller
+  // wallet over the last 432,000 Base blocks (24h at 200ms per block), gross (delta) and net
+  // (delta - platformFee). Shown only when that block was read; a failed block says unavailable.
+  const cc = clearedOnchain && typeof clearedOnchain === 'object' ? (clearedOnchain.crosscheck ?? null) : null;
+  const ccOk = cc?.ok === true;
+  const ccTxt = onchainCrosscheckSentence(cc);
+  const ccRowFor = (s) => {
+    if (!ccOk) return null;
+    const key = String(s?.name ?? '').trim().toLowerCase();
+    const addr = String(s?.address ?? '').trim().toLowerCase();
+    return (Array.isArray(cc.sellers) ? cc.sellers : []).find((r) => (addr && String(r.address ?? '').toLowerCase() === addr) || (key && String(r.name ?? '').trim().toLowerCase() === key)) ?? null;
+  };
   const sellerAskTxt = (s) => (s && s.ask ? `${p1m(s.ask.input_usd_per_m)} / ${p1m(s.ask.output_usd_per_m)}` : 'not listed');
   const sellerUsdCell = (v) => (v === null || v === undefined ? 'unavailable' : fmtUsd(v));
   const sellerIntCell = (v) => (v === null || v === undefined ? 'unavailable' : fmtNum(v));
   const clearedSellerRow = (s) => {
     const rep = s.reputation === null || s.reputation === undefined ? 'unavailable' : String(s.reputation);
     const org = s.organic === true ? 'yes' : (s.organic === false ? 'no' : 'unavailable');
-    return `<tr><td class="left">${esc(s.name ?? s.address ?? '—')}</td><td>${esc(sellerAskTxt(s))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_24h))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_7d))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_all_time))}</td><td>${esc(sellerIntCell(s.settles))}</td><td>${esc(sellerIntCell(s.requests))}</td><td>${esc(rep)}</td><td>${esc(org)}</td></tr>`;
+    const ccCells = ccOk
+      ? (() => {
+        const r = ccRowFor(s);
+        if (!r) return '<td>not read</td><td>not read</td><td>not read</td>';
+        return `<td>${esc(sellerUsdCell(r.gross_usdc))}</td><td>${esc(sellerUsdCell(r.net_usdc))}</td><td>${esc(sellerIntCell(r.channel_settles))}</td>`;
+      })()
+      : '';
+    return `<tr><td class="left">${esc(s.name ?? s.address ?? '—')}</td><td>${esc(sellerAskTxt(s))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_24h))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_7d))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_all_time))}</td><td>${esc(sellerIntCell(s.settles))}</td><td>${esc(sellerIntCell(s.requests))}</td><td>${esc(rep)}</td><td>${esc(org)}</td>${ccCells}</tr>`;
   };
+  const clearedSellerHead = `<tr><th class="left">Seller</th><th>Cheapest ask · in / out</th><th>Cleared · 24h</th><th>7d</th><th>All time</th><th>Settles</th><th>Requests</th><th>Reputation</th><th>Organic</th>${ccOk ? '<th>Cross-check · gross</th><th>Cross-check · net</th><th>ChannelSettled logs</th>' : ''}</tr>`;
+  const ccLine = cc ? `<p class="tiny" id="cleared-crosscheck"><b>Cross-check.</b> ${esc(ccTxt)} <a href="/api/antseed-cleared?onchain=1" class="mono">/api/antseed-cleared?onchain=1</a></p>` : '';
 
   const veniceSec = `<section class="panel" id="venice">
 <h2 style="margin-top:0">${pill('venice')} Venice</h2>
@@ -365,9 +392,10 @@ ${tile('Cheapest on', wins && wins.total ? fmtNum(wins.antseed ?? 0) : '—', wi
 <h3>Cheapest on AntSeed</h3>
 ${winTable('antseed')}
 <h3>Top AntSeed sellers · cheapest ask beside cleared 24h USDC</h3>
-${clearedSellersOk ? `<div class="scroll"><table><thead><tr><th class="left">Seller</th><th>Cheapest ask · in / out</th><th>Cleared · 24h</th><th>7d</th><th>All time</th><th>Settles</th><th>Requests</th><th>Reputation</th><th>Organic</th></tr></thead><tbody>${clearedSellers.slice(0, 10).map(clearedSellerRow).join('')}</tbody></table></div>` : `<p class="empty"><span class="pill bad">unavailable</span> ${esc(onchainTxt)} — no seller figure is shown, never zero.</p>`}
+${clearedSellersOk ? `<div class="scroll"><table><thead>${clearedSellerHead}</thead><tbody>${clearedSellers.slice(0, 10).map(clearedSellerRow).join('')}</tbody></table></div>` : `<p class="empty"><span class="pill bad">unavailable</span> ${esc(onchainTxt)} — no seller figure is shown, never zero.</p>`}
+${ccLine}
 <p class="tiny" id="cleared-onchain"><b>Cleared per seller.</b> ${esc(onchainTxt)} <a href="/api/antseed-cleared" class="mono">/api/antseed-cleared</a></p>
-<p class="tiny muted">Cleared USDC is antseedstats.com's chain-indexed settled USDC for that seller wallet (it includes any USDC settled to that wallet through AntSeed); the cheapest ask beside it is the board's AntSeed prices read (a seller's trusted, live paid listing). Neither is a count of outside buyers. <a href="/api/antseed-cleared?onchain=1" class="mono">/api/antseed-cleared?onchain=1</a> adds an independent Base Transfer-log cross-check. JSON: <a href="/api/antseed" class="mono">/api/antseed</a> · <a href="/api/sellers" class="mono">/api/sellers</a> · <a href="/api/antseed-cleared" class="mono">/api/antseed-cleared</a>.</p>
+<p class="tiny muted">Cleared USDC is antseedstats.com's chain-indexed settled USDC for that seller wallet (it includes any USDC settled to that wallet through AntSeed); the cheapest ask beside it is the board's AntSeed prices read (a seller's trusted, live paid listing). Neither is a count of outside buyers. <a href="/api/antseed-cleared?onchain=1" class="mono">/api/antseed-cleared?onchain=1</a> adds an independent cross-check: the AntseedChannels contract's ChannelSettled logs on Base for each seller wallet over the last 432,000 Base blocks (24h = 432,000 blocks at 200ms per block), gross (delta) and net (delta - platformFee) in USDC. JSON: <a href="/api/antseed" class="mono">/api/antseed</a> · <a href="/api/sellers" class="mono">/api/sellers</a> · <a href="/api/antseed-cleared" class="mono">/api/antseed-cleared</a>.</p>
 </section>`;
 
   const spOk = sp.ok === true;
@@ -396,6 +424,7 @@ ${spotOk && Array.isArray(spStats.top) && spStats.top.length ? `<h3>Biggest live
   <h1>The five <em>venues.</em></h1>
   <p class="sub">What each venue lists, what it is cheapest on, and how fresh the read is — from the same board read as <a href="/prices">/prices</a>, at ${esc(when(readAt))} UTC. A venue that failed to answer says unavailable, never 0.</p>
 </header>
+${boardUnavailableLine}
 ${veniceSec}
 ${orSec}
 ${asSec}

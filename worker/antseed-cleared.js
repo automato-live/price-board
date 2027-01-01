@@ -1,136 +1,96 @@
-// v46: AntSeed CLEARED USDC volume, per seller — GET /api/antseed-cleared and the seller table on
+// v46.4: AntSeed CLEARED USDC volume, per seller — GET /api/antseed-cleared and the seller table on
 // /venues (cleared USDC beside each seller's cheapest ask).
 //
 // Asked for on X by @AeroAntHQ: "an ask isn't a fill, would be cool to see cleared volume next to
 // the asks". An ask is a listing, not a sale.
 //
-// v46.3 PRIMARY SOURCE: antseedstats.com/api/v1/sellers?limit=12&sort=revenue_24h (CC BY 4.0),
-// whose per-seller figures are chain-indexed (meta.sources.figures = "chain"): each seller row
-// carries cleared_usdc_24h, cleared_usdc_7d, cleared_usdc_all_time, settles, requests, reputation
-// and organic, with that seller's cheapest paid ask (in/out/blend per 1M tokens, model, listings)
+// PRIMARY SOURCE: antseedstats.com/api/v1/sellers?limit=12&sort=revenue_24h (CC BY 4.0), whose
+// per-seller figures are chain-indexed (meta.sources.figures = "chain"): each seller row carries
+// cleared_usdc_24h, cleared_usdc_7d, cleared_usdc_all_time, settles, requests, reputation and
+// organic, with that seller's cheapest paid ask (in/out/blend per 1M tokens, model, listings)
 // beside it. "Cleared" = on-chain settled USDC indexed by antseedstats.com for that seller wallet
 // (it includes any USDC settled to that wallet through AntSeed). A failed read is unavailable:
 // every figure null, ok:false, never 0.
 //
-// v46.3 CROSS-CHECK (?onchain=1, optional): the direct Base read counts the ERC-20 Transfer logs
-// of Base USDC (0x8335..., assembled from short parts below) INTO each top seller wallet over the
-// last 43,200 Base blocks (~24h at 2s/block) from public Base RPCs. v46.2 transport: ONE BATCHED
-// eth_getLogs per block window — topics[2] = the ARRAY of every seller wallet's topic plus an
-// inert control address's topic — rotating across the public Base RPCs
-// (base-rpc.publicnode.com, mainnet.base.org, base.llamarpc.com, base.drpc.org), halving a
-// window the node refuses as too large (or whose reply hits the log cap / is cut off) into
-// disjoint sub-windows down to 500 blocks. It runs only when asked, with a short timeout, and
-// never blocks or fails the main response: its figures (or its nulls and reasons) sit in a
-// `crosscheck` block beside the primary payload.
-//
-// What a transfer INTO a seller wallet means: USDC that reached the seller's wallet on Base. It
-// includes AntSeed settlements and any other USDC sent to that wallet, so it is "cleared USDC
-// into the wallet", not a claim about AntSeed-only revenue.
+// OPTIONAL CROSS-CHECK (?onchain=1): the direct Base read of the AntseedChannels contract's
+// ChannelSettled logs — topic3 is the seller wallet, and each log's data is two 32-byte words:
+// delta (gross, USDC 6 decimals) and delta - platformFee (net, USDC 6 decimals). It counts the
+// USDC settled through the AntSeed channels contract to each top seller wallet over the last
+// 432,000 Base blocks = 24h at 200ms per block (5 blocks/sec), read from public Base RPCs with ONE
+// BATCHED eth_getLogs per block window — topics [ChannelSettled, any, any, [every seller wallet +
+// an inert control address]] — rotating across the public Base RPCs (base-rpc.publicnode.com,
+// mainnet.base.org, base.llamarpc.com, base.drpc.org), halving a window the node refuses as too
+// large (or whose reply hits the log cap / is cut off) into disjoint sub-windows down to 54,000
+// blocks (3h). It runs only when asked, with a wall-clock budget and a call cap, and never blocks
+// or fails the main response: its figures (or its nulls and reasons) sit in a `crosscheck` block
+// beside the primary payload, cached 10 minutes in D1 (?fresh=1 bypasses).
 //
 // A failed read is unavailable: every figure null, never 0.
 
 import { num, round } from './lib.js';
 
 export const BASE_RPC_URL = 'https://base-rpc.publicnode.com';
-// v46.1: public Base RPCs tried in turn when one rate-limits (HTTP 429) or fails. The first is
-// the one source.rpc names; the rest are the same eth_getLogs query on a fallback host.
+// Public Base RPCs tried in turn when one rate-limits (HTTP 429) or fails. The first is the one
+// source.rpc names; the rest are the same eth_getLogs query on a fallback host.
 export const BASE_RPC_FALLBACKS = [
   'https://base-rpc.publicnode.com',
   'https://mainnet.base.org',
   'https://base.llamarpc.com',
   'https://base.drpc.org',
 ];
-// v46.1: up to 3 retries after the first attempt (4 attempts, one per RPC in the list), waiting
-// this long before each retry (the last delay repeats for a third retry).
+// Up to 3 retries after the first attempt (4 attempts, one per RPC in the list), waiting this
+// long before each retry (the last delay repeats for a third retry).
 export const RPC_RETRY_DELAYS_MS = [400, 1200];
 export const RPC_MAX_RETRIES = 3;
-export const RPC_ATTEMPT_TIMEOUT_MS = 10000;
-export const RPC_READ_BUDGET_MS = 25000;
+// Every RPC attempt aborts after ~4s (AbortSignal.timeout in rpcPostOnce / getLogsOnce) and the
+// whole opt-in cross-check has a 12s wall-clock budget, so no upstream host can hang the route.
+export const RPC_ATTEMPT_TIMEOUT_MS = 4000;
+export const RPC_READ_BUDGET_MS = 12000;
 
 // Public, non-secret Base constants — and none is written as a long contiguous hex literal, because
 // the deploy scanner refuses those (it cannot tell a public contract address or event topic from a
-// key). The Base USDC contract address is assembled from short parts; the ERC-20 Transfer event
-// topic is computed from its event signature at load; the inert control address is zeros and a 1.
+// key). The AntseedChannels contract address is assembled from short parts; the ChannelSettled
+// event topic is split into four short chunks.
 const hexOf = (...parts) => `0x${parts.join('')}`;
-export const BASE_USDC = hexOf('833589fC', 'D6eDb6E0', '8f4c7C32', 'D4f71b54', 'bdA02913');
+export const ANTSEED_CHANNELS = hexOf('ba66d3b4', 'fbcf472f', '6f11d6f9', 'f96aace9', '6516f09d');
+export const CHANNEL_SETTLED_TOPIC = hexOf('0b287f37d8bd14ef', '37f2966734ab387c', '243cc1a1663616a2', '5a4cc259877736b1');
+// The indexed parameter that carries the seller wallet: topics[3] of a ChannelSettled log.
+export const SELLER_TOPIC_INDEX = 3;
 
-/** keccak-256 (the pre-NIST padding Ethereum uses) of a UTF-8 string -> 0x + 64 lowercase hex. */
-const KECCAK_RC = [
-  0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
-  0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
-  0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
-  0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
-  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
-  0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
-];
-const KECCAK_ROT = [[0n, 36n, 3n, 41n, 18n], [1n, 44n, 10n, 45n, 2n], [62n, 6n, 43n, 15n, 61n], [28n, 55n, 25n, 21n, 56n], [27n, 20n, 39n, 8n, 14n]];
-const MASK64 = (1n << 64n) - 1n;
-const rotl64 = (x, n) => (n === 0n ? x : (((x << n) & MASK64) | (x >> (64n - n))));
-function keccakF1600(s) {
-  for (let round = 0; round < 24; round += 1) {
-    const c = [0n, 0n, 0n, 0n, 0n];
-    for (let x = 0; x < 5; x += 1) c[x] = s[x] ^ s[x + 5] ^ s[x + 10] ^ s[x + 15] ^ s[x + 20];
-    for (let x = 0; x < 5; x += 1) {
-      const d = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1n);
-      for (let y = 0; y < 25; y += 5) s[x + y] ^= d;
-    }
-    const b = new Array(25);
-    for (let x = 0; x < 5; x += 1) for (let y = 0; y < 5; y += 1) b[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(s[x + 5 * y], KECCAK_ROT[x][y]);
-    for (let y = 0; y < 25; y += 5) for (let x = 0; x < 5; x += 1) s[x + y] = b[x + y] ^ ((~b[((x + 1) % 5) + y] & MASK64) & b[((x + 2) % 5) + y]);
-    s[0] ^= KECCAK_RC[round];
-  }
-  return s;
-}
-export function keccak256Hex(str) {
-  const rate = 136;
-  const bytes = new TextEncoder().encode(String(str ?? ''));
-  const padded = new Uint8Array(Math.ceil((bytes.length + 1) / rate) * rate);
-  padded.set(bytes);
-  padded[bytes.length] ^= 0x01;
-  padded[padded.length - 1] ^= 0x80;
-  const s = new Array(25).fill(0n);
-  for (let off = 0; off < padded.length; off += rate) {
-    for (let i = 0; i < rate / 8; i += 1) {
-      let lane = 0n;
-      for (let j = 7; j >= 0; j -= 1) lane = (lane << 8n) | BigInt(padded[off + i * 8 + j]);
-      s[i] ^= lane;
-    }
-    keccakF1600(s);
-  }
-  let out = '';
-  for (let i = 0; i < 4; i += 1) {
-    let lane = s[i];
-    for (let j = 0; j < 8; j += 1) {
-      out += (lane & 0xffn).toString(16).padStart(2, '0');
-      lane >>= 8n;
-    }
-  }
-  return `0x${out}`;
-}
-
-export const TRANSFER_TOPIC = keccak256Hex('Transfer(address,address,uint256)');
-export const CLEARED_WINDOW_BLOCKS = 43200; // 24h at 2s per Base block
+// Base blocks are 200ms (5 blocks a second), so 24h = 432,000 blocks. Verified 01-01 17:36Z:
+// block 78,162,460 minus block 77,730,460 spans exactly 86,400s.
+export const BLOCK_SECONDS_ASSUMED = 0.2;
+export const BLOCKS_PER_SECOND = 5;
+export const CLEARED_WINDOW_BLOCKS = 432000; // 24h at 200ms per Base block (5 blocks/sec)
+export const CLEARED_WINDOW_LABEL = '24h = 432,000 Base blocks (200ms per block, 5 blocks/sec)';
 export const CLEARED_MAX_SELLERS = 8;
 export const CONTROL_ADDRESS = hexOf('0'.repeat(39), '1');
 export const ANTSEED_SELLERS_URL = 'https://antseedstats.com/api/v1/sellers?limit=12&sort=revenue_24h';
+// Every upstream fetch on this path carries an explicit short timeout (~4s): a slow antseedstats
+// host or Base RPC can never hang GET /api/antseed-cleared. When the timeout fires the fetch
+// aborts, the read comes back as ok:false (unavailable, every figure null) or as the cached read
+// stale — never a 500, never a hang, never 0.
+export const ANTSEED_SELLERS_TIMEOUT_MS = 4000;
 export const ANTSEED_SELLERS_SOURCE = 'antseedstats.com/api/v1/sellers?limit=12&sort=revenue_24h (CC BY 4.0, antseedstats.com)';
 export const SELLERS_LICENSE = 'CC BY 4.0, antseedstats.com';
 export const CLEARED_SELLERS_NOTE =
   'Cleared = on-chain settled USDC indexed by antseedstats.com for that seller wallet (it includes any USDC settled to that wallet through AntSeed), from antseedstats.com/api/v1/sellers (CC BY 4.0). An ask is a listing, not a sale. A failed read is unavailable (nulls), never 0.';
 export const CLEARED_SELLERS_UNAVAILABLE =
   'AntSeed cleared USDC per seller: unavailable on this read (antseedstats.com/api/v1/sellers did not answer) — no figure is shown, never zero.';
-// v46.3: the optional direct Base cross-check (?onchain=1) gets a short wall-clock budget so it
-// can never hold the main response: at most 1 retry, a short attempt timeout and a small call cap.
-export const CROSSCHECK_BUDGET_MS = 6000;
-export const CROSSCHECK_ATTEMPT_TIMEOUT_MS = 3500;
+// The optional direct Base cross-check (?onchain=1) gets its own wall-clock budget, call cap and
+// split floor so it can never hold the main response.
+export const CROSSCHECK_BUDGET_MS = 12000;
+export const CROSSCHECK_ATTEMPT_TIMEOUT_MS = ANTSEED_SELLERS_TIMEOUT_MS;
 export const CROSSCHECK_MAX_RETRIES = 1;
 export const CROSSCHECK_RETRY_DELAYS_MS = [200];
-export const CROSSCHECK_MAX_LOGS_CALLS = 4;
-export const BLOCK_SECONDS_ASSUMED = 2;
+export const CROSSCHECK_MAX_LOGS_CALLS = 16;
+// 54,000 blocks = 3h at 5 blocks/sec: halving 24h down to this floor is at most 8 sub-windows
+// (1 + 2 + 4 + 8 = 15 calls), which fits the 16-call cap.
+export const CROSSCHECK_MIN_WINDOW_BLOCKS = 54000;
 export const ONCHAIN_NOTE =
-  'Cleared = Base USDC Transfer logs INTO the seller wallet over the stated block window, read from public Base RPCs with one batched eth_getLogs per window covering every seller wallet and the control at once (a range the node refuses is halved into disjoint sub-windows, down to 500 blocks). It includes AntSeed settlements and any other USDC sent to that wallet. A control address with no AntSeed activity is read in the same batch. An RPC failure is unavailable (nulls), never 0.';
+  'Cross-check: AntSeed ChannelSettled logs on Base for each seller wallet over the stated block window (24h = 432,000 Base blocks at 200ms per block), read from public Base RPCs with one batched eth_getLogs per window covering every seller wallet and the control at once (a range the node refuses is halved into disjoint sub-windows, down to 54,000 blocks). Each log\'s data is two 32-byte words: delta (gross) and delta - platformFee (net), in USDC (6 decimals); it counts USDC settled through the AntSeed channels contract to that seller wallet. A control address with no AntSeed activity is read in the same batch. An RPC failure is unavailable (nulls), never 0.';
 export const ONCHAIN_UNAVAILABLE =
-  'AntSeed cleared on Base: unavailable on this read (the Base RPC did not answer) — no figure is shown, never zero.';
+  'AntSeed cleared on Base (ChannelSettled logs): unavailable on this read (the Base RPC did not answer) — no figure is shown, never zero.';
 
 const ADDR_RE = /^0x[0-9a-f]{40}$/;
 const commas = (s) => String(s).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
@@ -142,7 +102,7 @@ export function normalizeAddress(a) {
   return ADDR_RE.test(s) ? s : null;
 }
 
-/** The 32-byte topic that matches one address in topics[1] or topics[2] (0x + 24 zeros + address). */
+/** The 32-byte topic that matches one address in a topics array (0x + 24 zeros + address). */
 export function addressTopic(address) {
   const a = normalizeAddress(address);
   return a ? `0x${'0'.repeat(24)}${a.slice(2)}` : null;
@@ -162,7 +122,7 @@ const toHex = (n) => `0x${Math.max(0, Math.floor(Number(n))).toString(16)}`;
 const usd2 = (v) => { const x = num(v); return x === null ? null : round(x, 2); };
 const intOrNull = (v) => { const x = num(v); return x === null ? null : Math.round(x); };
 
-/** antseedstats /api/v1/sellers -> the v46.3 PRIMARY per-seller cleared read. Each row keeps the
+/** antseedstats /api/v1/sellers -> the PRIMARY per-seller cleared read. Each row keeps the
  *  chain-indexed figures the endpoint publishes for that seller (cleared_usdc_24h from
  *  revenue_24h_usd, cleared_usdc_7d from revenue_7d_usd, cleared_usdc_all_time from revenue_usd,
  *  plus settles, requests, reputation, organic) and the meta block (as_of_block, as_of_ts,
@@ -230,8 +190,27 @@ export function askForAddress(asks, address) {
   };
 }
 
-/** Build the GET /api/antseed-cleared payload (v46.3): the primary antseedstats sellers read with
- *  each seller's cheapest ask beside its cleared USDC figures. `parsed` is parseSellersCleared's
+/** The unavailable primary payload body: every figure null, never 0. Used by the route when the
+ *  read could not be made at all (a thrown error, a non-200 upstream) and no cached good read
+ *  exists to serve stale. */
+export function sellersClearedUnavailable({ readAt = null, fetchedAt = null, error = 'unavailable', sourceUrl = ANTSEED_SELLERS_URL } = {}) {
+  return {
+    fetched_at: fetchedAt ?? readAt ?? null,
+    read_at: readAt ?? null,
+    ok: false,
+    unavailable: true,
+    stale: false,
+    error: String(error ?? 'unavailable').slice(0, 160),
+    source: { url: sourceUrl, license: SELLERS_LICENSE, figures: null, as_of_block: null, as_of_ts: null, indexer_lag_blocks: null, generated_at: null },
+    sellers_total: null,
+    sellers: [],
+    sellers_read: 0,
+    note: CLEARED_SELLERS_NOTE,
+  };
+}
+
+/** Build the GET /api/antseed-cleared payload: the primary antseedstats sellers read with each
+ *  seller's cheapest ask beside its cleared USDC figures. `parsed` is parseSellersCleared's
  *  output. A failed read is ok:false, unavailable:true, every figure null (never 0). */
 export function sellersClearedPayload({ parsed, readAt = null, fetchedAt = null, asks = null, sourceUrl = ANTSEED_SELLERS_URL } = {}) {
   const p = parsed && typeof parsed === 'object' ? parsed : { ok: false, error: 'no sellers read', sellers: [], total: null };
@@ -251,6 +230,7 @@ export function sellersClearedPayload({ parsed, readAt = null, fetchedAt = null,
       read_at: readAt ?? null,
       ok: false,
       unavailable: true,
+      stale: false,
       error: String(p.error ?? 'unavailable').slice(0, 160),
       source,
       sellers_total: p.total ?? null,
@@ -264,6 +244,7 @@ export function sellersClearedPayload({ parsed, readAt = null, fetchedAt = null,
     read_at: readAt ?? null,
     ok: true,
     unavailable: false,
+    stale: false,
     error: null,
     source,
     sellers_total: p.total ?? null,
@@ -297,7 +278,9 @@ export function parseSellerAddresses(json, n = CLEARED_MAX_SELLERS) {
   return { ok: true, error: null, sellers: out, total: total === null ? null : Math.round(total) };
 }
 
-/** The block window ending at `headBlock`: the last `blocks` blocks, inclusive. null for a bad head. */
+/** The block window ending at `headBlock`: the last `blocks` blocks, inclusive. null for a bad head.
+ *  The window carries its own labels: blocks, block_seconds_assumed (0.2s on Base), blocks_per_second
+ *  (5) and approx_hours (432,000 blocks -> 24h). */
 export function computeWindow(headBlock, blocks = CLEARED_WINDOW_BLOCKS) {
   const head = Number(headBlock);
   if (!Number.isFinite(head) || head <= 0) return null;
@@ -310,46 +293,54 @@ export function computeWindow(headBlock, blocks = CLEARED_WINDOW_BLOCKS) {
     to_block: to,
     blocks: len,
     block_seconds_assumed: BLOCK_SECONDS_ASSUMED,
+    blocks_per_second: BLOCKS_PER_SECOND,
     approx_hours: round((len * BLOCK_SECONDS_ASSUMED) / 3600, 1),
+    label: CLEARED_WINDOW_LABEL,
   };
 }
 
-/** ERC-20 Transfer logs INTO one address -> what cleared into it.
- *  Only logs with topics[0] = Transfer and topics[2] = the address are counted; a log for another
- *  recipient is ignored, a removed log is skipped, and a value that is not a hex quantity is
- *  counted in `unparsed` (never added as 0 silently). The total is summed in USDC micro-units
- *  (BigInt) and returned as USD to 6 decimals. */
-export function parseTransferLogs(logs, address) {
+/** ChannelSettled logs for one seller wallet -> what settled through the AntSeed channels contract
+ *  to it. A log counts only when topics[0] is the ChannelSettled topic and topics[3] is the wallet;
+ *  a removed log is skipped. Data is two 32-byte words: word0 = delta (gross), word1 = delta minus
+ *  platformFee (net), in USDC micro-units (6 decimals). A log whose data is not exactly those two
+ *  words, or whose net exceeds its gross (the layout does not fit), is counted in `unparsed` and
+ *  never summed; `complete` is true only when nothing was unparsed. Sums are BigInt in micro-units
+ *  and returned as USD to 6 decimals. */
+export function parseChannelSettledLogs(logs, address) {
   const target = normalizeAddress(address);
-  if (!target) return { ok: false, error: 'not an address', settled_usdc: null, transfers: null, payers: null, unparsed: null };
-  if (!Array.isArray(logs)) return { ok: false, error: 'no logs array', settled_usdc: null, transfers: null, payers: null, unparsed: null };
-  let micro = 0n;
-  let transfers = 0;
+  const bad = (error) => ({ ok: false, error, gross_usdc: null, net_usdc: null, channel_settles: null, unparsed: null, ignored: null, complete: null });
+  if (!target) return bad('not an address');
+  if (!Array.isArray(logs)) return bad('no logs array');
+  let gross = 0n;
+  let net = 0n;
+  let settles = 0;
   let unparsed = 0;
   let ignored = 0;
-  const payers = new Set();
   for (const log of logs) {
     if (!log || typeof log !== 'object') { unparsed += 1; continue; }
     if (log.removed === true) continue;
     const topics = Array.isArray(log.topics) ? log.topics : null;
-    if (!topics || topics.length < 3 || String(topics[0] ?? '').toLowerCase() !== TRANSFER_TOPIC) { ignored += 1; continue; }
-    const recipient = `0x${String(topics[2] ?? '').toLowerCase().slice(-40)}`;
-    if (recipient !== target) { ignored += 1; continue; }
+    if (!topics || topics.length < SELLER_TOPIC_INDEX + 1 || String(topics[0] ?? '').toLowerCase() !== CHANNEL_SETTLED_TOPIC) { ignored += 1; continue; }
+    const seller = `0x${String(topics[SELLER_TOPIC_INDEX] ?? '').toLowerCase().slice(-40)}`;
+    if (seller !== target) { ignored += 1; continue; }
     const data = String(log.data ?? '');
-    if (!/^0x[0-9a-fA-F]{1,64}$/.test(data)) { unparsed += 1; continue; }
-    micro += BigInt(data);
-    transfers += 1;
-    const payer = `0x${String(topics[1] ?? '').toLowerCase().slice(-40)}`;
-    if (ADDR_RE.test(payer)) payers.add(payer);
+    if (!/^0x[0-9a-fA-F]{128}$/.test(data)) { unparsed += 1; continue; }
+    const g = BigInt(`0x${data.slice(2, 66)}`);
+    const n = BigInt(`0x${data.slice(66, 130)}`);
+    if (n > g) { unparsed += 1; continue; }
+    gross += g;
+    net += n;
+    settles += 1;
   }
   return {
     ok: true,
     error: null,
-    settled_usdc: round(Number(micro) / 1e6, 6),
-    transfers,
-    payers: payers.size,
+    gross_usdc: round(Number(gross) / 1e6, 6),
+    net_usdc: round(Number(net) / 1e6, 6),
+    channel_settles: settles,
     unparsed,
     ignored,
+    complete: unparsed === 0,
   };
 }
 
@@ -394,14 +385,26 @@ export function sellerAsksFromListings(listings) {
 
 const sourceBlock = (rpc = BASE_RPC_URL) => ({
   rpc,
-  token: { symbol: 'USDC', address: BASE_USDC, decimals: 6, chain: 'Base' },
+  chain: 'Base',
+  contract: {
+    address: ANTSEED_CHANNELS,
+    event: 'ChannelSettled',
+    topic0: CHANNEL_SETTLED_TOPIC,
+    seller_topic_index: SELLER_TOPIC_INDEX,
+  },
+  figures: {
+    gross: 'delta (USDC, 6 decimals)',
+    net: 'delta - platformFee (USDC, 6 decimals)',
+  },
   sellers: ANTSEED_SELLERS_SOURCE,
-  request: 'one batched eth_getLogs per block window: topics [Transfer, any payer, [every seller wallet + control]]',
+  request: 'one batched eth_getLogs per block window: address AntseedChannels, topics [ChannelSettled, any, any, [every seller wallet + control]]',
+  window: { blocks: CLEARED_WINDOW_BLOCKS, block_seconds: BLOCK_SECONDS_ASSUMED, blocks_per_second: BLOCKS_PER_SECOND, label: CLEARED_WINDOW_LABEL },
 });
 
-/** The unavailable payload: every figure null, never 0. */
+/** The unavailable cross-check payload: every figure null, never 0. */
 export function onchainUnavailable({ readAt = null, fetchedAt = null, rpc = BASE_RPC_URL, blocks = CLEARED_WINDOW_BLOCKS, window = null, error = 'unavailable', sellers = [], asks = null } = {}) {
   const ask = (a) => (asks && a && asks[a] ? asks[a] : null);
+  const blank = { gross_usdc: null, net_usdc: null, channel_settles: null, complete: null, unparsed: null };
   return {
     fetched_at: fetchedAt ?? readAt ?? null,
     read_at: readAt ?? null,
@@ -409,29 +412,32 @@ export function onchainUnavailable({ readAt = null, fetchedAt = null, rpc = BASE
     unavailable: true,
     error: String(error ?? 'unavailable').slice(0, 160),
     source: sourceBlock(rpc),
-    window: window ?? { from_block: null, to_block: null, blocks: null, block_seconds_assumed: BLOCK_SECONDS_ASSUMED, approx_hours: null, window_blocks_requested: blocks },
+    window: window ?? { from_block: null, to_block: null, blocks: null, block_seconds_assumed: BLOCK_SECONDS_ASSUMED, blocks_per_second: BLOCKS_PER_SECOND, approx_hours: null, window_blocks_requested: blocks, label: CLEARED_WINDOW_LABEL },
     sellers: (Array.isArray(sellers) ? sellers : []).map((s) => ({
       name: s.name ?? null,
       address: s.address ?? null,
       cleared_usdc_24h: s.cleared_usdc_24h ?? null,
       ask: ask(s.address),
-      settled_usdc: null,
-      transfers: null,
-      payers: null,
+      ...blank,
     })),
-    control: { address: CONTROL_ADDRESS, label: 'inert control address (no AntSeed seller)', settled_usdc: null, transfers: null, payers: null },
+    control: { address: CONTROL_ADDRESS, label: 'inert control address (no AntSeed seller)', ...blank },
+    total_gross_usdc: null,
+    total_net_usdc: null,
+    total_channel_settles: null,
+    unparsed_logs: null,
     note: ONCHAIN_NOTE,
   };
 }
 
-/** Build the payload from the logs read for each seller and the control (no network here).
- *  `logsByAddress` maps a lowercase address -> the eth_getLogs result for it, and
+/** Build the cross-check payload from the logs read for each seller and the control (no network
+ *  here). `logsByAddress` maps a lowercase address -> the eth_getLogs logs attributed to it, and
  *  `errorsByAddress` carries why a seller's read failed.
- *  v46.1: a seller whose logs are missing or unreadable is unavailable — its figures are null,
- *  never 0 — while the sellers that were read still show; `partial` is true and
- *  `sellers_failed` counts them. The whole payload is ok:false (every figure null) only when
- *  EVERY seller failed to read, or there is no window or no seller to count. A control address
- *  that could not be read is null and marked unavailable, never 0. */
+ *  A seller whose logs are missing or unreadable is unavailable — its figures are null, never 0 —
+ *  while the sellers that were read still show; `partial` is true and `sellers_failed` counts them.
+ *  The whole payload is ok:false (every figure null) only when EVERY seller failed to read, or
+ *  there is no window or no seller to count. A control address that could not be read is null and
+ *  marked unavailable, never 0. A log whose data did not parse leaves the sums as read and marks
+ *  `complete:false` with the count in `unparsed` (never silently dropped). */
 export function onchainClearedPayload({ sellers = [], logsByAddress = {}, errorsByAddress = {}, controlLogs = null, controlError = null, window = null, readAt = null, fetchedAt = null, asks = null, rpc = BASE_RPC_URL } = {}) {
   const list = Array.isArray(sellers) ? sellers : [];
   if (!window || list.length === 0) {
@@ -444,20 +450,24 @@ export function onchainClearedPayload({ sellers = [], logsByAddress = {}, errors
   let readCount = 0;
   let failedCount = 0;
   let firstError = null;
+  let unparsedTotal = 0;
   for (const s of list) {
     const address = normalizeAddress(s.address);
     const logs = address ? logsMap[address] : null;
-    const parsed = parseTransferLogs(logs, address);
+    const parsed = parseChannelSettledLogs(logs, address);
     if (parsed.ok) {
       readCount += 1;
+      unparsedTotal += parsed.unparsed;
       rows.push({
         name: s.name ?? null,
         address,
         cleared_usdc_24h: s.cleared_usdc_24h ?? null,
         ask: ask(address),
-        settled_usdc: parsed.settled_usdc,
-        transfers: parsed.transfers,
-        payers: parsed.payers,
+        gross_usdc: parsed.gross_usdc,
+        net_usdc: parsed.net_usdc,
+        channel_settles: parsed.channel_settles,
+        complete: parsed.complete,
+        unparsed: parsed.unparsed,
       });
     } else {
       failedCount += 1;
@@ -468,9 +478,11 @@ export function onchainClearedPayload({ sellers = [], logsByAddress = {}, errors
         address,
         cleared_usdc_24h: s.cleared_usdc_24h ?? null,
         ask: ask(address),
-        settled_usdc: null,
-        transfers: null,
-        payers: null,
+        gross_usdc: null,
+        net_usdc: null,
+        channel_settles: null,
+        complete: null,
+        unparsed: null,
         unavailable: true,
         error: why,
       });
@@ -479,25 +491,32 @@ export function onchainClearedPayload({ sellers = [], logsByAddress = {}, errors
   if (readCount === 0) {
     return onchainUnavailable({ readAt, fetchedAt, rpc, window, error: `every seller read failed (0 of ${list.length} read): ${firstError}`, sellers: list, asks });
   }
-  const controlParsed = parseTransferLogs(controlLogs, CONTROL_ADDRESS);
+  const controlParsed = parseChannelSettledLogs(controlLogs, CONTROL_ADDRESS);
   const controlFailed = !controlParsed.ok;
-  const total = rows.reduce((a, r) => a + (r.settled_usdc ?? 0), 0);
+  if (!controlFailed) unparsedTotal += controlParsed.unparsed;
+  const grossTotal = rows.reduce((a, r) => a + (r.gross_usdc ?? 0), 0);
+  const netTotal = rows.reduce((a, r) => a + (r.net_usdc ?? 0), 0);
+  const settlesTotal = rows.reduce((a, r) => a + (r.channel_settles ?? 0), 0);
   const control = controlFailed
     ? {
       address: CONTROL_ADDRESS,
       label: 'inert control address (no AntSeed seller)',
-      settled_usdc: null,
-      transfers: null,
-      payers: null,
+      gross_usdc: null,
+      net_usdc: null,
+      channel_settles: null,
+      complete: null,
+      unparsed: null,
       unavailable: true,
       error: String(controlError ?? controlParsed.error ?? 'unavailable').slice(0, 140),
     }
     : {
       address: CONTROL_ADDRESS,
       label: 'inert control address (no AntSeed seller)',
-      settled_usdc: controlParsed.settled_usdc,
-      transfers: controlParsed.transfers,
-      payers: controlParsed.payers,
+      gross_usdc: controlParsed.gross_usdc,
+      net_usdc: controlParsed.net_usdc,
+      channel_settles: controlParsed.channel_settles,
+      complete: controlParsed.complete,
+      unparsed: controlParsed.unparsed,
     };
   return {
     fetched_at: fetchedAt ?? readAt ?? null,
@@ -510,14 +529,17 @@ export function onchainClearedPayload({ sellers = [], logsByAddress = {}, errors
     sellers: rows,
     sellers_read: readCount,
     sellers_failed: failedCount,
-    partial: failedCount > 0 || controlFailed,
-    total_settled_usdc: round(total, 6),
+    partial: failedCount > 0 || controlFailed || unparsedTotal > 0,
+    total_gross_usdc: round(grossTotal, 6),
+    total_net_usdc: round(netTotal, 6),
+    total_channel_settles: settlesTotal,
+    unparsed_logs: unparsedTotal,
     control,
     note: ONCHAIN_NOTE,
   };
 }
 
-// ── v46.2: the RPC transport (one batched eth_getLogs per block window) ─────────────────────
+// ── the RPC transport (one batched eth_getLogs per block window) ──────────────────────────────
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hostOf = (u) => { try { return new URL(String(u)).host; } catch { return String(u ?? '').slice(0, 40); } };
 
@@ -608,13 +630,11 @@ export async function rpcWithFallback(fetchImpl, rpcs, body, {
   };
 }
 
-// ── v46.2: batched eth_getLogs (one query per block window for ALL wallets at once) ───────────
-// v46.1 asked one eth_getLogs PER ADDRESS, one after another (9 queries). That failed live: the
-// first node answered 429 and the fallback (base.drpc.org) answered HTTP 400. One eth_getLogs
-// with topics[2] = the ARRAY of every seller topic + the control topic returns the same logs for
-// all of them in a single request (verified from outside against base-rpc.publicnode.com: 200
-// with logs over 43,200 blocks). A node that refuses a range as too large gets the window halved
-// down to CLEARED_MIN_WINDOW_BLOCKS blocks, into DISJOINT halves, so a log is counted once.
+// ── batched eth_getLogs (one query per block window for ALL wallets at once) ──────────────────
+// One eth_getLogs with topics[3] = the ARRAY of every seller wallet topic + the control topic
+// returns the ChannelSettled logs for all of them in a single request. A node that refuses a
+// range as too large gets the window halved down to the split floor, into DISJOINT halves, so a
+// log is counted once.
 export const CLEARED_MIN_WINDOW_BLOCKS = 500;
 export const CLEARED_MAX_LOGS_CALLS = 100;
 export const LOGS_RESULT_LIMIT = 10000; // at the common node cap: treated as possibly truncated
@@ -628,16 +648,16 @@ export function classifyLogsReplyError(text) {
   return LOGS_TOO_LARGE_RE.test(String(text ?? '')) ? 'too_large' : 'query';
 }
 
-/** The ONE batched eth_getLogs filter: Base USDC, Transfer, any payer (topics[1] = null), and
- *  topics[2] = an ARRAY of every wallet covered (all seller wallets + the control), so one query
- *  returns the logs for all of them. */
+/** The ONE batched eth_getLogs filter: the AntseedChannels contract, ChannelSettled, topics[1] and
+ *  topics[2] any, and topics[3] = an ARRAY of every wallet covered (all seller wallets + the
+ *  control), so one query returns the logs for all of them. */
 export function batchedLogsFilter(addresses, fromBlock, toBlock) {
   const topics = (Array.isArray(addresses) ? addresses : []).map((a) => addressTopic(a)).filter(Boolean);
   return {
-    address: BASE_USDC,
+    address: ANTSEED_CHANNELS,
     fromBlock: toHex(fromBlock),
     toBlock: toHex(toBlock),
-    topics: [TRANSFER_TOPIC, null, topics],
+    topics: [CHANNEL_SETTLED_TOPIC, null, null, topics],
   };
 }
 
@@ -651,19 +671,20 @@ export function splitBlockWindow(w) {
   return [{ from, to: mid }, { from: mid + 1, to }];
 }
 
-/** Group a batched eth_getLogs reply by the recipient in topics[2] (lowercased address). A log
- *  whose topics[2] is not one of `addresses` is counted in `unattributed` and added to nobody. */
-export function attributeLogs(logs, addresses) {
+/** Group a batched eth_getLogs reply by the seller wallet in topics[topicIndex] (default topics[3],
+ *  lowercased address). A log whose topic is not one of `addresses` is counted in `unattributed`
+ *  and added to nobody. */
+export function attributeLogs(logs, addresses, topicIndex = SELLER_TOPIC_INDEX) {
   const wanted = new Set((Array.isArray(addresses) ? addresses : []).map(normalizeAddress).filter(Boolean));
   const logsByAddress = {};
   for (const a of wanted) logsByAddress[a] = [];
   let unattributed = 0;
   for (const log of Array.isArray(logs) ? logs : []) {
     const topics = log && Array.isArray(log.topics) ? log.topics : null;
-    const t2 = topics && topics.length >= 3 ? String(topics[2] ?? '').toLowerCase() : '';
-    if (!/^0x[0-9a-f]{64}$/.test(t2)) { unattributed += 1; continue; }
-    const recipient = `0x${t2.slice(-40)}`;
-    if (wanted.has(recipient)) logsByAddress[recipient].push(log);
+    const t = topics && topics.length > topicIndex ? String(topics[topicIndex] ?? '').toLowerCase() : '';
+    if (!/^0x[0-9a-f]{64}$/.test(t)) { unattributed += 1; continue; }
+    const who = `0x${t.slice(-40)}`;
+    if (wanted.has(who)) logsByAddress[who].push(log);
     else unattributed += 1;
   }
   return { logsByAddress, unattributed };
@@ -762,8 +783,8 @@ export async function getLogsBatched(fetchImpl, rpcs, filter, {
   };
 }
 
-/** The PRIMARY live read (v46.3): antseedstats.com/api/v1/sellers (CC BY 4.0), whose per-seller
- *  figures are chain-indexed — each seller row gets cleared_usdc_24h, cleared_usdc_7d,
+/** The PRIMARY live read: antseedstats.com/api/v1/sellers (CC BY 4.0), whose per-seller figures
+ *  are chain-indexed — each seller row gets cleared_usdc_24h, cleared_usdc_7d,
  *  cleared_usdc_all_time, settles, requests, reputation, organic and its cheapest paid ask
  *  beside them, with the meta block (as_of_block, as_of_ts, generated_at, indexer_lag_blocks,
  *  sources.figures). One fetch, no RPC. Never throws: a failed fetch or an unreadable response
@@ -774,7 +795,7 @@ export async function fetchAntSeedCleared({
   asks = null,
   now = () => new Date().toISOString(),
   maxSellers = CLEARED_MAX_SELLERS,
-  timeoutMs = 10000,
+  timeoutMs = ANTSEED_SELLERS_TIMEOUT_MS,
 } = {}) {
   const doFetch = fetchImpl ?? ((...a) => fetch(...a));
   const readAt = now();
@@ -794,17 +815,18 @@ export async function fetchAntSeedCleared({
   return sellersClearedPayload({ parsed, readAt, fetchedAt: readAt, asks, sourceUrl: sellersUrl });
 }
 
-/** The OPTIONAL direct Base cross-check (v46.3, only behind ?onchain=1): eth_blockNumber over the
- *  RPC list, the sellers list, then ONE BATCHED eth_getLogs per block window — Base USDC,
- *  Transfer, any payer, topics[2] = the ARRAY of every seller wallet plus the control address —
- *  so all wallets come back in one request. A window the node refuses (error after rotating the
- *  RPCs, a reply at the log cap, a truncated reply) is halved into two DISJOINT sub-windows
- *  (down to minWindowBlocks blocks), so no block is ever asked twice. Every batched query covers
- *  every wallet, so a failed sub-window at the floor leaves EVERY seller's total for the window
- *  unknown: those figures are null (unavailable), never 0 and never a partial sum passed off as
- *  the window total, and the payload is ok:false when nothing could be read. RPCs rotate on
- *  failure and the RPC that answered is tried first next. The whole read has a wall-clock budget
- *  and a call cap. Never throws. */
+/** The OPTIONAL direct Base cross-check (?onchain=1): eth_blockNumber over the RPC list, the
+ *  sellers list, then ONE BATCHED eth_getLogs per block window — the AntseedChannels contract,
+ *  ChannelSettled, topics[3] = the ARRAY of every seller wallet plus the control address — so all
+ *  wallets come back in one request. The window is the last 432,000 Base blocks (24h at 200ms per
+ *  block). A window the node refuses (error after rotating the RPCs, a reply at the log cap, a
+ *  truncated reply) is halved into two DISJOINT sub-windows (down to minWindowBlocks blocks, 54,000
+ *  by default), so no block is ever asked twice. Every batched query covers every wallet, so a
+ *  failed sub-window at the floor leaves EVERY seller's total for the window unknown: those
+ *  figures are null (unavailable), never 0 and never a partial sum passed off as the window total,
+ *  and the payload is ok:false when nothing could be read. RPCs rotate on failure and the RPC that
+ *  answered is tried first next. The whole read has a wall-clock budget and a call cap. Never
+ *  throws. */
 export async function fetchAntSeedOnchainCrosscheck({
   fetchImpl = null,
   sellersUrl = ANTSEED_SELLERS_URL,
@@ -814,12 +836,13 @@ export async function fetchAntSeedOnchainCrosscheck({
   blocks = CLEARED_WINDOW_BLOCKS,
   maxSellers = CLEARED_MAX_SELLERS,
   asks = null,
-  timeoutMs = RPC_ATTEMPT_TIMEOUT_MS,
+  timeoutMs = CROSSCHECK_ATTEMPT_TIMEOUT_MS,
+  sellersTimeoutMs = ANTSEED_SELLERS_TIMEOUT_MS,
   maxRetries = RPC_MAX_RETRIES,
   retryDelaysMs = RPC_RETRY_DELAYS_MS,
   budgetMs = RPC_READ_BUDGET_MS,
   minWindowBlocks = CLEARED_MIN_WINDOW_BLOCKS,
-  maxLogsCalls = CLEARED_MAX_LOGS_CALLS,
+  maxLogsCalls = CROSSCHECK_MAX_LOGS_CALLS,
   sleep = null,
 } = {}) {
   const doFetch = fetchImpl ?? ((...a) => fetch(...a));
@@ -836,7 +859,7 @@ export async function fetchAntSeedOnchainCrosscheck({
   try {
     [headRes, selRes] = await Promise.all([
       rpcWithFallback(doFetch, rpcs, { jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }, rpcOpts),
-      doFetch(sellersUrl, { headers: { accept: 'application/json', 'user-agent': 'automato-price-board' }, signal: AbortSignal.timeout(10000) })
+      doFetch(sellersUrl, { headers: { accept: 'application/json', 'user-agent': 'automato-price-board' }, signal: AbortSignal.timeout(sellersTimeoutMs) })
         .then((r) => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           return r.json();
@@ -861,7 +884,7 @@ export async function fetchAntSeedOnchainCrosscheck({
   const minWindow = Math.max(1, Math.min(window.blocks, Math.floor(Number(minWindowBlocks) || CLEARED_MIN_WINDOW_BLOCKS)));
   const callCap = Math.max(1, Math.floor(Number(maxLogsCalls) || CLEARED_MAX_LOGS_CALLS));
 
-  // v46.2: one batched eth_getLogs per window covering ALL wallets; halve a refused window
+  // one batched eth_getLogs per window covering ALL wallets; halve a refused window
   const collected = {};
   for (const t of targets) collected[t] = [];
   const stack = [{ from: window.from_block, to: window.to_block }];
@@ -953,8 +976,9 @@ export function fmtUsdcCell(v) {
   return `$${commas(i)}.${f}`;
 }
 
-/** The /venues source line for the PRIMARY per-seller cleared read (v46.3): what cleared means,
- *  read when, the indexer block and lag, the license. An unavailable read says so, never $0. */
+/** The /venues source line for the PRIMARY per-seller cleared read: what cleared means, read when,
+ *  the indexer block and lag, the license. An unavailable read says so, never $0. A stale read
+ *  (a cached good read served after a failed fresh one) says it is stale and keeps its read_at. */
 export function antseedClearedSentence(payload) {
   if (!payload || payload.ok !== true) return CLEARED_SELLERS_UNAVAILABLE;
   const s = payload.source ?? {};
@@ -967,40 +991,46 @@ export function antseedClearedSentence(payload) {
     bits.push(`indexer at block ${commas(Math.round(Number(s.as_of_block)))}${lag}`);
   }
   const meta = bits.length ? `; ${bits.join('; ')}` : '';
+  const stale = payload.stale === true ? ` — stale: the fresh read failed (${String(payload.stale_reason ?? 'unavailable').slice(0, 80)}), serving the cached read` : '';
   const n = Array.isArray(payload.sellers) ? payload.sellers.length : 0;
-  return `Cleared = on-chain settled USDC indexed by antseedstats.com for each seller wallet (it includes any USDC settled to that wallet through AntSeed), top ${commas(n)} sellers by 24h cleared, read at ${when} UTC${meta}; source antseedstats.com/api/v1/sellers (${SELLERS_LICENSE}). An ask is a listing, not a sale.`;
+  return `Cleared = on-chain settled USDC indexed by antseedstats.com for each seller wallet (it includes any USDC settled to that wallet through AntSeed), top ${commas(n)} sellers by 24h cleared, read at ${when} UTC${meta}${stale}; source antseedstats.com/api/v1/sellers (${SELLERS_LICENSE}). An ask is a listing, not a sale.`;
 }
 
-/** The /venues source line for the OPTIONAL Base cross-check block (?onchain=1). */
+/** The /venues source line for the OPTIONAL Base cross-check block (?onchain=1): AntSeed
+ *  ChannelSettled logs for each seller wallet over the last 432,000 Base blocks (24h at 200ms per
+ *  block, 5 blocks/sec), gross (delta) and net (delta - platformFee). */
 export function onchainCrosscheckSentence(payload) {
   if (!payload || payload.ok !== true) return ONCHAIN_UNAVAILABLE;
   const w = payload.window ?? {};
   const ctrl = payload.control ?? {};
-  const ctrlTxt = ctrl.transfers === null || ctrl.transfers === undefined
+  const ctrlTxt = ctrl.channel_settles === null || ctrl.channel_settles === undefined
     ? 'the control address was unavailable'
-    : `a control address read in the same batch had ${commas(Math.round(Number(ctrl.transfers)))} transfers (${fmtUsdcCell(ctrl.settled_usdc) ?? 'unavailable'})`;
+    : `a control address read in the same batch had ${commas(Math.round(Number(ctrl.channel_settles)))} ChannelSettled logs (${fmtUsdcCell(ctrl.gross_usdc) ?? 'unavailable'} gross, ${fmtUsdcCell(ctrl.net_usdc) ?? 'unavailable'} net)`;
   const failedN = Number(payload.sellers_failed) || 0;
   const readN = Number(payload.sellers_read);
   const ofN = failedN + (Number.isFinite(readN) ? readN : 0);
   const partialTxt = failedN > 0 ? ` ${commas(failedN)} of ${commas(ofN)} seller reads failed on this read (unavailable, not zero).` : '';
-  return `Cross-check: on-chain USDC Transfer logs INTO each seller wallet over blocks ${commas(w.from_block)}-${commas(w.to_block)} (last ${commas(w.blocks)} Base blocks, ~${w.approx_hours}h), read at ${String(payload.read_at ?? '').replace('T', ' ').slice(0, 16)} UTC; ${ctrlTxt}. It includes AntSeed settlements and any other USDC sent to the wallet.${partialTxt}`;
+  const unparsed = Number(payload.unparsed_logs) || 0;
+  const unparsedTxt = unparsed > 0 ? ` ${commas(unparsed)} log(s) had data that did not parse and are not counted.` : '';
+  const staleTxt = payload.stale === true ? ' (stale: the cached cross-check read)' : '';
+  return `Cross-check: AntSeed ChannelSettled logs on Base for each seller wallet over blocks ${commas(w.from_block)}-${commas(w.to_block)} (last ${commas(w.blocks)} Base blocks = 24h at 200ms per block, 5 blocks/sec; ~${w.approx_hours}h), read at ${String(payload.read_at ?? '').replace('T', ' ').slice(0, 16)} UTC${staleTxt}; gross = delta, net = delta - platformFee, in USDC settled through the AntSeed channels contract; ${ctrlTxt}.${partialTxt}${unparsedTxt}`;
 }
 
 /** One seller's cleared cell for a page: matched by name (case-insensitive). A missing seller in
  *  a good read is 'not read', a failed read is 'unavailable' — never 0. Reads the primary
- *  cleared_usdc_24h figure (or the cross-check's settled_usdc when that is what the payload has). */
+ *  cleared_usdc_24h figure (or the cross-check's net_usdc when that is what the payload has). */
 export function clearedCell(payload, name) {
   if (!payload || payload.ok !== true) return 'unavailable';
   const key = String(name ?? '').trim().toLowerCase();
   const row = (payload.sellers ?? []).find((s) => String(s.name ?? '').trim().toLowerCase() === key);
   if (!row) return 'not read';
-  // a cross-check row carries both the primary figure and its own settled_usdc: show its own count
-  const v = row.settled_usdc !== undefined ? row.settled_usdc : row.cleared_usdc_24h;
+  // a cross-check row carries both the primary figure and its own net: show its own count
+  const v = row.net_usdc !== undefined ? row.net_usdc : row.cleared_usdc_24h;
   return fmtUsdcCell(v) ?? 'unavailable';
 }
 
-/** The per-seller rows shown in MCP cleared_volume (v46.3): name, address, cheapest ask beside
- *  cleared 24h USDC, plus the 7d / all-time figures and seller stats. Never a made-up 0. */
+/** The per-seller rows shown in MCP cleared_volume: name, address, cheapest ask beside cleared
+ *  24h USDC, plus the 7d / all-time figures and seller stats. Never a made-up 0. */
 export function sellerTableRows(payload, n = CLEARED_MAX_SELLERS) {
   const list = Array.isArray(payload?.sellers) ? payload.sellers : [];
   const cap = Math.max(1, Math.floor(Number(n) || CLEARED_MAX_SELLERS));

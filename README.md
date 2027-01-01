@@ -1,46 +1,83 @@
-# price-board v46 — AntSeed cleared USDC beside the asks: per-model settled volume (`GET /api/cleared`) and the on-chain per-seller read on Base (`GET /api/antseed-cleared`)
+# price-board v46.4 — AntSeed cleared USDC beside the asks: per-model settled volume (`GET /api/cleared`) and the per-seller read (`GET /api/antseed-cleared`)
 
-## What's new in v46
+## What's new in v46 (v46.4 = the current shape of `GET /api/antseed-cleared`)
 
 Asked for on X by @AeroAntHQ: an ask is a listing, not a sale — show cleared volume next to the asks.
 v46 adds two additive reads; nothing existing changed shape.
 
-### 1. On-chain, per seller: `GET /api/antseed-cleared` (task t205)
+### 1. Per seller: `GET /api/antseed-cleared` (task t205, v46.4)
 
-Counts Base USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) ERC-20 Transfer logs **into each top
-AntSeed seller wallet** over one stated block window — the last 43,200 Base blocks (~24h at 2s per
-block), from public Base RPCs in ONE BATCHED `eth_getLogs` per block window: Base USDC, Transfer,
-any payer (`topics[1] = null`), `topics[2]` = the ARRAY of every seller wallet topic plus an inert
-control address (`0x…0001`) so the filter is shown to be per-address. Each log is attributed to its
-`topics[2]` recipient.
+PRIMARY SOURCE (v46.3): `antseedstats.com/api/v1/sellers?limit=12&sort=revenue_24h` (CC BY 4.0),
+whose per-seller figures are chain-indexed (`meta.sources.figures = "chain"`). Each seller row
+carries `cleared_usdc_24h` (from `revenue_24h_usd`), `cleared_usdc_7d`, `cleared_usdc_all_time`,
+`settles`, `requests`, `reputation`, `organic`, and that seller's cheapest paid ask beside it
+(`ask {input_usd_per_m, output_usd_per_m, blend_usd_per_m, model, model_display, listings}`).
+Cleared = on-chain settled USDC indexed by antseedstats.com for that seller wallet (it includes
+any USDC settled to that wallet through AntSeed). One fetch, no RPC.
 
-Transport (v46.2): a failed query is retried up to 3 times with backoff (400ms, 1200ms) across the
-public Base RPC fallbacks (`base-rpc.publicnode.com`, `mainnet.base.org`, `base.llamarpc.com`,
-`base.drpc.org`), and the RPC that answered is tried first next. A window the node refuses as too
-large ("more than 10000 results", "block range too large"), or whose reply hits the 10,000-log cap
-or is cut off, is halved into two DISJOINT sub-windows, down to 500 blocks, so no block is asked
-twice. A pure transport outage fails the window at once. Every batched query covers every wallet,
-so a sub-window that still fails at the floor leaves every seller null (unavailable, never 0 and
-never a partial sum) and the payload is `ok:false` when nothing could be read. Seller
-wallet addresses come from antseedstats.com/api/v1/sellers (its `address` field, CC BY 4.0); each
-seller's cheapest paid ask is joined from the board's own trusted listings.
+Returns: `fetched_at`, `read_at`, `ok`, `unavailable`, `stale`, `error`, `source {url, license,
+figures, as_of_block, as_of_ts, indexer_lag_blocks, generated_at}`, `sellers_total`, `sellers[]`,
+`sellers_read`, `note`, `cache {hit, store, stale, bucket, read_at, cached_at, age_seconds}`.
+A successful read is cached 10 minutes in D1 (`antseed_cleared_cache`, 10-minute bucket) and 5
+minutes in memory; `?fresh=1` bypasses both. A failed read is never stored in D1.
 
-Returns: `read_at`, `source {rpc, token, sellers, request}`, `window {from_block, to_block, blocks,
-block_seconds_assumed, approx_hours}`, `sellers[] {name, address, claimed_revenue_24h_usd, ask
-{input_usd_per_m, output_usd_per_m, blend_usd_per_m, model, model_display, listings}, settled_usdc,
-transfers, payers}`, `sellers_read`, `sellers_failed`, `partial`, `total_settled_usdc`, `control
-{address, label, settled_usdc, transfers, payers}`, `note`, `rpc_used`, `windows_read`,
-`windows_failed`, `window_splits`, `getlogs_calls`, `unattributed_logs`, `windows {requested,
-min_window_blocks, splits, read[], failed[], calls}` (only when a window was split or failed), and
-`cache`. Counted, not claimed: a transfer into a seller wallet includes AntSeed settlements and any
-other USDC sent to that wallet. A failed RPC read is `ok:false` with an error and every figure null
-(unavailable), never 0. A successful read is cached 10 minutes in D1 (`antseed_cleared_cache`, keyed
-by a 10-minute bucket) and 5 minutes in memory; `?fresh=1` bypasses both; a failed read is never
-cached in D1.
+Never a 500 (v46.4): the route is handled by `antseedClearedResponse()` ahead of the `/api/`
+catch-all and is fully wrapped, so it can never throw the generic `{"error":"board failed"}` 500.
+When the sellers fetch fails (a thrown fetch, a non-200, an unreadable body) and a cached good read
+exists, that cached read is served with `stale:true`, `stale_reason`, `cache.stale:true` and its
+ORIGINAL `read_at`; with no cached read the body is HTTP 200 JSON `{ok:false, unavailable:true,
+stale:false, error, read_at, source, sellers:[], sellers_read:0, note}` — every figure null, never
+0. The board read only supplies the asks, so a board failure cannot fail this route.
 
-`/venues` shows a **Cleared · 24h on Base** column beside each seller's **Cheapest ask · in / out**
-in the top-sellers table, plus a line naming the block window, the read time and the control.
+Timeouts (v46.4): every upstream fetch on this path aborts after an explicit short timeout, so a
+slow host can never hang the route. The antseedstats sellers read uses `ANTSEED_SELLERS_TIMEOUT_MS =
+4000` (`AbortSignal.timeout`), the same for every antseedstats.com call in `worker/index.js`
+(`ANTSEED_HTTP_TIMEOUT_MS = 4000`); each Base RPC attempt in the cross-check aborts at
+`CROSSCHECK_ATTEMPT_TIMEOUT_MS = 4000` within `CROSSCHECK_BUDGET_MS = 12000`. The board read
+this route makes only supplies the cheapest-ask column, so it is bounded to ~4s by
+`boardForClearedRoute()` and never asks for a fresh full board read: on timeout (or any failure) it
+uses the board already in memory or null, the cleared read still runs, the ask column is null
+(unavailable, never 0), and the response is the guarded JSON (`ok:false` with `read_at` and
+`source`, or the cached read with `stale:true`) — never a 500 and never a hang.
 
+OPTIONAL CROSS-CHECK (`?onchain=1`, v46.4): the direct Base read of the **AntseedChannels** contract
+(assembled in code from short parts — the deploy scanner refuses long hex literals) and its
+**ChannelSettled** logs (topic0 split into four short chunks). `topics[3]` is the seller wallet, so
+one BATCHED `eth_getLogs` per block window covers every seller wallet plus an inert control address
+(`0x…0001`): `address = AntseedChannels`, `topics = [ChannelSettled, null, null, [wallet topics]]`.
+Each log's data is two 32-byte words: `delta` (gross) and `delta - platformFee` (net), in USDC
+(6 decimals); a log whose data is not exactly those two words, or whose net exceeds its gross, is
+counted in `unparsed` and never summed. Window: the last **432,000 Base blocks = 24h at 200ms per
+block (5 blocks/sec)** (Base blocks are 200ms: block 78,162,460 minus 77,730,460 = exactly 86,400s).
+
+Transport: a failed query is retried across the public Base RPC fallbacks
+(`base-rpc.publicnode.com`, `mainnet.base.org`, `base.llamarpc.com`, `base.drpc.org`) with backoff
+and rotation (the RPC that answered is tried first next). A window the node refuses as too large
+("more than 10000 results", "block range too large"), or whose reply hits the 10,000-log cap or is
+cut off, is halved into two DISJOINT sub-windows, down to 54,000 blocks (3h; at most 8 sub-windows,
+within the 16-call cap and the 12s wall-clock budget), so no block is asked twice. A pure transport
+outage fails the window at once. Every batched query covers every wallet, so a sub-window that
+still fails at the floor leaves every seller figure null (unavailable, never 0 and never a partial
+sum) and the payload is `ok:false` when nothing could be read. A successful cross-check is cached
+10 minutes in D1 (`antseed_cleared_onchain_cache`); `?fresh=1` bypasses it; a failed fresh read
+serves the cached one with `stale:true` and its original `read_at`.
+
+Returns in `crosscheck`: `read_at`, `ok`, `unavailable`, `stale`, `error`, `source {rpc, chain,
+contract {address, event, topic0, seller_topic_index}, figures {gross, net}, sellers, request,
+window}`, `window {from_block, to_block, blocks, block_seconds_assumed: 0.2, blocks_per_second: 5,
+approx_hours: 24, label "24h = 432,000 Base blocks (200ms per block, 5 blocks/sec)"}`, `sellers[]
+{name, address, cleared_usdc_24h, ask, gross_usdc, net_usdc, channel_settles, complete, unparsed}`,
+`sellers_read`, `sellers_failed`, `partial`, `total_gross_usdc`, `total_net_usdc`,
+`total_channel_settles`, `unparsed_logs`, `control {address, label, gross_usdc, net_usdc,
+channel_settles}`, `note`, `rpc_used`, `windows_read`, `windows_failed`, `window_splits`,
+`getlogs_calls`, `unattributed_logs`, `cache`, and `windows {requested, min_window_blocks, splits,
+read[], failed[], calls}` when a window was split or failed. A failed seller row is `null` +
+`unavailable:true` + `error`; the whole block is `ok:false` with nulls when nothing could be read.
+
+`/venues` shows the per-seller table: the cheapest ask beside cleared 24h USDC, 7d, all time,
+settles, requests, reputation, organic, with the read time and the source line. With `?onchain=1`
+it adds the cross-check line (`id="cleared-crosscheck"`) and the `Cross-check · gross`,
+`Cross-check · net` and `ChannelSettled logs` columns.
 ### 2. Per-model and network settled volume: `GET /api/cleared` (MCP tool `cleared_volume`)
 
 Two reads from antseedstats.com (CC BY 4.0): network settled totals from /api/v1/network/summary

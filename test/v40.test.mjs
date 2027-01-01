@@ -633,10 +633,10 @@ await test('MCP: tools/list lists venue_spread (12 tools) with pair, pairs, basi
 });
 
 // ── 16. docs wiring ──
-await test('docs wiring: version 46.3.0 in package.json / BOARD_VERSION / the server card; nav, /api-docs, /llms.txt, /sitemap.xml, /mcp and the 404 endpoint list name /api/spread, /spread, venue_spread and the card', async () => {
-  assert.equal(PKG.version, '46.3.0');
-  assert.equal(BOARD_VERSION, '46.3.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '46.3.0');
+await test('docs wiring: version 46.4.0 in package.json / BOARD_VERSION / the server card; nav, /api-docs, /llms.txt, /sitemap.xml, /mcp and the 404 endpoint list name /api/spread, /spread, venue_spread and the card', async () => {
+  assert.equal(PKG.version, '46.4.0');
+  assert.equal(BOARD_VERSION, '46.4.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '46.4.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'venue_spread'));
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, env);
   assert.equal(docs.status, 200);
