@@ -421,10 +421,10 @@ await test('MCP: daily_finding takes snapshot and read_at, returns card_url / ca
 });
 
 // ── 8. docs wiring ──
-await test('docs wiring: version 43.0.0 in package.json / BOARD_VERSION / the server card; /api-docs, /llms.txt, /mcp, /cards and the 404 endpoint list name /card/finding.png and the pin', async () => {
-  assert.equal(PKG.version, '43.0.0');
-  assert.equal(BOARD_VERSION, '43.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '43.0.0');
+await test('docs wiring: version 45.0.0 in package.json / BOARD_VERSION / the server card; /api-docs, /llms.txt, /mcp, /cards and the 404 endpoint list name /card/finding.png and the pin', async () => {
+  assert.equal(PKG.version, '45.0.0');
+  assert.equal(BOARD_VERSION, '45.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '45.0.0');
   assert.ok(PKG.scripts.test.includes('test/v41.test.mjs'), 'npm test runs this file');
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, envPicked);
   assert.equal(docs.status, 200);

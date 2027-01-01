@@ -112,6 +112,7 @@ export const FINDING_REASONS = {
   coverage_growth: 'the stored snapshot recorded more rows for at least one venue today than on the previous stored day (see coverage): an appearing venue is not a repricing',
   unchanged: 'every both-day posted-list venue posted the same input price on both stored days',
   all_candidates_skipped_by_power_of_10_guard: 'every candidate with a both-day cheapest move was skipped by the power-of-ten guard (see skipped)',
+  lost_venue_affects_cheapest_set: 'a venue that had rows on the baseline day has none today (see coverage.venues_lost) and it was in the baseline day\'s cheapest set for a basket model: it is not a both-day venue, so the cheapest price it posted on the baseline day is not compared against today\'s — the remaining both-day venues are',
 };
 
 /** The pricing rule, carried in the JSON as `basis` and printed on the page. */
@@ -126,6 +127,7 @@ export const FINDING_BASIS = {
   moved: 'moved_venue is the venue that moved that best explains the day (see moved_venue_rule); moved_venues lists every venue whose input or output changed between the two stored days AND is listed on both of them, in board order',
   both_days: 'v39: a venue is compared between the two stored days only when it is listed on BOTH days (stored on the previous stored day and on this day); a venue recorded on one day only is listed in change.venues_added / change.venues_removed and never counted as a price change. change.cheapest_posted_list_change_kind is one of moved | tie_added | tie_removed | set_changed_same_price | unchanged | no_comparison — only "moved" (the cheapest price itself moved) can be picked; a growing tie at the same price is "tie_added", never "changed"',
   pick: 'v39: pick is the picked model (null when there is none); model mirrors it. A model is picked only when the cheapest posted-list price itself moved between the two stored days on a posted-list venue stored on BOTH days; otherwise pick is null, headline is null, and reasons[] lists the machine-readable reason codes (see reasons_detail). The coverage block shows, per venue, rows stored on the previous day, on today, and the overlap',
+  coverage_lost: 'v45: coverage.venues_lost is the counted coverage-loss line — the venues that had rows on the baseline day (rows_prev_day > 0) and have none today (rows_today 0): count, venues, labels, split into unavailable (the stored snapshot\'s own metadata records the source did not answer today) and empty (the source answered, 0 rows stored), with affects_cheapest_set / affects_including_asks, affected_models (each basket model for which a lost venue was in the baseline day\'s cheapest set) and a reason in words. A lost venue is not a both-day venue: it is never compared and never a price change',
   power_of_10_guard: 'a candidate is skipped when any venue\'s input AND output both moved by an exact power of ten between the two stored days (cur / prev = 10^k, k a non-zero integer, relative tolerance 1e-6 on each side) — a decimal slip or unit/variant mismatch in one stored row, not a repricing; the picker falls back to the next candidate in the same order',
   pinned: 'pinned is true when ?day=<YYYY-MM-DD> asked for a stored day: the finding was computed from that snapshot day and its read_at (see pinned_note, day, read_at, snapshot_url); false when it used the latest stored day',
   source: 'the stored day snapshots only (D1 table snapshots) — the same rows GET /api/prices?snapshot=<day> serves; no fresh upstream read',
@@ -157,13 +159,121 @@ export const FINDING_POW10_RULE =
 export const FINDING_MOVED_RULE =
   'moved_venue is named ONLY when its own price moved AND it was in the cheapest set (over the venues listed on BOTH stored days, all five venues or the posted-list venues) on the previous day or on this day: it was the cheapest on both days and its own price moved, it became cheapest because its own posted-list price moved, or it was the cheapest and its own price move is what took the cheapest price away from it. A venue whose price moved but was never cheapest, or a venue that became cheapest only because a competitor appeared or disappeared (not stored on both days), is never named. Among the qualifying venues: one whose membership in the cheapest set changed comes first, then the largest relative move (input when input moved, else output), then board order. moved_venues lists every venue listed on BOTH days whose input or output changed, in board order.';
 
+/** v45: the source status a stored snapshot's OWN metadata records for each venue (the `counts`
+ *  block, the `antseed` block and the `surplus` block makeSnapshot writes). Pure.
+ *    'unavailable'  the snapshot records that this source did not answer that day (a null count,
+ *                   e.g. counts.deepinfra_priced === null, or a null antseed / surplus block);
+ *    'ok'           the snapshot records the source's read for that day;
+ *    'unknown'      a snapshot stored before those metadata blocks existed (no counts / block key).
+ *  Note: Venice and OpenRouter counts are never null in a stored snapshot (a failed read is 0 rows),
+ *  so their failed read shows up as rows_today 0 with status 'ok' — reported as lost_reason
+ *  'no_rows_today', never as a claimed failure. */
+export const FINDING_VENUE_SOURCE_STATUS = ['ok', 'unavailable', 'unknown'];
+export function venueSourceStatus(snap) {
+  const out = {};
+  const known = (k) => ['ok', 'unavailable', 'unknown'].includes(k);
+  const s = snap && typeof snap === 'object' ? snap : null;
+  const counts = s && s.counts && typeof s.counts === 'object' ? s.counts : null;
+  const fromCount = (key) => {
+    if (!counts || !(key in counts)) return 'unknown';
+    return counts[key] === null ? 'unavailable' : 'ok';
+  };
+  out.venice = s ? fromCount('venice_text_priced') : 'unknown';
+  out.openrouter = s ? fromCount('openrouter_priced') : 'unknown';
+  out.antseed = s && ('antseed' in s) ? (s.antseed === null ? 'unavailable' : 'ok') : 'unknown';
+  out.deepinfra = s ? fromCount('deepinfra_priced') : 'unknown';
+  out.surplus = s && ('surplus' in s) ? (s.surplus === null ? 'unavailable' : 'ok') : 'unknown';
+  for (const v of INDEX_VENUES) if (!known(out[v])) out[v] = 'unknown';
+  return out;
+}
+
+/** v45: when a venue had rows on the baseline day but none today (a lost venue), was it in the
+ *  baseline day's CHEAPEST SET for a basket model? Pure.
+ *  lostVenues: venue keys (or {venue} objects). Returns
+ *    { affects_cheapest_set, affects_including_asks, affected_models: [{slug, name, venue,
+ *      venue_label, in_posted_list_cheapest_set, in_including_asks_cheapest_set,
+ *      baseline_input_usd, baseline_output_usd}], reason }
+ *  A lost posted-list venue affects the picker's cheapest set when its baseline input price was
+ *  the lowest posted-list input for that model on the baseline day (a tie counts); a lost AntSeed
+ *  venue affects cheapest_including_asks when its ask was the lowest across all five venues.
+ *  Nothing is claimed when there is no baseline day or no lost venue. */
+export function lostVenueCheapestImpact(prevRows, curRows, lostVenues, { prevDay = null, minVenues = FINDING_MIN_VENUES, statusByVenue = null } = {}) {
+  const lost = (Array.isArray(lostVenues) ? lostVenues : [])
+    .map((v) => (typeof v === 'string' ? v : v?.venue))
+    .filter((v) => INDEX_VENUES.includes(v));
+  const out = { affects_cheapest_set: false, affects_including_asks: false, affected_models: [], reason: null };
+  if (!lost.length || !prevDay) return out;
+  const prevByKey = rowsByKey(prevRows);
+  const { basket } = selectBasket(curRows, { minVenues });
+  const minInput = (prices, list) => {
+    let m = null;
+    for (const v of list) if (prices[v] && (m === null || prices[v].input_mu < m)) m = prices[v].input_mu;
+    return m;
+  };
+  for (const m of basket) {
+    const prevRow = prevByKey.get(m.key);
+    if (!prevRow) continue;
+    const prices = venuePrices(prevRow);
+    const listedAll = INDEX_VENUES.filter((v) => prices[v]);
+    const listedPl = FINDING_POSTED_LIST_VENUES.filter((v) => prices[v]);
+    const minPl = minInput(prices, listedPl);
+    const minAll = minInput(prices, listedAll);
+    for (const venue of lost) {
+      if (!prices[venue]) continue;
+      const postedList = FINDING_POSTED_LIST_VENUES.includes(venue);
+      const inPl = postedList && minPl !== null && prices[venue].input_mu === minPl;
+      const inAll = minAll !== null && prices[venue].input_mu === minAll;
+      if (!inPl && !inAll) continue;
+      out.affected_models.push({
+        slug: m.slug,
+        name: m.name,
+        venue,
+        venue_label: labelOf(venue),
+        in_posted_list_cheapest_set: inPl,
+        in_including_asks_cheapest_set: inAll,
+        baseline_input_usd: round6(prices[venue].input_mu / 1e6),
+        baseline_output_usd: round6(prices[venue].output_mu / 1e6),
+      });
+      if (inPl) out.affects_cheapest_set = true;
+      if (inAll) out.affects_including_asks = true;
+    }
+  }
+  const parts = [];
+  for (const venue of lost) {
+    const entries = out.affected_models.filter((e) => e.venue === venue);
+    if (!entries.length) continue;
+    const names = [...new Set(entries.map((e) => e.slug))];
+    const shown = names.slice(0, 3).join(', ') + (names.length > 3 ? `, +${names.length - 3} more` : '');
+    const setWord = entries.some((e) => e.in_posted_list_cheapest_set)
+      ? 'cheapest posted-list set'
+      : 'cheapest set including AntSeed\'s seller ask';
+    const status = statusByVenue && statusByVenue[venue] === 'unavailable'
+      ? 'its source did not answer today (the stored snapshot records it unavailable)'
+      : 'the stored snapshot holds 0 rows for it today';
+    parts.push(`${labelOf(venue)} (${venue}) was in the baseline day's ${setWord} on ${prevDay} for ${names.length} basket model${names.length === 1 ? '' : 's'} (${shown}) and ${status}`);
+  }
+  if (parts.length) {
+    out.reason = `${parts.join('; ')}. A lost venue is not a both-day venue, so it is left out of the comparison: today's cheapest set is computed over the remaining both-day venues only, and those models' baseline cheapest price is not compared against it.`;
+  }
+  return out;
+}
+
 /** v39: the coverage block — per venue, rows stored on the previous stored day, on today, and the
  *  overlap (models listed on that venue on BOTH days). A venue with rows_prev_day 0 and rows_today
  *  > 0 is an appearing venue (appeared_today: true): its prices are not a change. Never 0 when
- *  there is no previous stored day: null. Pure. */
-export function findingCoverage(prevRows, curRows, prevDay, curDay) {
+ *  there is no previous stored day: null.
+ *  v45: adds the counted COVERAGE-LOSS line — venues_lost: the venues that had rows on the baseline
+ *  day and have none today (rows_today 0), split into `unavailable` (the snapshot's own metadata
+ *  says the source did not answer) and `empty` (the source answered, 0 rows stored), with a reason
+ *  when a lost venue was in the baseline day's cheapest set for a basket model. The both-days rule
+ *  is untouched: a lost venue is never a both-day venue and never a price change.
+ *  opts: { prevSnap, curSnap } (the stored snapshot objects, for the source metadata; omit them and
+ *  the status is 'unknown' — never assumed), minVenues. Pure. */
+export function findingCoverage(prevRows, curRows, prevDay, curDay, opts = {}) {
   const prevByKey = prevDay ? rowsByKey(prevRows) : new Map();
   const curByKey = rowsByKey(curRows);
+  const curStatus = venueSourceStatus(opts?.curSnap ?? null);
+  const minVenues = Number.isFinite(Number(opts?.minVenues)) ? Number(opts.minVenues) : FINDING_MIN_VENUES;
   const prevPrices = new Map();
   for (const [key, row] of prevByKey) prevPrices.set(key, venuePrices(row));
   const curPrices = new Map();
@@ -182,6 +292,9 @@ export function findingCoverage(prevRows, curRows, prevDay, curDay) {
       const pp = prevPrices.get(key);
       if (pp && pp[venue]) both += 1;
     }
+    const sourceToday = curStatus[venue] ?? 'unknown';
+    const unavailableToday = sourceToday === 'unavailable' ? true : (sourceToday === 'ok' ? false : null);
+    const lostToday = prevDay ? (prevCount > 0 && curCount === 0) : null;
     venues[venue] = {
       venue,
       label: labelOf(venue),
@@ -191,8 +304,28 @@ export function findingCoverage(prevRows, curRows, prevDay, curDay) {
       appeared_today: prevDay ? (prevCount === 0 && curCount > 0) : null,
       disappeared_today: prevDay ? (prevCount > 0 && curCount === 0) : null,
       rows_change_pct: prevDay && prevCount > 0 ? round1((curCount / prevCount - 1) * 100) : null,
+      // v45: the counted coverage-loss fields, per venue
+      source_today: sourceToday, // 'ok' | 'unavailable' | 'unknown' (the stored snapshot's own metadata)
+      unavailable_today: unavailableToday, // true = the source did not answer today; null = not recorded
+      lost_today: lostToday, // had rows on the baseline day and 0 rows today
+      lost_reason: lostToday ? (unavailableToday === true ? 'source_unavailable' : 'no_rows_today') : null,
+      rows_lost: prevDay ? Math.max(0, prevCount - curCount) : null,
     };
   }
+  const lostKeys = INDEX_VENUES.filter((v) => venues[v].lost_today === true);
+  const impact = lostVenueCheapestImpact(prevRows, curRows, lostKeys, { prevDay, minVenues, statusByVenue: curStatus });
+  const venues_lost = {
+    count: lostKeys.length,
+    venues: lostKeys,
+    labels: lostKeys.map((v) => labelOf(v)),
+    unavailable: lostKeys.filter((v) => venues[v].lost_reason === 'source_unavailable'),
+    empty: lostKeys.filter((v) => venues[v].lost_reason === 'no_rows_today'),
+    affects_cheapest_set: impact.affects_cheapest_set,
+    affects_including_asks: impact.affects_including_asks,
+    affected_models: impact.affected_models,
+    reason: impact.reason,
+    note: 'v45: a venue is LOST today when it listed rows on the baseline day (rows_prev_day > 0) and lists none today (rows_today 0). unavailable = the stored snapshot\'s own metadata records that the source did not answer today (a null count / null block); empty = the source answered but the snapshot holds 0 rows for it. A lost venue is not a both-day venue: it is never compared and never a price change. When a lost venue was in the baseline day\'s cheapest set for a basket model, affects_cheapest_set (posted-list venues) or affects_including_asks (AntSeed\'s seller ask) is true, affected_models lists each model, and reason says it in words.',
+  };
   return {
     days: [prevDay ?? null, curDay ?? null],
     models: {
@@ -201,7 +334,8 @@ export function findingCoverage(prevRows, curRows, prevDay, curDay) {
       rows_both_days: prevDay ? bothModels : null,
     },
     venues,
-    note: 'rows_prev_day / rows_today = stored snapshot rows that list that venue (a finite positive price for BOTH input and output, never a free row); rows_both_days = models listed on that venue on BOTH stored days — the only rows the change comparison uses. A venue with rows_prev_day 0 and rows_today > 0 (appeared_today: true) was simply not recorded on the previous day: its prices are not a change.',
+    venues_lost,
+    note: 'rows_prev_day / rows_today = stored snapshot rows that list that venue (a finite positive price for BOTH input and output, never a free row); rows_both_days = models listed on that venue on BOTH stored days — the only rows the change comparison uses. A venue with rows_prev_day 0 and rows_today > 0 (appeared_today: true) was simply not recorded on the previous day: its prices are not a change. v45: venues_lost counts the opposite case — a venue with rows on the previous stored day and none today (rows_today 0), split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when the lost venue was in the baseline day\'s cheapest set for a basket model.',
   };
 }
 
@@ -859,7 +993,7 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
   // stored on BOTH stored days. Otherwise pick is null with reasons[] — never a fabricated change.
   const movedEligible = eligible.filter((c) => c.change.cheapest_posted_list_change_kind === 'moved');
   const winner = movedEligible[0] ?? null;
-  const coverage = findingCoverage(prev ? prev.rows : null, cur.rows, prevDay, cur.day);
+  const coverage = findingCoverage(prev ? prev.rows : null, cur.rows, prevDay, cur.day, { prevSnap: prev ?? null, curSnap: cur });
   const reasons = [];
   if (!winner) {
     if (!prev) {
@@ -876,6 +1010,9 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
       if (allSkipped || (anyMoved && movedEligible.length === 0)) reasons.push('all_candidates_skipped_by_power_of_10_guard');
       if (candidates.some((c) => (c.change.venues_added ?? []).length)) reasons.push('venues_added_unpriced');
       if (Object.values(coverage.venues).some((v) => v.appeared_today === true)) reasons.push('coverage_growth');
+      // v45: a venue lost today that was in the baseline day's cheapest set is why a baseline
+      // cheapest price has no both-day counterpart to compare against.
+      if (coverage.venues_lost?.affects_cheapest_set === true) reasons.push('lost_venue_affects_cheapest_set');
     }
   }
 
@@ -952,7 +1089,7 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
       model_page_url: `${base}/m/${encodeURIComponent(fallback.slug)}`,
       note: 'the top-ranked basket candidate by the same order — NOT a pick: it is here so a reader (or /history) has a model to look at when nothing was picked today',
     } : null,
-    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap. ?day=<YYYY-MM-DD> (or ?snapshot=<YYYY-MM-DD>) pins a stored day and ?read_at=<ISO> pins the stored snapshot read at that instant (pinned). card_url / card_svg_url are the code-drawn 1200x630 card for THIS stored snapshot (/card/finding.png|svg, pinned to its day and read time).',
+    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap, plus venues_lost (v45: the counted coverage-loss line — venues with rows on the previous stored day and none today, split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when a lost venue was in the baseline day\'s cheapest set for a basket model; a lost venue is never a both-day venue and never a price change). ?day=<YYYY-MM-DD> (or ?snapshot=<YYYY-MM-DD>) pins a stored day and ?read_at=<ISO> pins the stored snapshot read at that instant (pinned). card_url / card_svg_url are the code-drawn 1200x630 card for THIS stored snapshot (/card/finding.png|svg, pinned to its day and read time).',
   };
   if (!winner) return basePayload;
   const winnerKey = basket[winner.order]?.key;
@@ -1017,6 +1154,7 @@ const FINDING_CSS = `<style>
 .fd-table td,.fd-table th{font-variant-numeric:tabular-nums}
 .fd-cheap{background:color-mix(in srgb,var(--accent) 12%,transparent);font-weight:600}
 .fd-ask{background:color-mix(in srgb,var(--warn,#d9a441) 10%,transparent)}
+.fd-bad{background:color-mix(in srgb,var(--bad,#d9534f) 10%,transparent)}
 .fd-num{font-family:var(--mono);font-size:12.5px}
 .fd-runners td{font-size:12.5px}
 .fd-chg-ok{color:var(--accent)}.fd-chg-no{color:var(--dim)}
@@ -1067,15 +1205,24 @@ function coveragePanelHtml(f) {
     const bothTxt = c.rows_both_days === null || c.rows_both_days === undefined ? '—' : String(c.rows_both_days);
     const note = c.appeared_today === true
       ? 'appeared today — not recorded on the previous stored day, so its prices are NOT a change'
-      : c.disappeared_today === true
-        ? 'not listed today — disappeared from the snapshot, not a price change'
-        : (c.rows_change_pct === null || c.rows_change_pct === undefined ? '—' : `${c.rows_change_pct}% rows vs the previous day`);
-    const cls = c.appeared_today === true ? ' class="fd-ask"' : '';
+      : c.lost_today === true
+        ? (c.lost_reason === 'source_unavailable'
+          ? 'LOST today — source unavailable (the snapshot records it did not answer), 0 rows: not a both-day venue, never a price change'
+          : 'LOST today — 0 rows stored today (had rows on the previous stored day): not a both-day venue, never a price change')
+        : c.disappeared_today === true
+          ? 'not listed today — disappeared from the snapshot, not a price change'
+          : (c.rows_change_pct === null || c.rows_change_pct === undefined ? '—' : `${c.rows_change_pct}% rows vs the previous day`);
+    const cls = c.appeared_today === true ? ' class="fd-ask"' : (c.lost_today === true ? ' class="fd-bad"' : '');
     return `<tr${cls}><td class="left"><b>${esc(c.label ?? labelOf(v))}</b> <span class="tiny muted">${esc(v)}</span></td><td>${esc(prevTxt)}</td><td>${esc(String(c.rows_today ?? '—'))}</td><td>${esc(bothTxt)}</td><td class="left">${esc(note)}</td></tr>`;
   }).join('\n');
+  const lost = cov.venues_lost ?? null;
+  const lostHtml = lost && Number(lost.count) > 0
+    ? `<p class="tiny" id="venues-lost"><span class="pill bad">venues lost today: ${esc(String(lost.count))}</span> ${esc((lost.labels ?? []).join(', '))} — listed rows on the previous stored day, 0 rows today${(lost.unavailable ?? []).length ? ` (source unavailable: ${esc(lost.unavailable.map(labelOf).join(', '))})` : ''}${(lost.empty ?? []).length ? ` (source answered, 0 rows stored: ${esc(lost.empty.map(labelOf).join(', '))})` : ''}. ${lost.reason ? esc(lost.reason) : 'None of them was in the baseline day\'s cheapest set for a basket model.'}</p>`
+    : `<p class="tiny muted" id="venues-lost">No venue lost today: every venue that listed rows on the previous stored day still lists rows today.</p>`;
   return `<section class="panel" id="coverage">
 <h2 style="margin-top:0">Coverage of the two stored days <span class="tiny muted">— ${esc(days || 'no earlier stored day')}</span></h2>
 <p class="tiny muted">${esc(cov.note ?? '')}</p>
+${lostHtml}
 <div class="scroll"><table class="fd-table"><thead><tr><th class="left">venue</th><th>rows prev day</th><th>rows today</th><th>rows both days</th><th class="left">note</th></tr></thead><tbody>
 ${rows}
 </tbody></table></div>

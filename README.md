@@ -1,4 +1,80 @@
-# price-board v43 — two agent-discovery routes for MCP directories: `/.well-known/ai-catalog.json` and `/.well-known/mcp-server-card.json`
+# price-board v45 — the counted coverage-loss line on `/api/finding`: `coverage.venues_lost`
+
+## What's new in v45
+
+v39 made the day's finding compare ONLY venues listed on BOTH stored days (a venue recorded on one
+day only is never a price change). The opposite case was not counted: a venue that listed rows on
+the baseline day and has NONE today simply vanished from the comparison without a word. v45 adds the
+counted coverage-loss line. Additive — the both-days rule, the picker, the power-of-10 guard and the
+names of every existing field are unchanged.
+
+### `coverage.venues_lost` (new block on `GET /api/finding`, `/finding`, MCP `daily_finding`, `/card/finding.*`)
+
+```json
+{
+  "count": 1,
+  "venues": ["deepinfra"],
+  "labels": ["DeepInfra"],
+  "unavailable": ["deepinfra"],
+  "empty": [],
+  "affects_cheapest_set": true,
+  "affects_including_asks": true,
+  "affected_models": [
+    { "slug": "gemini-4-carbon", "name": "gemini-4-carbon", "venue": "deepinfra", "venue_label": "DeepInfra",
+      "in_posted_list_cheapest_set": true, "in_including_asks_cheapest_set": true,
+      "baseline_input_usd": 0.98, "baseline_output_usd": 3.9 }
+  ],
+  "reason": "DeepInfra (deepinfra) was in the baseline day's cheapest posted-list set on 2026-12-31 for 2 basket models (gemini-4-carbon, deepseek-v4-flash-0731) and its source did not answer today (the stored snapshot records it unavailable). A lost venue is not a both-day venue, so it is left out of the comparison: ..."
+}
+```
+
+- **Lost** = the venue had rows on the baseline day (`rows_prev_day > 0`) and has none today
+  (`rows_today === 0`).
+- **`unavailable` vs `empty`** — read from the stored snapshot's OWN metadata (`counts`, `antseed`,
+  `surplus` blocks written by `makeSnapshot`), never guessed: `unavailable` = the source did not
+  answer that day (`counts.deepinfra_priced === null`, a null `antseed` / `surplus` block);
+  `empty` = the source answered but the snapshot holds 0 rows for it (`counts.deepinfra_priced === 0`,
+  no `a` rows). Metadata missing (an older snapshot) is `unknown` and counts as `no_rows_today`,
+  never as a claimed failure.
+- **`affects_cheapest_set`** — true when a lost posted-list venue was in the baseline day's cheapest
+  posted-list set for a basket model (a tie counts); **`affects_including_asks`** — when a lost
+  AntSeed ask was the lowest price across all five venues. `affected_models` lists each model in
+  basket order with the venue's baseline input/output USD; `reason` says it in words, `null` when no
+  basket model was affected.
+- Per-venue coverage entries gain `source_today` (`ok` | `unavailable` | `unknown`),
+  `unavailable_today`, `lost_today`, `lost_reason` (`source_unavailable` | `no_rows_today`) and
+  `rows_lost`.
+- When nothing was picked and `affects_cheapest_set` is true, `reasons[]` carries the new code
+  `lost_venue_affects_cheapest_set` (described in `reasons_detail` and `FINDING_REASONS`).
+- `/finding` renders the counted line in the coverage panel (`id="venues-lost"`), with the venue
+  names, the unavailable / empty split and the reason — or "No venue lost today". Each lost venue's
+  table row is highlighted (`fd-bad`) with its note.
+- A lost venue is NOT a both-day venue: it is never compared, never a price change and never named
+  as the venue that moved.
+
+### Wiring
+
+- `worker/finding.js`: `FINDING_VENUE_SOURCE_STATUS`, `venueSourceStatus(snap)`,
+  `lostVenueCheapestImpact(prevRows, curRows, lostVenues, opts)`; `findingCoverage(prevRows, curRows,
+  prevDay, curDay, { prevSnap, curSnap, minVenues })` builds `venues_lost`; `dailyFinding` passes
+  the snapshot objects and adds `lost_venue_affects_cheapest_set` to `reasons[]`;
+  `FINDING_REASONS`, `FINDING_BASIS.coverage_lost` and the payload `note` describe it;
+  `coveragePanelHtml` renders the line.
+- `worker/mcp.js`: `BOARD_VERSION` **45.0.0**; the `daily_finding` description names `venues_lost`.
+- `worker/lib.js` (`/llms.txt`) and `worker/site-pages.js` (`/api-docs`): the `COVERAGE LOSS (v45)`
+  paragraph.
+- `package.json`: version **45.0.0**, description prefixed `v45:`, `npm test` runs `test/v45.test.mjs`.
+- `registry/server.json`: version **45.0.0**.
+- `test/v45.test.mjs`: `venueSourceStatus` (ok / unavailable / unknown), a venue disappearing
+  (DeepInfra failed read), unavailable vs empty (null AntSeed block vs DeepInfra count 0, plus an
+  older snapshot with no metadata), a normal day with no loss and a day with no baseline, a lost
+  venue that was in the baseline cheapest set (posted-list and tied), a lost venue that was not
+  cheapest, a lost AntSeed ask that was cheapest including asks, `dailyFinding` (both-days rule
+  intact, nothing picked, `lost_venue_affects_cheapest_set`, a genuine move still picked with a venue
+  lost), the `/finding` page, the worker routes (seeded D1, no upstream call), MCP `daily_finding`
+  and the docs / version wiring.
+
+## What's new in v43 — two agent-discovery routes for MCP directories: `/.well-known/ai-catalog.json` and `/.well-known/mcp-server-card.json`
 
 ## What's new in v43
 
@@ -68,7 +144,7 @@ write with 405 JSON. They answer 200 even when every upstream read fails.
   `server_card_well_known`; the 404 endpoint list names `/.well-known/mcp-server-card.json`.
 - `worker/lib.js`: `/llms.txt` names the new card, the updated catalog entry and the `_meta` block.
 - `worker/usage.js`: the new path keeps its own name, grouped as `other`.
-- `package.json`: version **43.0.0**, description prefixed `v43:`, `npm test` runs `test/v43.test.mjs`.
+- `package.json`: version **45.0.0** at v45, description prefixed `v43:` in this release, `npm test` runs `test/v43.test.mjs`.
 - `test/v43.test.mjs`: the exact objects from both builders, both worker routes (status, content
   type, CORS, cache, exact bodies, trailing slash, OPTIONS/HEAD/405), the entry-to-card link, the
   no-drift checks, the untouched `/.well-known/mcp.json` + `/.well-known/mcp-registry-auth`, the

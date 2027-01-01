@@ -131,6 +131,11 @@ import { historySeries, historyPageHtml, parseHistoryArgs, HISTORY_DAYS_DEFAULT,
 // v40: the venue spread statistics — /api/spread, /spread, /card/venue-spread.svg|png, MCP
 // venue_spread. Computed from the stored day snapshots only; no fresh read, no snapshot write.
 import { spreadStats, spreadPageHtml, parseSpreadArgs } from './spread.js';
+// v44: publish the board's /mcp to the Official MCP Registry from inside the worker — lazy WebCrypto
+// Ed25519 keypair in D1 (table registry_key), the auth marker served from storage when a key exists
+// (else the constant), POST /api/registry/publish (and /registry/publish) signs the current UTC
+// timestamp and publishes registry/server.json, rate-limited to one attempt per 60 seconds.
+import { registryAuthMarker, publishToRegistry, registryPublishHttpStatus } from './registry.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -3235,9 +3240,33 @@ async function routeRequest(request, env, ctx) {
             status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, OPTIONS', 'access-control-allow-origin': '*' },
           });
         }
-        return new Response(MCP_REGISTRY_AUTH_MARKER, {
+        // v44: the marker comes from the stored keypair when one exists (else the constant), and is
+        // never cached: a freshly rotated key must be visible to the registry immediately.
+        const marker = await registryAuthMarker(env);
+        return new Response(marker, {
           status: 200,
-          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' },
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' },
+        });
+      }
+      // v44: publish the board's /mcp to the Official MCP Registry from inside the worker.
+      // POST /api/registry/publish (also /registry/publish): ensures the worker's Ed25519 keypair,
+      // signs the current UTC timestamp (RFC3339, no milliseconds) and POSTs it to the registry's
+      // /v0.1/auth/http (falling back to /v0/auth/http on 404), then POSTs the registry/server.json
+      // manifest to /v0.1/publish (falling back to /v0/publish). Compact JSON {ok, stage, status,
+      // detail} — never the private key or token. One attempt per 60 seconds (429 on a second call).
+      if (p === '/api/registry/publish' || p === '/api/registry/publish/' || p === '/registry/publish' || p === '/registry/publish/') {
+        if (request.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, accept' } });
+        }
+        if (request.method !== 'POST') {
+          return new Response(JSON.stringify({ error: 'method not allowed: POST to publish the board to the MCP Registry', allow: 'POST, OPTIONS' }), {
+            status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'POST, OPTIONS', 'access-control-allow-origin': '*' },
+          });
+        }
+        const out = await publishToRegistry(env);
+        return new Response(JSON.stringify(out), {
+          status: registryPublishHttpStatus(out),
+          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' },
         });
       }
       if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json' || p === '/.well-known/mcp' || p === '/.well-known/mcp/') {

@@ -528,8 +528,8 @@ await test('MCP: inference_index is registered, returns the same JSON as /api/in
 });
 
 await test('wiring: the version is 31.0.0 (package.json + server card), the docs, the 404 list, the sitemap, llms.txt and the install page name the index', async () => {
-  assert.equal(BOARD_VERSION, '43.0.0');
-  assert.equal(PKG.version, '43.0.0');
+  assert.equal(BOARD_VERSION, '45.0.0');
+  assert.equal(PKG.version, '45.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'inference_index'));
   const apiDocs = await get('/api-docs');
   assert.ok(apiDocs.text.includes('/api/index'), '/api-docs documents /api/index');
@@ -549,7 +549,7 @@ await test('wiring: the version is 31.0.0 (package.json + server card), the docs
   const card = await get('/.well-known/mcp.json');
   assert.ok(card.body.tools.some((t) => t.name === 'inference_index'), '/.well-known/mcp.json lists inference_index');
   const sc = await get('/mcp/server-card');
-  assert.ok(sc.body.version === '43.0.0', 'the v1 server card carries the board version');
+  assert.ok(sc.body.version === '45.0.0', 'the v1 server card carries the board version');
 });
 
 await test('usage: /index is a page view under its own name and /api/index keeps its own API name', () => {

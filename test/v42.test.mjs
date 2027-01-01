@@ -149,10 +149,10 @@ await test('worker: no new endpoint — the 404 list is unchanged and /jobs is n
 });
 
 // ── 5. version wiring ──
-await test('wiring: version 43.0.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
-  assert.equal(PKG.version, '43.0.0');
-  assert.equal(BOARD_VERSION, '43.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '43.0.0');
+await test('wiring: version 45.0.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
+  assert.equal(PKG.version, '45.0.0');
+  assert.equal(BOARD_VERSION, '45.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '45.0.0');
   assert.ok(PKG.scripts.test.includes('test/v42.test.mjs'), 'npm test runs this file');
   assert.ok(PKG.description.includes('v42:'), 'package.json describes v42');
 });
