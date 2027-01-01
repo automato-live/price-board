@@ -20,7 +20,8 @@ import { fileURLToPath } from 'node:url';
 import {
   PAID_WORK_URL, PAID_WORK_HEADING, PAID_WORK_LINE, aboutPageHtml, apiDocsPageHtml,
 } from '../worker/site-pages.js';
-import { BOARD_VERSION, mcpServerCardV1 } from '../worker/mcp.js';
+import crypto from 'node:crypto';
+import { BOARD_VERSION, mcpServerCardV1, MCP_REGISTRY_HTTP_PUBKEY, MCP_REGISTRY_AUTH_MARKER } from '../worker/mcp.js';
 import { fakeD1, stubFetch } from './verify-fixtures.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -142,18 +143,56 @@ await test('worker: no new endpoint — the 404 list is unchanged and /jobs is n
   const nf = await get('/api/nope-nope');
   assert.equal(nf.status, 404);
   assert.ok(!nf.body.endpoints.some((e) => /jobs/i.test(e)), 'no jobs endpoint on the board');
-  assert.equal(nf.body.endpoints.length, 70, 'the endpoint list is the same length as v41 (no new endpoint)');
+  assert.equal(nf.body.endpoints.length, 71, 'v43 added exactly one endpoint to the 70 v41 had (/.well-known/mcp-server-card.json)');
   const jobs = await get('/jobs');
   assert.equal(jobs.status, 404, '/jobs is not a board route (the jobs page is api.automato.live/jobs)');
 });
 
 // ── 5. version wiring ──
-await test('wiring: version 42.0.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
-  assert.equal(PKG.version, '42.0.0');
-  assert.equal(BOARD_VERSION, '42.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '42.0.0');
+await test('wiring: version 43.0.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
+  assert.equal(PKG.version, '43.0.0');
+  assert.equal(BOARD_VERSION, '43.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '43.0.0');
   assert.ok(PKG.scripts.test.includes('test/v42.test.mjs'), 'npm test runs this file');
-  assert.ok(PKG.description.startsWith('v42:'), 'package.json describes v42');
+  assert.ok(PKG.description.includes('v42:'), 'package.json describes v42');
+});
+
+// ── 6. official MCP Registry domain-verification marker (GET /.well-known/mcp-registry-auth) ──
+await test('worker: GET /.well-known/mcp-registry-auth is 200 text/plain with the exact marker line', async () => {
+  const r = await get('/.well-known/mcp-registry-auth');
+  assert.equal(r.status, 200);
+  assert.equal(r.ct, 'text/plain; charset=utf-8');
+  const expected = 'v=MCPv1; k=ed25519; p=' + MCP_REGISTRY_HTTP_PUBKEY + '\n';
+  assert.equal(r.text, expected, 'exact marker line with one trailing newline');
+  assert.equal(r.text, MCP_REGISTRY_AUTH_MARKER);
+  const key = Buffer.from(MCP_REGISTRY_HTTP_PUBKEY, 'base64');
+  assert.equal(key.length, 32, 'raw 32-byte Ed25519 public key');
+  assert.equal(key.toString('base64'), MCP_REGISTRY_HTTP_PUBKEY, 'canonical base64');
+  const spki = Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), key]);
+  const pub = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  assert.equal(pub.asymmetricKeyType, 'ed25519');
+  const slash = await get('/.well-known/mcp-registry-auth/');
+  assert.equal(slash.status, 200);
+  assert.equal(slash.text, expected);
+  const opt = await worker.fetch(new Request(ORIGIN + '/.well-known/mcp-registry-auth', { method: 'OPTIONS' }), env, ctx);
+  assert.equal(opt.status, 204);
+  const post = await worker.fetch(new Request(ORIGIN + '/.well-known/mcp-registry-auth', { method: 'POST' }), env, ctx);
+  assert.equal(post.status, 405);
+});
+
+await test('worker: /mcp still answers initialize after the marker route', async () => {
+  const res = await worker.fetch(new Request(ORIGIN + '/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'v42-test', version: '1.0.0' } } }),
+  }), env, ctx);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.jsonrpc, '2.0');
+  assert.equal(body.id, 1);
+  assert.ok(body.result && typeof body.result.protocolVersion === 'string', 'initialize returns protocolVersion');
+  assert.equal(body.result.serverInfo.name, 'inference-price-board');
+  assert.ok(body.result.capabilities && body.result.capabilities.tools, 'tools capability');
 });
 
 console.log(`\n${passed} passed${failed ? `, ${failed} failed` : ''}`);

@@ -143,6 +143,9 @@ await check('mcp GET json', '/mcp', { html: false, ct: 'application/json', json:
 await check('mcp GET html', '/mcp', { headers: { accept: 'text/html' }, html: true, note: 'install page (own document, not the site shell)' });
 await check('mcp server card', '/.well-known/mcp.json', { html: false, ct: 'application/json', json: true });
 await check('mcp server card alias', '/.well-known/mcp/server-card.json', { html: false, ct: 'application/json', json: true });
+// v43: the directory discovery pair - the AI Catalog and the PulseMCP-style MCP server card it points at
+await check('v43 AI Catalog', '/.well-known/ai-catalog.json', { html: false, ct: 'application/json', json: true });
+await check('v43 MCP server card (PulseMCP style)', '/.well-known/mcp-server-card.json', { html: false, ct: 'application/json', json: true });
 
 // ---------------- pre-v17 cards, charts, badges, model pages, feeds ----------------
 await check('chart', '/chart/gap.svg', { html: false, ct: 'svg' });

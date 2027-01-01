@@ -371,9 +371,9 @@ await test('MCP: venue_leaderboard returns the same JSON as /api/leaderboard, wi
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt and the 404 endpoint list name the pinned read, the two tables and the pricing rule', async () => {
-  assert.equal(BOARD_VERSION, '42.0.0');
-  assert.equal(PKG.version, '42.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '42.0.0');
+  assert.equal(BOARD_VERSION, '43.0.0');
+  assert.equal(PKG.version, '43.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '43.0.0');
   const docs = await get('/api-docs');
   for (const s of ['v32 pinned read', '?snapshot=&lt;YYYY-MM-DD&gt;', 'snapshot_url', 'posted_list_only', 'surplus.lowest', 'ONE SELLER']) {
     assert.ok(docs.text.includes(s), `/api-docs names ${s}`);

@@ -386,6 +386,8 @@ export function normalizePath(pathname) {
   if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json') return { path: p, path_group: 'other' };
   // v29: the directory discovery pair keeps its own path too (counted in `other`, never a page view)
   if (p === '/.well-known/ai-catalog.json' || p === '/mcp/server-card') return { path: p, path_group: 'other' };
+  // v43: the PulseMCP-style MCP server card (the AI Catalog entry's target) keeps its own path too
+  if (p === '/.well-known/mcp-server-card.json') return { path: p, path_group: 'other' };
   // v13: the embeddable charts keep their own path name so top_paths shows them, counted in `other`
   // (the /api/usage payload fields are unchanged)
   // (the extension is optional on the route, so /chart/gap counts as /chart/gap.svg too)

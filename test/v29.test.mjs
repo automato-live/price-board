@@ -2,10 +2,13 @@
 //
 // Two static GET routes built from the same constants as /.well-known/mcp.json:
 //   GET /.well-known/ai-catalog.json — the AI Catalog (PulseMCP-style directory format): a host
-//       block plus one entry pointing at /mcp/server-card, type application/mcp-server-card+json
+//       block plus one entry pointing at /.well-known/mcp-server-card.json (v43), type
+//       application/mcp-server-card+json
 //   GET /mcp/server-card — the MCP v1 server card (static.modelcontextprotocol.io/schemas/v1/
 //       server-card.schema.json shape), its remote url = the /mcp endpoint and its
 //       supportedProtocolVersions = the same list /.well-known/mcp.json advertises
+//   (v43 changed the AI Catalog's host displayName/documentationUrl, entry url and identifier;
+//    the v43 fields themselves are covered by test/v43.test.mjs)
 //
 // Checks the builders directly (canonical host fallback, no drift between the documents), the
 // worker routes (200 JSON, CORS, OPTIONS, 405 on a write), that the install page and llms.txt link
@@ -18,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   aiCatalog, mcpServerCardV1, mcpServerCard, mcpDescription, mcpEndpointUrl,
-  MCP_PROTOCOL_VERSIONS, MCP_PROTOCOL_VERSION, BOARD_VERSION, BOARD_CATALOG_DESCRIPTION,
+  MCP_PROTOCOL_VERSIONS, MCP_PROTOCOL_VERSION, BOARD_VERSION, BOARD_CATALOG_DESCRIPTION, BOARD_DISCOVERY_DESCRIPTION,
   AI_CATALOG_ENTRY_TYPE, MCP_SERVER_CARD_V1_SCHEMA, MCP_CARD_NAME, BOARD_CANONICAL_ORIGIN,
 } from '../worker/mcp.js';
 import { normalizePath } from '../worker/usage.js';
@@ -43,26 +46,26 @@ await test('aiCatalog: specVersion 1.0, host block and one mcp-server-card entry
   assert.equal(c.specVersion, '1.0');
   assert.deepEqual(c.host, {
     identifier: origin,
-    displayName: 'Inference price board',
-    documentationUrl: `${origin}/mcp`,
+    displayName: 'Inference Price Board',
+    documentationUrl: `${origin}/llms.txt`,
   });
   assert.ok(Array.isArray(c.entries) && c.entries.length === 1, 'one entry');
   const e = c.entries[0];
   assert.deepEqual(Object.keys(e).sort(), ['description', 'displayName', 'identifier', 'type', 'url']);
-  assert.equal(e.url, `${origin}/mcp/server-card`);
+  assert.equal(e.url, `${origin}/.well-known/mcp-server-card.json`);
   assert.equal(e.type, 'application/mcp-server-card+json');
   assert.equal(e.type, AI_CATALOG_ENTRY_TYPE);
-  assert.equal(e.identifier, 'urn:air:app-runway.automato.workers.dev:mcp:inference-price-board');
-  assert.equal(e.displayName, 'Inference price board');
-  assert.equal(e.description, BOARD_CATALOG_DESCRIPTION);
+  assert.equal(e.identifier, 'urn:air:app-runway.automato.workers.dev:mcp:price-board');
+  assert.equal(e.displayName, 'Inference Price Board');
+  assert.equal(e.description, BOARD_DISCOVERY_DESCRIPTION);
   assert.ok(e.description.includes('Venice') && e.description.includes('OpenRouter') && e.description.includes('AntSeed') && e.description.includes('DeepInfra') && e.description.includes('Surplus'), 'names all five venues');
-  assert.ok(e.description.includes('Read-only') && e.description.includes('keyless') && e.description.includes('free'));
+  assert.ok(e.description.includes('Keyless') && e.description.includes('read-only'));
   // the identifier is stable: a different origin still names the canonical host
   assert.equal(aiCatalog('https://other.example').entries[0].identifier, e.identifier);
   // no origin: the canonical board host, never a relative URL
   const d = aiCatalog('');
   assert.equal(d.host.identifier, BOARD_CANONICAL_ORIGIN);
-  assert.equal(d.entries[0].url, `${CANONICAL}/mcp/server-card`);
+  assert.equal(d.entries[0].url, `${CANONICAL}/.well-known/mcp-server-card.json`);
   assert.ok(!JSON.stringify(d).includes('undefined'));
 });
 
@@ -73,11 +76,11 @@ await test('mcpServerCardV1: the MCP v1 server card shape, version = board versi
   assert.equal(card.$schema, MCP_SERVER_CARD_V1_SCHEMA);
   assert.equal(card.name, 'live.automato/price-board');
   assert.equal(card.name, MCP_CARD_NAME);
-  assert.equal(card.title, 'Inference price board');
+  assert.equal(card.title, 'Inference Price Board');
   assert.equal(card.description, BOARD_CATALOG_DESCRIPTION);
   assert.equal(card.version, BOARD_VERSION);
   assert.equal(card.version, PKG.version, 'card version is the board version in package.json');
-  assert.equal(card.version, '42.0.0');
+  assert.equal(card.version, '43.0.0');
   assert.equal(card.websiteUrl, `${origin}/`);
   assert.ok(Array.isArray(card.remotes) && card.remotes.length === 1, 'one remote');
   assert.deepEqual(card.remotes[0], {
@@ -110,7 +113,7 @@ await test('no drift: the card remote url and protocol versions come from the sa
   assert.deepEqual(card.remotes[0].supportedProtocolVersions, MCP_PROTOCOL_VERSIONS);
   assert.ok(card.remotes[0].supportedProtocolVersions.includes(MCP_PROTOCOL_VERSION), 'the default protocol version is listed');
   assert.equal(v14.install, `${origin}/mcp`);
-  assert.equal(catalog.host.documentationUrl, v14.install, 'the catalog documents the same install page');
+  assert.equal(catalog.host.documentationUrl, `${origin}/llms.txt`, 'the catalog documents the machine-readable docs');
 });
 
 // ── the worker routes ──
@@ -135,14 +138,14 @@ await test('worker: GET /.well-known/ai-catalog.json is 200 JSON with the catalo
   assert.ok((r.res.headers.get('cache-control') ?? '').includes('max-age=300'));
   assert.equal(r.body.specVersion, '1.0');
   assert.equal(r.body.host.identifier, ORIGIN);
-  assert.equal(r.body.host.displayName, 'Inference price board');
-  assert.equal(r.body.host.documentationUrl, `${ORIGIN}/mcp`);
+  assert.equal(r.body.host.displayName, 'Inference Price Board');
+  assert.equal(r.body.host.documentationUrl, `${ORIGIN}/llms.txt`);
   assert.equal(r.body.entries.length, 1);
   const e = r.body.entries[0];
-  assert.equal(e.url, `${ORIGIN}/mcp/server-card`);
+  assert.equal(e.url, `${ORIGIN}/.well-known/mcp-server-card.json`);
   assert.equal(e.type, 'application/mcp-server-card+json', 'the entry type is the MCP server card media type');
-  assert.equal(e.identifier, 'urn:air:app-runway.automato.workers.dev:mcp:inference-price-board');
-  assert.equal(e.displayName, 'Inference price board');
+  assert.equal(e.identifier, 'urn:air:app-runway.automato.workers.dev:mcp:price-board');
+  assert.equal(e.displayName, 'Inference Price Board');
   assert.ok(e.description.length > 60);
   // a trailing slash answers the same document
   const slash = await get('/.well-known/ai-catalog.json/');
@@ -166,7 +169,7 @@ await test('worker: GET /mcp/server-card is 200 JSON with the v1 server card, CO
   const c = r.body;
   assert.equal(c.$schema, 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json');
   assert.equal(c.name, 'live.automato/price-board');
-  assert.equal(c.title, 'Inference price board');
+  assert.equal(c.title, 'Inference Price Board');
   assert.equal(c.description, BOARD_CATALOG_DESCRIPTION);
   assert.equal(c.version, BOARD_VERSION);
   assert.equal(c.websiteUrl, `${ORIGIN}/`);
@@ -185,7 +188,7 @@ await test('worker: GET /mcp/server-card is 200 JSON with the v1 server card, CO
   assert.equal(c.remotes[0].url, v14.body.endpoint, 'url matches /.well-known/mcp.json');
   // the catalog entry points at this card, and this card answers here
   const cat = await get('/.well-known/ai-catalog.json');
-  assert.equal(cat.body.entries[0].url, `${ORIGIN}/mcp/server-card`);
+  assert.equal(cat.body.entries[0].url, `${ORIGIN}/.well-known/mcp-server-card.json`);
   // a trailing slash answers the same card; OPTIONS is CORS; a write is 405
   const slash = await get('/mcp/server-card/');
   assert.equal(slash.status, 200);
@@ -201,7 +204,7 @@ await test('worker: both documents are static — they answer 200 even when ever
   stubFetch({ veniceFail: true, openrouterFail: true, diemFail: true, surplusMarketsFail: true });
   const w2 = (await import('../worker/index.js?t=v29-static')).default;
   const e2 = { DB: fakeD1() };
-  for (const p of ['/.well-known/ai-catalog.json', '/mcp/server-card']) {
+  for (const p of ['/.well-known/ai-catalog.json', '/mcp/server-card', '/.well-known/mcp-server-card.json']) {
     const res = await w2.fetch(new Request(ORIGIN + p), e2, ctx);
     assert.equal(res.status, 200, `${p} is static`);
     const j = JSON.parse(await res.text());
@@ -218,7 +221,7 @@ await test('wiring: the install page and llms.txt link both new paths; 404 list 
   assert.ok(page.text.includes('application/mcp-server-card+json'), 'the install page names the entry type');
   const llms = await get('/llms.txt');
   assert.equal(llms.status, 200);
-  for (const s of ['/mcp/server-card', '/.well-known/ai-catalog.json', 'application/mcp-server-card+json', 'urn:air:app-runway.automato.workers.dev:mcp:inference-price-board', 'live.automato/price-board', 'supportedProtocolVersions']) {
+  for (const s of ['/mcp/server-card', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', 'application/mcp-server-card+json', 'urn:air:app-runway.automato.workers.dev:mcp:price-board', 'live.automato/price-board', 'dev.workers.automato.app-runway/price-board', 'supportedProtocolVersions']) {
     assert.ok(llms.text.includes(s), `llms.txt names ${s}`);
   }
   for (const v of MCP_PROTOCOL_VERSIONS) assert.ok(llms.text.includes(v), `llms.txt lists protocol version ${v}`);
@@ -230,6 +233,7 @@ await test('wiring: the install page and llms.txt link both new paths; 404 list 
   assert.equal(health.status, 200);
   assert.equal(health.body.mcp.server_card_v1, `${ORIGIN}/mcp/server-card`);
   assert.equal(health.body.mcp.ai_catalog, `${ORIGIN}/.well-known/ai-catalog.json`);
+  assert.equal(health.body.mcp.server_card_well_known, `${ORIGIN}/.well-known/mcp-server-card.json`);
   assert.equal(health.body.mcp.endpoint, `${ORIGIN}/mcp`);
 });
 

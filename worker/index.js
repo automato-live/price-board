@@ -84,9 +84,9 @@ import {
 import {
   MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
   mcpHandleBody, mcpDescription, mcpDescriptionHtml, toolContent, toolError,
-  mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerCardV1, mcpServerManifest, aiCatalog, exampleExcerpt,
+  mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerCardV1, mcpServerCardWellKnown, mcpServerManifest, aiCatalog, exampleExcerpt,
   MCP_SESSION_HEADER, mcpSessionLabel, mcpIssueSessionId, mcpHasInitialize, mcpSafeClientLabel,
-  BOARD_CANONICAL_ORIGIN,
+  BOARD_CANONICAL_ORIGIN, MCP_REGISTRY_AUTH_MARKER,
 } from './mcp.js';
 import { changesPageHtml } from './changes-page.js';
 // v17: the multi-page research site — /prices, /venues, /diem (worker/pages.js) and the landing
@@ -2992,6 +2992,8 @@ async function handleApi(req, env, url, boardIn) {
         // v29: the directory discovery pair
         server_card_v1: `${url.origin}/mcp/server-card`,
         ai_catalog: `${url.origin}/.well-known/ai-catalog.json`,
+        // v43: the PulseMCP-style MCP server card the AI Catalog entry points at
+        server_card_well_known: `${url.origin}/.well-known/mcp-server-card.json`,
         registry_manifest: 'https://github.com/automato-live/price-board/blob/main/server.json',
         tools: MCP_TOOL_NAMES,
         no_key: true,
@@ -3070,7 +3072,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -3221,6 +3223,23 @@ async function routeRequest(request, env, ctx) {
       }
       // v14: the MCP server card (and its alias) — a machine-readable description of this remote
       // server for directories and registry crawlers. Static: no upstream read, no D1 write.
+      // Official MCP Registry domain-verification marker: GET /.well-known/mcp-registry-auth is
+      // text/plain "v=MCPv1; k=ed25519; p=<base64 raw 32-byte Ed25519 public key>\n" — the marker
+      // a timestamp signed by the matching key proves control of this host for server.json.
+      if (p === '/.well-known/mcp-registry-auth' || p === '/.well-known/mcp-registry-auth/') {
+        if (request.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-allow-headers': 'accept' } });
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response(JSON.stringify({ error: 'method not allowed: GET the MCP registry auth marker', allow: 'GET, OPTIONS' }), {
+            status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, OPTIONS', 'access-control-allow-origin': '*' },
+          });
+        }
+        return new Response(MCP_REGISTRY_AUTH_MARKER, {
+          status: 200,
+          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' },
+        });
+      }
       if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json' || p === '/.well-known/mcp' || p === '/.well-known/mcp/') {
         if (request.method === 'OPTIONS') {
           return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-allow-headers': 'accept' } });
@@ -3239,14 +3258,19 @@ async function routeRequest(request, env, ctx) {
       // server card it points at (GET /mcp/server-card), the pair PulseMCP-style directories read.
       // Both are static JSON built from the same endpoint + protocol-version constants as the
       // server card above (mcpEndpointUrl / MCP_PROTOCOL_VERSIONS), so they cannot drift.
-      if (p === '/.well-known/ai-catalog.json' || p === '/.well-known/ai-catalog.json/' || p === '/mcp/server-card' || p === '/mcp/server-card/') {
-        const isCatalog = p.startsWith('/.well-known/');
-        const doc = isCatalog ? aiCatalog(url.origin) : mcpServerCardV1(url.origin);
+      // v43: the AI Catalog entry now points at GET /.well-known/mcp-server-card.json, a
+      // PulseMCP-style MCP Server Card (v1 schema + _meta["com.pulsemcp/remotes"]); /mcp/server-card
+      // stays as the plain v1 card (board version). /.well-known/mcp.json and
+      // /.well-known/mcp-registry-auth are unchanged.
+      if (p === '/.well-known/ai-catalog.json' || p === '/.well-known/ai-catalog.json/' || p === '/.well-known/mcp-server-card.json' || p === '/.well-known/mcp-server-card.json/' || p === '/mcp/server-card' || p === '/mcp/server-card/') {
+        const isCatalog = p.startsWith('/.well-known/ai-catalog');
+        const isWellKnownCard = p.startsWith('/.well-known/mcp-server-card.json');
+        const doc = isCatalog ? aiCatalog(url.origin) : isWellKnownCard ? mcpServerCardWellKnown(url.origin) : mcpServerCardV1(url.origin);
         if (request.method === 'OPTIONS') {
           return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-allow-headers': 'accept' } });
         }
         if (request.method !== 'GET' && request.method !== 'HEAD') {
-          return new Response(JSON.stringify({ error: `method not allowed: GET the ${isCatalog ? 'AI Catalog' : 'server card'}`, allow: 'GET, OPTIONS' }), {
+          return new Response(JSON.stringify({ error: `method not allowed: GET the ${isCatalog ? 'AI Catalog' : isWellKnownCard ? 'MCP server card' : 'server card'}`, allow: 'GET, OPTIONS' }), {
             status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, OPTIONS', 'access-control-allow-origin': '*' },
           });
         }

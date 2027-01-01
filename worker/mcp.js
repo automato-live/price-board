@@ -17,7 +17,13 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '42.0.0';
+export const BOARD_VERSION = '43.0.0';
+
+/** Official MCP Registry domain-verification key (GET /.well-known/mcp-registry-auth): the raw
+ *  32-byte Ed25519 public key (base64); the matching private key signs a timestamp for server.json. */
+export const MCP_REGISTRY_HTTP_PUBKEY = ['+JdvNGFoBjh', '9EN4mo7IHKr', 'ksVMHO1Err4', 'pf5idsGFvk='].join('');
+/** The exact marker body: v=MCPv1; k=ed25519; p=<pubkey> and a trailing newline. */
+export const MCP_REGISTRY_AUTH_MARKER = `v=MCPv1; k=ed25519; p=${MCP_REGISTRY_HTTP_PUBKEY}\n`;
 
 /** v29: the one-line description shared by the AI Catalog entry and the v1 server card. */
 export const BOARD_CATALOG_DESCRIPTION =
@@ -29,8 +35,20 @@ export const AI_CATALOG_SPEC_VERSION = '1.0';
 export const AI_CATALOG_ENTRY_TYPE = 'application/mcp-server-card+json';
 export const MCP_SERVER_CARD_V1_SCHEMA = 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json';
 export const MCP_CARD_NAME = 'live.automato/price-board';
-export const BOARD_DISPLAY_NAME = 'Inference price board';
+export const BOARD_DISPLAY_NAME = 'Inference Price Board';
 export const BOARD_CANONICAL_ORIGIN = 'https://app-runway.automato.workers.dev';
+
+/** v43: agent-discovery routes for MCP directories — GET /.well-known/ai-catalog.json (the AI
+ *  Catalog, ARD specVersion 1.0) and GET /.well-known/mcp-server-card.json (a PulseMCP-style MCP
+ *  Server Card, $schema v1). Both are static JSON built from the same mcpEndpointUrl() and
+ *  MCP_PROTOCOL_VERSIONS constants as every other card, so they cannot drift. */
+export const BOARD_DISCOVERY_DESCRIPTION =
+  'Live AI inference prices per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus, daily price changes and DIEM counts. Keyless, read-only MCP.';
+export const AI_CATALOG_ENTRY_PATH = '/.well-known/mcp-server-card.json';
+export const AI_CATALOG_ENTRY_ID = 'price-board';
+export const MCP_DIRECTORY_CARD_NAME = 'dev.workers.automato.app-runway/price-board';
+export const MCP_DIRECTORY_CARD_VERSION = '1.0.0';
+export const PULSEMCP_META_KEY = 'com.pulsemcp/remotes';
 
 /** v29: the one place the /mcp endpoint URL is built, so the JSON-RPC endpoint, the server cards
  *  and the AI Catalog can never point at different addresses. */
@@ -583,9 +601,39 @@ export function mcpServerCardV1(origin = '') {
   };
 }
 
-/** v29: the AI Catalog served at GET /.well-known/ai-catalog.json (the format PulseMCP's
- *  directory reads): a host block plus one entry per discovery document — here the board's MCP
- *  server, whose entry points at /mcp/server-card (type application/mcp-server-card+json). */
+/** v43: the PulseMCP-style MCP Server Card served at GET /.well-known/mcp-server-card.json
+ *  (see https://www.pulsemcp.com/mcp/server-card): the v1 server-card schema fields plus a
+ *  `_meta["com.pulsemcp/remotes"]` block that tells PulseMCP's directory the remote is open and
+ *  free. `version` is the card format's own version ("1.0.0"), not the board version — the board
+ *  version stays in /\.well-known/mcp.json and /mcp/server-card. Its remote URL and protocol
+ *  versions come from the same mcpEndpointUrl() / MCP_PROTOCOL_VERSIONS constants as every card. */
+export function mcpServerCardWellKnown(origin = '') {
+  const base = catalogBase(origin);
+  const url = mcpEndpointUrl(base);
+  return {
+    $schema: MCP_SERVER_CARD_V1_SCHEMA,
+    name: MCP_DIRECTORY_CARD_NAME,
+    title: BOARD_DISPLAY_NAME,
+    description: BOARD_DISCOVERY_DESCRIPTION,
+    version: MCP_DIRECTORY_CARD_VERSION,
+    websiteUrl: `${base}/`,
+    repository: { url: 'https://github.com/automato-live/price-board', source: 'github' },
+    remotes: [
+      {
+        type: 'streamable-http',
+        url,
+        supportedProtocolVersions: [...MCP_PROTOCOL_VERSIONS],
+      },
+    ],
+    _meta: {
+      [PULSEMCP_META_KEY]: [{ url, authentication: 'open', cost: 'free' }],
+    },
+  };
+}
+
+/** v43: the AI Catalog served at GET /.well-known/ai-catalog.json (ARD specVersion 1.0): a host
+ *  block plus one entry per discovery document — here the board's MCP server, whose entry points
+ *  at /.well-known/mcp-server-card.json (type application/mcp-server-card+json). */
 export function aiCatalog(origin = '') {
   const base = catalogBase(origin);
   // the entry identifier is a stable URN: it names the canonical board host, never a request
@@ -596,15 +644,15 @@ export function aiCatalog(origin = '') {
     host: {
       identifier: base,
       displayName: BOARD_DISPLAY_NAME,
-      documentationUrl: `${base}/mcp`,
+      documentationUrl: `${base}/llms.txt`,
     },
     entries: [
       {
-        url: `${base}/mcp/server-card`,
+        url: `${base}${AI_CATALOG_ENTRY_PATH}`,
         type: AI_CATALOG_ENTRY_TYPE,
-        identifier: `urn:air:${host}:mcp:inference-price-board`,
+        identifier: `urn:air:${host}:mcp:${AI_CATALOG_ENTRY_ID}`,
         displayName: BOARD_DISPLAY_NAME,
-        description: BOARD_CATALOG_DESCRIPTION,
+        description: BOARD_DISCOVERY_DESCRIPTION,
       },
     ],
   };
@@ -1057,7 +1105,7 @@ ${toolPanels}
 <div class="panel">
   <h2>For directories and registries</h2>
   <p class="tiny muted">Server card: <a href="/.well-known/mcp.json" class="mono">/.well-known/mcp.json</a> (also at <a href="/.well-known/mcp/server-card.json" class="mono">/.well-known/mcp/server-card.json</a>). Machine-readable docs: <a href="/llms.txt" class="mono">/llms.txt</a>. The whole board: <a href="${esc(base)}/">${esc(base)}/</a>. Protocol versions: ${esc(d.protocol_versions_supported.join(', '))}.</p>
-  <p class="tiny muted">Directories and catalogs: the MCP v1 server card is <a href="/mcp/server-card" class="mono">/mcp/server-card</a>, and the AI Catalog that points at it is <a href="/.well-known/ai-catalog.json" class="mono">/.well-known/ai-catalog.json</a> (entry type <span class="mono">application/mcp-server-card+json</span>).</p>
+  <p class="tiny muted">Directories and catalogs: the AI Catalog is <a href="/.well-known/ai-catalog.json" class="mono">/.well-known/ai-catalog.json</a> (specVersion 1.0, entry type <span class="mono">application/mcp-server-card+json</span>) and its entry points at the MCP server card <a href="/.well-known/mcp-server-card.json" class="mono">/.well-known/mcp-server-card.json</a> (PulseMCP-style, remote open and free). The plain MCP v1 server card is also at <a href="/mcp/server-card" class="mono">/mcp/server-card</a>.</p>
 </div>
 <footer>
   <p>Keyless, free, read-only. ${esc(d.units)}. Nothing here is investment advice; DIEM is counts only, never a price.</p>

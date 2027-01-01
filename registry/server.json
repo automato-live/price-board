@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.workers.automato.app-runway/price-board",
+  "title": "Inference Price Board",
+  "description": "Venice/OpenRouter/AntSeed/Surplus/DeepInfra inference prices, daily diffs, cost estimator.",
+  "version": "43.0.0",
+  "websiteUrl": "https://app-runway.automato.workers.dev",
+  "repository": {
+    "url": "https://github.com/automato-live/price-board",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://app-runway.automato.workers.dev/mcp"
+    }
+  ]
+}

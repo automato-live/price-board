@@ -1,4 +1,79 @@
-# price-board v42 — the paid-work line: the board stays free, custom checks are paid work
+# price-board v43 — two agent-discovery routes for MCP directories: `/.well-known/ai-catalog.json` and `/.well-known/mcp-server-card.json`
+
+## What's new in v43
+
+Two static, keyless, CORS-`*` JSON documents so MCP directories can index the board's `/mcp`
+without a human filling in a form. No upstream read, no D1 write, 300s cache. The existing
+`/.well-known/mcp.json` (and its alias `/.well-known/mcp/server-card.json`) and
+`/.well-known/mcp-registry-auth` are **unchanged**; `/mcp/server-card` (v29's plain v1 card,
+board version) stays too.
+
+### 1. `GET /.well-known/ai-catalog.json` — the AI Catalog (ARD `specVersion` "1.0")
+
+```json
+{
+ "specVersion": "1.0",
+ "host": {
+  "identifier": "https://app-runway.automato.workers.dev",
+  "displayName": "Inference Price Board",
+  "documentationUrl": "https://app-runway.automato.workers.dev/llms.txt"
+ },
+ "entries": [
+  {
+   "url": "https://app-runway.automato.workers.dev/.well-known/mcp-server-card.json",
+   "type": "application/mcp-server-card+json",
+   "identifier": "urn:air:app-runway.automato.workers.dev:mcp:price-board",
+   "displayName": "Inference Price Board",
+   "description": "Live AI inference prices per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus, daily price changes and DIEM counts. Keyless, read-only MCP."
+  }
+ ]
+}
+```
+
+`host.identifier` is the request origin (the canonical board host when none was given, so the
+document never carries a relative URL); the entry `identifier` is a stable URN on
+`app-runway.automato.workers.dev`, so a directory that dedupes on it sees one server whichever
+host answered. (v29's catalog draft pointed at `/mcp/server-card` with identifier `…:mcp:inference-price-board`
+and `documentationUrl` `/mcp`; v43 changes those to the values above.)
+
+### 2. `GET /.well-known/mcp-server-card.json` — the MCP Server Card, PulseMCP style
+
+Built by `mcpServerCardWellKnown(origin)` in `worker/mcp.js`, like PulseMCP's own card
+(https://www.pulsemcp.com/mcp/server-card):
+
+- `$schema`: `https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json`
+- `name`: `dev.workers.automato.app-runway/price-board`
+- `title`: `Inference Price Board`
+- `description`: the sentence above (shared constant `BOARD_DISCOVERY_DESCRIPTION`)
+- `version`: `1.0.0` — the card format's own version, **not** the board version (the board version
+  stays in `package.json`, `BOARD_VERSION`, `/.well-known/mcp.json` and `/mcp/server-card`)
+- `websiteUrl`: `https://app-runway.automato.workers.dev/`
+- `repository`: `{ "url": "https://github.com/automato-live/price-board", "source": "github" }`
+- `remotes`: one `streamable-http` remote at `https://app-runway.automato.workers.dev/mcp` with
+  `supportedProtocolVersions: ["2025-11-25","2025-06-18","2025-03-26","2024-11-05"]`
+- `_meta["com.pulsemcp/remotes"]`: `[{ "url": "https://app-runway.automato.workers.dev/mcp", "authentication": "open", "cost": "free" }]`
+
+Both documents are built from the same `mcpEndpointUrl()` and `MCP_PROTOCOL_VERSIONS` constants as
+every other card, so the remote URL and protocol versions cannot drift. Both routes answer a
+trailing slash the same way, `OPTIONS` with 204 + CORS, `HEAD` with 200 and no body, and any
+write with 405 JSON. They answer 200 even when every upstream read fails.
+
+### Wiring
+
+- `worker/mcp.js`: `BOARD_VERSION` **43.0.0**; `BOARD_DISPLAY_NAME` is now `Inference Price Board`;
+  new `BOARD_DISCOVERY_DESCRIPTION`, `AI_CATALOG_ENTRY_PATH`, `AI_CATALOG_ENTRY_ID`,
+  `MCP_DIRECTORY_CARD_NAME`, `MCP_DIRECTORY_CARD_VERSION`, `PULSEMCP_META_KEY`,
+  `mcpServerCardWellKnown()`; `aiCatalog()` updated; the `/mcp` install page links both routes.
+- `worker/index.js`: the discovery branch serves both routes; `/api/health` `mcp` block gains
+  `server_card_well_known`; the 404 endpoint list names `/.well-known/mcp-server-card.json`.
+- `worker/lib.js`: `/llms.txt` names the new card, the updated catalog entry and the `_meta` block.
+- `worker/usage.js`: the new path keeps its own name, grouped as `other`.
+- `package.json`: version **43.0.0**, description prefixed `v43:`, `npm test` runs `test/v43.test.mjs`.
+- `test/v43.test.mjs`: the exact objects from both builders, both worker routes (status, content
+  type, CORS, cache, exact bodies, trailing slash, OPTIONS/HEAD/405), the entry-to-card link, the
+  no-drift checks, the untouched `/.well-known/mcp.json` + `/.well-known/mcp-registry-auth`, the
+  static-on-failed-upstreams check, version wiring, `/llms.txt` + install page + `/api/health` + 404
+  list, and the usage grouping. `test/verify-routes.mjs` checks both routes as well.
 
 ## What's new in v42
 
