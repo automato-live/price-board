@@ -2057,7 +2057,7 @@ await test('v13: the charts do not change /mcp, /calculator or /api/usage', asyn
   // /mcp GET still describes the 5 tools
   const mcp = await call(worker, env, '/mcp');
   assert.equal(mcp.res.status, 200);
-  assert.equal(mcp.body.tools.length, 11);
+  assert.equal(mcp.body.tools.length, 12);
   // /calculator still answers 200 with its script
   const calc = await call(worker, env, '/calculator');
   assert.equal(calc.res.status, 200);

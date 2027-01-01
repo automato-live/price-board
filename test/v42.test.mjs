@@ -143,16 +143,16 @@ await test('worker: no new endpoint — the 404 list is unchanged and /jobs is n
   const nf = await get('/api/nope-nope');
   assert.equal(nf.status, 404);
   assert.ok(!nf.body.endpoints.some((e) => /jobs/i.test(e)), 'no jobs endpoint on the board');
-  assert.equal(nf.body.endpoints.length, 71, 'v43 added exactly one endpoint to the 70 v41 had (/.well-known/mcp-server-card.json)');
+  assert.equal(nf.body.endpoints.length, 73, 'v46 added /api/cleared and /api/antseed-cleared to the 71 v43 had (/.well-known/mcp-server-card.json)');
   const jobs = await get('/jobs');
   assert.equal(jobs.status, 404, '/jobs is not a board route (the jobs page is api.automato.live/jobs)');
 });
 
 // ── 5. version wiring ──
-await test('wiring: version 45.0.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
-  assert.equal(PKG.version, '45.0.0');
-  assert.equal(BOARD_VERSION, '45.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '45.0.0');
+await test('wiring: version 46.3.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
+  assert.equal(PKG.version, '46.3.0');
+  assert.equal(BOARD_VERSION, '46.3.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '46.3.0');
   assert.ok(PKG.scripts.test.includes('test/v42.test.mjs'), 'npm test runs this file');
   assert.ok(PKG.description.includes('v42:'), 'package.json describes v42');
 });

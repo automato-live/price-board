@@ -68,15 +68,43 @@ export const DEEPINFRA = [
   { model_name: 'google/gemini-4-carbon', type: 'text-generation', tags: ['openai'], pricing: { type: 'tokens', cents_per_input_token: 0.0004, cents_per_output_token: 0.002, rate_per_input_token_cached: 0.2 }, max_tokens: 1000000, private: 0 },
 ];
 export const ANTSEED_SUMMARY = {
-  data: { active_users: { sellers: 108 }, windows: { '24h': { buyers: 444, settled_usd: '12323.80' }, '7d': { settled_usd: '156701.72' } }, lifetime: { settles: 1327158 } },
+  data: {
+    active_users: { sellers: 108 },
+    windows: {
+      '24h': { buyers: 444, sellers: 86, settles: 17877, settled_usd: '12323.80' },
+      '7d': { settled_usd: '156701.72' },
+      '30d': { settled_usd: '419627.01' },
+    },
+    lifetime: { settles: 1327158 },
+    paid_usage_24h: { requests: 869863, tokens: 74881081813, models: 2 },
+    run_rate: { week_over_week_pct: 29.1 },
+  },
   meta: { as_of_ts: 1798435507 },
+};
+// v46: antseedstats.com /api/v1/models?sort=revenue&period=24h&limit=200 — per-model cleared volume.
+// usage_period is the 24h rolling window for that model; settled_usd arrives as a string.
+export const ANTSEED_MODELS = {
+  data: {
+    total: 1430,
+    top_today: {
+      sales: [{ model: 'openai-gpt-6-astra', display: 'GPT-6 Astra', settled_micro: 3404810161, settled_usd: '3404.81', buyers: 109 }],
+      free: [{ model: 'deepseek-v4-1-flash', display: 'DeepSeek V4.1 Flash', free_tokens: 4579078146, buyers: 268 }],
+    },
+    models: [
+      { model: 'openai-gpt-6-astra', display: 'GPT-6 Astra', custom: false, sellers: 61, min_input_usd_per_m: 0.04, max_input_usd_per_m: 21.98, min_output_usd_per_m: 0.2, max_output_usd_per_m: 82.42, usage: { settled_usd: '101098.60', tokens: 33990381610, requests: 1197788, buyers: 687, sellers: 90 }, usage_all: { settled_usd: '153693.73' }, usage_period: { settled_micro: 3404810161, settled_usd: '3404.81', tokens: 2264712084, buyers: 109 } },
+      { model: 'z-ai-glm-5-3', display: 'GLM 5.3', custom: false, sellers: 57, min_input_usd_per_m: 0.02795, max_input_usd_per_m: 2.96484, min_output_usd_per_m: 0.0845, max_output_usd_per_m: 9.318069, usage_period: { settled_micro: 1960903825, settled_usd: '1960.90', tokens: 5782516093, buyers: 37 } },
+      { model: 'gpt-6-astra', display: 'GPT-6 Astra (prefix id)', custom: false, sellers: 4, min_input_usd_per_m: 0.06, max_input_usd_per_m: 3, min_output_usd_per_m: 0.3, max_output_usd_per_m: 9, usage_period: { settled_micro: 1000000, settled_usd: '1.00', tokens: 500, buyers: 1 } },
+      { model: 'mystery-model-x', display: 'Mystery Model X', custom: false, sellers: 2, min_input_usd_per_m: 0.5, max_input_usd_per_m: 1, min_output_usd_per_m: null, max_output_usd_per_m: null, usage_period: { settled_micro: 0, settled_usd: '0.00', tokens: 0, buyers: 0 } },
+    ],
+  },
+  meta: { as_of_block: 78083946, as_of_ts: 1798807206, generated_at: 1798807963, sources: { usage: 'chain' } },
 };
 export const ANTSEED_SELLERS = {
   data: { total: 375, sellers: [
-    { address: '0x983e9de990b9ac8d36d373db5d0b49a4d7f7d826', name: 'GesundAI', revenue_usd: '227781.38', revenue_24h_usd: '6703.33', revenue_7d_usd: '87972.57', revenue_30d_usd: '193599.83', models: 7, settles: 238262, reputation: 100, organic: true, verified: true, live: true },
-    { address: '0xfc36cdd13d21335bc8e10eed79583754d2e48842', name: 'Inspectant', revenue_usd: '64439.91', revenue_24h_usd: '2328.50', revenue_7d_usd: '21460.07', revenue_30d_usd: '49295.44', models: 47, settles: 75435, reputation: 87.9, organic: false, verified: true, live: true },
+    { address: '0x983e9de990b9ac8d36d373db5d0b49a4d7f7d826', name: 'GesundAI', revenue_usd: '227781.38', revenue_24h_usd: '6703.33', revenue_7d_usd: '87972.57', revenue_30d_usd: '193599.83', models: 7, settles: 238262, requests: 4397510, reputation: 100, organic: true, wash_registry: false, verified: true, live: true },
+    { address: '0xfc36cdd13d21335bc8e10eed79583754d2e48842', name: 'Inspectant', revenue_usd: '64439.91', revenue_24h_usd: '2328.50', revenue_7d_usd: '21460.07', revenue_30d_usd: '49295.44', models: 47, settles: 75435, requests: 2426197, reputation: 87.9, organic: false, wash_registry: false, verified: true, live: true },
   ] },
-  meta: { as_of_ts: 1798443910 },
+  meta: { as_of_ts: 1798443910, as_of_block: 78118000, generated_at: 1798443912, indexer_lag_blocks: 5, sources: { figures: 'chain' } },
 };
 export const DIEM_SUPPLY_HEX = '0x' + (37694506118353310000000n).toString(16);
 export const DIEM_STAKED_HEX = '0x' + (29594085251077697000000n).toString(16);
@@ -100,6 +128,7 @@ export function fakeD1(opts = {}) {
   const mcpCalls = []; // v22: one row per tools/call with its arg/result entity tokens
   let mcpCallsReady = false;
   const dailyChanges = new Map(); // v13: day -> { day, changes, models, rose, cut, against_day }
+  const clearedCache = new Map(); // v46.1: bucket -> { bucket, read_at, cached_at, payload } (antseed_cleared_cache)
   const writes = []; // every price_index write: { kind: 'insert' | 'update', day }
   const alters = []; // every ALTER TABLE on price_index
   // the table's columns: v7 by default, or a v6 table from before the spot columns existed
@@ -129,6 +158,11 @@ export function fakeD1(opts = {}) {
         }
         if (/^SELECT client FROM mcp_sessions WHERE session_id = \?$/.test(sql)) {
           return sessions.has(args[0]) ? { client: sessions.get(args[0]).client } : null;
+        }
+        // v46.1: the AntSeed cleared-on-Base read cache (one row per 10-minute bucket)
+        if (/^SELECT payload, read_at, cached_at FROM antseed_cleared_cache WHERE bucket = \?$/.test(sql)) {
+          const r = clearedCache.get(args[0]);
+          return r ? { payload: r.payload, read_at: r.read_at, cached_at: r.cached_at } : null;
         }
         return null;
       },
@@ -272,6 +306,20 @@ export function fakeD1(opts = {}) {
           return { success: true };
         }
         if (/CREATE TABLE IF NOT EXISTS mcp_sessions/.test(sql)) return { success: true };
+        // v46.1: the AntSeed cleared-on-Base read cache
+        if (/CREATE TABLE IF NOT EXISTS antseed_cleared_cache/.test(sql)) {
+          if (opts.clearedCacheFails) sqlError('antseed_cleared_cache write failed');
+          return { success: true };
+        }
+        if (/^INSERT OR REPLACE INTO antseed_cleared_cache \(bucket, read_at, cached_at, payload\) VALUES \(\?, \?, \?, \?\)$/.test(sql)) {
+          if (opts.clearedCacheFails) sqlError('antseed_cleared_cache write failed');
+          clearedCache.set(args[0], { bucket: args[0], read_at: args[1], cached_at: args[2], payload: args[3] });
+          return { success: true };
+        }
+        if (/^DELETE FROM antseed_cleared_cache WHERE bucket < \?$/.test(sql)) {
+          for (const k of [...clearedCache.keys()]) if (k < args[0]) clearedCache.delete(k);
+          return { success: true };
+        }
         if (/CREATE TABLE IF NOT EXISTS mcp_calls/.test(sql)) { mcpCallsReady = true; return { success: true }; }
         if (/CREATE INDEX IF NOT EXISTS mcp_calls_session/.test(sql)) return { success: true };
         if (/INSERT INTO mcp_calls \(day, ts, session_id, client, tool, arg_entities, result_entities, result_ok\) VALUES/.test(sql)) {
@@ -322,7 +370,7 @@ export function fakeD1(opts = {}) {
     return s;
   };
   return {
-    rows, index, writes, alters, indexCols, cronRuns, reqLog, sessions, mcpCalls, dailyChanges, prepare: stmt,
+    rows, index, writes, alters, indexCols, cronRuns, reqLog, sessions, mcpCalls, dailyChanges, clearedCache, prepare: stmt,
     // D1's batch(): run every statement in one round trip (the worker's usage flush uses it)
     async batch(stmts) {
       if (opts.batchFails) throw new Error('batch failed');
@@ -359,6 +407,10 @@ export function stubFetch(opts = {}) {
     if (u.startsWith('https://antseedstats.com/api/v1/sellers')) {
       if (opts.antseedFail || opts.sellersFail) return new Response('down', { status: 503 });
       return new Response(JSON.stringify(opts.sellers ?? ANTSEED_SELLERS), { status: 200 });
+    }
+    if (u.startsWith('https://antseedstats.com/api/v1/models')) {
+      if (opts.antseedFail || opts.antseedModelsFail) return new Response('down', { status: 503 });
+      return new Response(JSON.stringify(opts.antseedModels ?? ANTSEED_MODELS), { status: 200 });
     }
     if (u.startsWith('https://api.deepinfra.com/models/list')) {
       if (opts.deepinfraFail) return new Response('down', { status: 503 });

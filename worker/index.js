@@ -82,7 +82,7 @@ import {
   SPOT_NOTE,
 } from './lib.js';
 import {
-  MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION,
+  MCP_TOOL_NAMES, MCP_PROTOCOL_VERSION, BOARD_VERSION,
   mcpHandleBody, mcpDescription, mcpDescriptionHtml, toolContent, toolError,
   mcpCallNames, mcpMethodCounts, mcpClientName, mcpServerCard, mcpServerCardV1, mcpServerCardWellKnown, mcpServerManifest, aiCatalog, exampleExcerpt,
   MCP_SESSION_HEADER, mcpSessionLabel, mcpIssueSessionId, mcpHasInitialize, mcpSafeClientLabel,
@@ -136,6 +136,18 @@ import { spreadStats, spreadPageHtml, parseSpreadArgs } from './spread.js';
 // (else the constant), POST /api/registry/publish (and /registry/publish) signs the current UTC
 // timestamp and publishes registry/server.json, rate-limited to one attempt per 60 seconds.
 import { registryAuthMarker, publishToRegistry, registryPublishHttpStatus } from './registry.js';
+// v46: cleared volume next to AntSeed asks — /api/cleared, MCP cleared_volume and the Cleared lines
+// on /venues, /prices and /finding, from antseedstats.com /api/v1/models (CC BY 4.0).
+import { parseAntSeedModels, clearedPayload, clearedSentence, findingClearedLine, parseClearedN, CLEARED_MODELS_URL, CLEARED_MAX_MODELS } from './cleared.js';
+// v46: AntSeed CLEARED USDC volume ON BASE, per seller — Transfer logs INTO each seller wallet over
+// a stated block window (GET /api/antseed-cleared and the Cleared column on /venues).
+import {
+  fetchAntSeedCleared, fetchAntSeedOnchainCrosscheck, onchainUnavailable, sellerAsksFromListings,
+  antseedClearedSentence, onchainCrosscheckSentence, clearedCell, sellerTableRows,
+  ANTSEED_SELLERS_URL, BASE_RPC_URL, BASE_USDC, CLEARED_WINDOW_BLOCKS, CLEARED_MAX_SELLERS, ONCHAIN_NOTE,
+  CLEARED_SELLERS_NOTE, SELLERS_LICENSE, CROSSCHECK_BUDGET_MS, CROSSCHECK_ATTEMPT_TIMEOUT_MS,
+  CROSSCHECK_MAX_RETRIES, CROSSCHECK_RETRY_DELAYS_MS, CROSSCHECK_MAX_LOGS_CALLS,
+} from './antseed-cleared.js';
 
 const SOURCES = {
   venice: { url: URLS.venice, note: 'model_spec.pricing.{input,output}.usd, USD per 1M tokens, read from the public list' },
@@ -398,8 +410,13 @@ async function readAntSeed() {
     out.error = String(e?.message ?? e).slice(0, 120);
     return out;
   }
+  // v46: each seller wallet's cheapest paid ask, keyed by wallet address, from the listings just
+  // read: the ask that sits beside the on-chain cleared read on /venues.
+  out.seller_asks = sellerAsksFromListings(out.listings ?? []);
   // summary + top sellers: each is a bonus on its own; a failure empties that part, never the board
-  const [sumRes, selRes] = await Promise.allSettled([getJson(URLS.antseedSummary), getJson(URLS.antseedSellers)]);
+  // v46: the per-model cleared volume read (what buyers settled, 24h window) rides the same block;
+  // its failure empties only that part, never turns a settled figure into 0
+  const [sumRes, selRes, modRes] = await Promise.allSettled([getJson(URLS.antseedSummary), getJson(URLS.antseedSellers), getJson(URLS.antseedClearedModels)]);
   if (sumRes.status === 'fulfilled') {
     const s = sumRes.value;
     const d = s?.data ?? {};
@@ -420,6 +437,15 @@ async function readAntSeed() {
   } else {
     out.top_sellers = null;
     out.top_sellers_error = String(selRes.reason?.message ?? selRes.reason).slice(0, 120);
+  }
+  // v46: antseedstats.com/api/v1/models (CC BY 4.0) — per-model cleared volume in the 24h window.
+  // A response with no models list is ok:false with an error, never "0 models settled".
+  if (modRes.status === 'fulfilled') {
+    out.cleared_models = parseAntSeedModels(modRes.value);
+    if (!out.cleared_models.ok) out.cleared_models_error = out.cleared_models.error;
+  } else {
+    out.cleared_models = { ok: false, error: String(modRes.reason?.message ?? modRes.reason).slice(0, 120), models: [] };
+    out.cleared_models_error = out.cleared_models.error;
   }
   return out;
 }
@@ -522,6 +548,10 @@ async function getBoard(env, { fresh = false } = {}) {
       top_sellers_error: asRes.top_sellers_error ?? null,
       note: asRes.ok ? null : 'antseedstats.com did not answer; the AntSeed column is empty, not zero',
     };
+    // v46: the cleared-volume read stays OFF the board payloads (/api/prices, /api/antseed, /api/board
+    // keep their shape): it rides on the board object for /api/cleared, the Cleared lines and the
+    // cleared_volume MCP tool only.
+    const clearedModelsOut = asRes.cleared_models ?? null;
     const spotOK = spRes.markets_ok === true && split.markets_ok;
     // spot coverage is measured on the full build: the board rows leave the spot offers out when the
     // spot market was not read, but the spot-only stats still report what the read held (no 0s)
@@ -614,6 +644,13 @@ async function getBoard(env, { fresh = false } = {}) {
     const board = {
       fetched_at,
       matched_at,
+      // v46: antseedstats.com/api/v1/models — per-model cleared volume (24h window), null when the
+      // read failed (never an empty list passed off as 0)
+      cleared_models: clearedModelsOut,
+      // v46: each AntSeed seller wallet's cheapest paid ask, keyed by address — the ask beside the
+      // on-chain cleared read. Rides on the board object only, never in /api/antseed, /api/prices
+      // or /api/board (their shapes do not change).
+      antseed_seller_asks: asRes.seller_asks ?? null,
       read_at_by_source,
       stale_by_source,
       cache_seconds: Math.round(CACHE_MS / 1000),
@@ -2474,6 +2511,207 @@ async function mcpToolVenueSpread(args, env, board) {
   return { ok: { fetched_at: board.fetched_at, ...out.spread } };
 }
 
+// ── v46: AntSeed CLEARED USDC per seller (GET /api/antseed-cleared, the /venues seller table) ────
+// v46.3 PRIMARY: antseedstats.com/api/v1/sellers (CC BY 4.0, chain-indexed figures) — each seller
+// row carries cleared_usdc_24h / cleared_usdc_7d / cleared_usdc_all_time, settles, requests,
+// reputation, organic and its cheapest paid ask beside them, with read_at and the source block.
+// Optional ?onchain=1 adds a direct Base eth_getLogs cross-check (short budget, never blocks or
+// fails the main response; its nulls/reasons sit in a crosscheck block, never cached).
+// Cache: a successful PRIMARY read is kept in D1 for 10 minutes (table antseed_cleared_cache,
+// keyed by a 10-minute bucket) and in memory for 5 minutes, so repeat page and API hits serve the
+// cached read with its original read_at and make NO upstream fetch; ?fresh=1 bypasses both. A
+// failed read is never cached in D1 (memory keeps it 30s); every figure is null, never 0.
+const antseedClearedMem = new WeakMap(); // env -> { at, payload, inflight }
+const ANTSEED_CLEARED_TTL_MS = 5 * 60 * 1000;
+const ANTSEED_CLEARED_D1_TTL_MS = 10 * 60 * 1000;
+const ANTSEED_CLEARED_FAIL_TTL_MS = 30 * 1000;
+const ANTSEED_CLEARED_CACHE_DDL = 'CREATE TABLE IF NOT EXISTS antseed_cleared_cache (bucket INTEGER PRIMARY KEY, read_at TEXT NOT NULL, cached_at INTEGER NOT NULL, payload TEXT NOT NULL)';
+const antseedClearedBucket = (ms = Date.now()) => Math.floor(ms / ANTSEED_CLEARED_D1_TTL_MS);
+
+async function readAntSeedClearedD1(env, ms = Date.now()) {
+  if (!env || !env.DB || typeof env.DB.prepare !== 'function') return null;
+  try {
+    const bucket = antseedClearedBucket(ms);
+    await env.DB.prepare(ANTSEED_CLEARED_CACHE_DDL).run();
+    const row = await env.DB.prepare('SELECT payload, read_at, cached_at FROM antseed_cleared_cache WHERE bucket = ?').bind(bucket).first();
+    if (!row || typeof row.payload !== 'string') return null;
+    let payload;
+    try { payload = JSON.parse(row.payload); } catch { return null; }
+    if (!payload || payload.ok !== true) return null;
+    return { payload, bucket, cached_at: row.cached_at ?? null, read_at: row.read_at ?? payload.read_at ?? null };
+  } catch { return null; }
+}
+
+async function writeAntSeedClearedD1(env, payload, ms = Date.now()) {
+  if (!env || !env.DB || typeof env.DB.prepare !== 'function' || !payload || payload.ok !== true) return false;
+  try {
+    const bucket = antseedClearedBucket(ms);
+    await env.DB.prepare(ANTSEED_CLEARED_CACHE_DDL).run();
+    await env.DB.prepare('INSERT OR REPLACE INTO antseed_cleared_cache (bucket, read_at, cached_at, payload) VALUES (?, ?, ?, ?)')
+      .bind(bucket, String(payload.read_at ?? ''), ms, JSON.stringify(payload)).run();
+    await env.DB.prepare('DELETE FROM antseed_cleared_cache WHERE bucket < ?').bind(bucket - 12).run();
+    return true;
+  } catch { return false; }
+}
+
+/** The asks are the board's cheapest paid ask per seller; a cached read keeps its own settled
+ *  figures, window, read_at and control, but the ask beside each seller is refreshed from the
+ *  current board read when one is given (so a 10-minute-old cleared figure never pins a stale ask). */
+function withClearedAsks(payload, asks) {
+  if (!payload || payload.ok !== true || !asks || typeof asks !== 'object' || !Array.isArray(payload.sellers)) return payload;
+  if (Object.keys(asks).length === 0) return payload;
+  return { ...payload, sellers: payload.sellers.map((s) => (s && s.address && asks[s.address] ? { ...s, ask: asks[s.address] } : s)) };
+}
+
+/** The optional direct Base cross-check for ?onchain=1: a short wall-clock budget, never
+ *  throws, never fails the main response. Its figures (or its nulls and reasons) go in the
+ *  response's crosscheck block, outside the D1 cache. */
+async function runAntSeedOnchainCrosscheck(asks = null) {
+  const readAt = nowIso();
+  try {
+    return await fetchAntSeedOnchainCrosscheck({
+      sellersUrl: ANTSEED_SELLERS_URL,
+      rpcUrl: BASE_RPC_URL,
+      blocks: CLEARED_WINDOW_BLOCKS,
+      maxSellers: CLEARED_MAX_SELLERS,
+      asks,
+      now: nowIso,
+      timeoutMs: CROSSCHECK_ATTEMPT_TIMEOUT_MS,
+      maxRetries: CROSSCHECK_MAX_RETRIES,
+      retryDelaysMs: CROSSCHECK_RETRY_DELAYS_MS,
+      budgetMs: CROSSCHECK_BUDGET_MS,
+      maxLogsCalls: CROSSCHECK_MAX_LOGS_CALLS,
+    });
+  } catch (e) {
+    return onchainUnavailable({
+      readAt,
+      fetchedAt: nowIso(),
+      rpc: BASE_RPC_URL,
+      blocks: CLEARED_WINDOW_BLOCKS,
+      error: String(e?.message ?? e ?? 'unavailable').slice(0, 140),
+    });
+  }
+}
+
+async function readAntSeedCleared(env, board = null, { fresh = false, nowMs = Date.now, onchain = false } = {}) {
+  const key = env ?? antseedClearedMem;
+  const asks = board?.antseed_seller_asks ?? null;
+  const mem = antseedClearedMem.get(key) ?? { at: 0, payload: null, inflight: null };
+  antseedClearedMem.set(key, mem);
+  const memTtl = (p) => (p && p.ok === true ? ANTSEED_CLEARED_TTL_MS : ANTSEED_CLEARED_FAIL_TTL_MS);
+  const finish = async (payload) => {
+    const base = withClearedAsks(payload, asks);
+    if (!onchain) return base;
+    // ?onchain=1: the direct Base read runs beside the primary, with its own short budget; it can
+    // never block or fail the main response (runAntSeedOnchainCrosscheck never throws) and is
+    // never written to the cache.
+    const crosscheck = await runAntSeedOnchainCrosscheck(asks);
+    return { ...base, crosscheck };
+  };
+  if (!fresh && mem.payload && nowMs() - mem.at < memTtl(mem.payload)) {
+    return finish({
+      ...mem.payload,
+      cache: { hit: true, store: 'memory', bucket: antseedClearedBucket(mem.at), read_at: mem.payload.read_at ?? null, cached_at: new Date(mem.at).toISOString(), age_seconds: Math.max(0, Math.round((nowMs() - mem.at) / 1000)) },
+    });
+  }
+  if (mem.inflight && !onchain) return mem.inflight;
+  if (mem.inflight && onchain) {
+    const payload = await mem.inflight;
+    return finish(payload);
+  }
+  mem.inflight = (async () => {
+    try {
+      if (!fresh) {
+        const d1 = await readAntSeedClearedD1(env, nowMs());
+        if (d1) {
+          mem.payload = d1.payload;
+          mem.at = nowMs();
+          return {
+            ...withClearedAsks(d1.payload, asks),
+            cache: { hit: true, store: 'd1', bucket: d1.bucket, read_at: d1.read_at, cached_at: d1.cached_at, age_seconds: d1.cached_at === null ? null : Math.max(0, Math.round((nowMs() - Number(d1.cached_at)) / 1000)) },
+          };
+        }
+      }
+      let payload;
+      try {
+        payload = await fetchAntSeedCleared({
+          sellersUrl: ANTSEED_SELLERS_URL,
+          maxSellers: CLEARED_MAX_SELLERS,
+          asks,
+          now: nowIso,
+        });
+      } catch (e) {
+        payload = {
+          fetched_at: nowIso(), read_at: nowIso(), ok: false, unavailable: true,
+          error: String(e?.message ?? e).slice(0, 140),
+          source: { url: ANTSEED_SELLERS_URL, license: SELLERS_LICENSE, figures: null, as_of_block: null, as_of_ts: null, indexer_lag_blocks: null, generated_at: null },
+          sellers_total: null, sellers: [], sellers_read: 0, note: CLEARED_SELLERS_NOTE,
+        };
+      }
+      const ms = nowMs();
+      mem.payload = payload;
+      mem.at = ms;
+      const saved = payload.ok === true ? await writeAntSeedClearedD1(env, payload, ms) : false;
+      return {
+        ...payload,
+        cache: { hit: false, store: saved ? 'd1' : null, bucket: antseedClearedBucket(ms), read_at: payload.read_at ?? null, cached_at: saved ? new Date(ms).toISOString() : null, age_seconds: 0 },
+      };
+    } finally {
+      mem.inflight = null;
+    }
+  })();
+  const payload = await mem.inflight;
+  return finish(payload);
+}
+
+// ── v46: cleared volume next to AntSeed asks (GET /api/cleared, MCP cleared_volume) ──────────────
+// What buyers actually SETTLED on AntSeed (antseedstats.com, CC BY 4.0) beside the asks, from the
+// same board read (no fresh fetch here). A failed read is ok:false with nulls, never 0. A bad n is
+// a tool error; a slug with no cleared figure (when the read is ok) is a tool error too.
+async function mcpToolClearedVolume(args, env, board) {
+  const parsedN = parseClearedN(args?.n, 10);
+  if (parsedN.err) return { err: parsedN.err, extra: parsedN.extra };
+  const slug = args?.slug ?? args?.model ?? null;
+  const out = clearedPayload(board, { fetchedAt: board.fetched_at, n: parsedN.value, slug });
+  if (out.ok && slug !== null && slug !== undefined && String(slug).trim() !== '' && out.models.length === 0) {
+    return { err: `no cleared volume for "${String(slug)}" in the AntSeed 24h models read`, extra: { slug: String(slug), models_in_read: out.models_total, hint: 'pass a board slug or an AntSeed model id; omit slug for the top models by cleared settled USD' } };
+  }
+  // v46.3: the per-seller table — top AntSeed sellers with cheapest ask (in/out per M) beside
+  // cleared 24h USDC, with its read_at and source line. A failed read is nulls + ok:false, never 0.
+  let sellers;
+  let sellersOk = false;
+  let sellersError = null;
+  let sellersReadAt = null;
+  let sellersSource = null;
+  let sellersLine = antseedClearedSentence(null);
+  let sellersNote = CLEARED_SELLERS_NOTE;
+  try {
+    const sc = await readAntSeedCleared(env, board, {});
+    sellers = sellerTableRows(sc);
+    sellersOk = sc.ok === true;
+    sellersError = sc.ok === true ? null : (sc.error ?? 'unavailable');
+    sellersReadAt = sc.ok === true ? (sc.read_at ?? null) : null;
+    sellersSource = sc.source ?? null;
+    sellersLine = antseedClearedSentence(sc);
+    sellersNote = sc.note ?? CLEARED_SELLERS_NOTE;
+  } catch (e) {
+    sellers = [];
+    sellersError = String(e?.message ?? e).slice(0, 140);
+  }
+  return {
+    ok: {
+      ...out,
+      sellers,
+      sellers_ok: sellersOk,
+      sellers_error: sellersError,
+      sellers_read_at: sellersReadAt,
+      sellers_source: sellersSource,
+      sellers_source_line: sellersLine,
+      sellers_note: sellersNote,
+    },
+  };
+}
+
 // ── v35: the agent cost estimator (GET /api/cost, /cost, /card/cost/<slug>.png, MCP cost_to_run) ──
 // Computed ONLY from the stored day snapshots (D1 table `snapshots`) — no upstream source read and
 // no snapshot write here: the estimate can only say what the stored day recorded.
@@ -2594,6 +2832,7 @@ const MCP_RUNNERS = {
   cost_to_run: mcpToolCostToRun,
   price_history: mcpToolPriceHistory,
   venue_spread: mcpToolVenueSpread,
+  cleared_volume: mcpToolClearedVolume,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -2925,6 +3164,33 @@ async function handleApi(req, env, url, boardIn) {
   if (p === '/api/antseed') {
     return json({ fetched_at: board.antseed.fetched_at ?? fetched_at, source: board.antseed.source, antseed: board.antseed });
   }
+  // v46: cleared volume next to the AntSeed asks — what buyers actually settled on AntSeed (network
+  // totals from /api/v1/network/summary, per-model from /api/v1/models, CC BY 4.0) beside the asks.
+  // ?n=1..25 caps the models list (default 25), ?slug= looks one model up. A failed read is
+  // ok:false with an error and nulls, never 0. Same 10-minute board cache as every other route.
+  if (p === '/api/cleared') {
+    const rawN = url.searchParams.get('n');
+    const parsedN = rawN === null || rawN === '' ? { value: CLEARED_MAX_MODELS } : parseClearedN(rawN, CLEARED_MAX_MODELS);
+    if (parsedN.err) return json({ error: parsedN.err, fetched_at, ...(parsedN.extra ?? {}), example: '/api/cleared?n=10' }, 400);
+    const out = clearedPayload(board, { fetchedAt: board.fetched_at ?? fetched_at, n: parsedN.value, slug: url.searchParams.get('slug') });
+    return json(out, 200, { 'cache-control': 'public, max-age=300' });
+  }
+  // v46: AntSeed cleared USDC ON BASE, per seller — USDC Transfer logs INTO each top seller
+  // wallet over the last CLEARED_WINDOW_BLOCKS Base blocks (~24h at 2s/block), read with ONE BATCHED
+  // eth_getLogs per block window (v46.2: topics[2] = the array of every seller wallet + an inert
+  // control address; retried with backoff over public Base RPC fallbacks, a refused window halved). A seller that still failed is null (unavailable), never 0; the
+  // read is ok:false only when every seller failed. A successful read is cached 10 minutes in D1
+  // (and 5 in memory); ?fresh=1 bypasses the cache and reads the chain again.
+  if (p === '/api/antseed-cleared') {
+    // v46.3: primary = antseedstats.com/api/v1/sellers (per-seller cleared USDC beside each
+    // seller's cheapest ask); ?onchain=1 adds the optional direct Base eth_getLogs cross-check
+    // block (short budget, never blocks or fails the main response, never cached).
+    const out = await readAntSeedCleared(env, board, {
+      fresh: url.searchParams.get('fresh') === '1',
+      onchain: url.searchParams.get('onchain') === '1',
+    });
+    return json(out, 200, { 'cache-control': 'public, max-age=300' });
+  }
   if (p === '/api/deepinfra') {
     return json({
       fetched_at: board.deepinfra?.fetched_at ?? fetched_at,
@@ -2950,6 +3216,8 @@ async function handleApi(req, env, url, boardIn) {
   }
   if (p === '/api/health') {
     const cron = cronHealth(await loadLastCronRun(env));
+    // v46: cleared volume next to the asks — the health block points at /api/cleared
+    const clearedHealth = clearedPayload(board, { fetchedAt: board.fetched_at ?? fetched_at, n: 1 });
     // v9: a stale read prints its age (e.g. "stale, 24h") beside its read time, never a bare "stale"
     const at = board.matched_at ?? fetched_at;
     const spStaleAge = board.surplus.markets_stale === true ? ageSeconds(board.surplus.markets_read_at ?? null, at) : null;
@@ -2958,6 +3226,8 @@ async function handleApi(req, env, url, boardIn) {
     const diemLabel = board.diem.stale ? staleAgeLabel(board.diem.read_at ?? board.diem.fetched_at ?? null, at) : null;
     return json({
       fetched_at,
+      // v46: the board version (/api/health is the versioned status read)
+      version: BOARD_VERSION,
       matched_at: at,
       read_at_by_source: board.read_at_by_source ?? null,
       stale_by_source: board.stale_by_source ?? null,
@@ -3002,6 +3272,17 @@ async function handleApi(req, env, url, boardIn) {
         registry_manifest: 'https://github.com/automato-live/price-board/blob/main/server.json',
         tools: MCP_TOOL_NAMES,
         no_key: true,
+      },
+      // v46: cleared volume next to the asks — what buyers settled on AntSeed (antseedstats.com)
+      cleared_volume: {
+        endpoint: `${url.origin}/api/cleared`,
+        source: CLEARED_MODELS_URL,
+        ok: clearedHealth.ok,
+        error: clearedHealth.error,
+        settled_24h_usd: clearedHealth.cleared.settled_24h_usd,
+        models_paid_24h: clearedHealth.cleared.models_paid_24h,
+        models_listed: clearedHealth.asks.models_listed,
+        note: 'v46: what buyers actually settled on AntSeed, next to the asks. An ask is a listing, not a sale; per-model cleared volume is a lower bound (buyers opt in to sharing the per-model split on-chain).',
       },
       // v42: the board is free; custom checks are paid work by Automato, ordered at api.automato.live/jobs
       paid_work: {
@@ -3077,7 +3358,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/cleared', '/api/antseed-cleared', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -3605,7 +3886,14 @@ async function routeRequest(request, env, ctx) {
           generatedAt: nowIso(),
         });
         const f = out.error ? { error: out.error, status: out.status ?? 503 } : out.finding;
-        return html(findingPageHtml({ f, origin: url.origin, fetchedAt: f.read_at ?? nowIso() }));
+        // v46: one short cleared-volume line beside the AntSeed ask coverage (from the board read;
+        // an unavailable read says so on the page, never $0 — the finding itself is unchanged)
+        let cleared = null;
+        try {
+          const b = await getBoard(env, { fresh: false });
+          cleared = clearedPayload(b, { fetchedAt: b.fetched_at, n: 1 });
+        } catch { cleared = null; }
+        return html(findingPageHtml({ f, origin: url.origin, fetchedAt: f.read_at ?? nowIso(), cleared }));
       }
       // v35: the agent cost estimator page — mobile-first, self-contained (one embedded JSON blob of
       // the stored snapshot's basket prices + an inline script; no fetch, no external script). Reads
@@ -3690,7 +3978,12 @@ async function routeRequest(request, env, ctx) {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });
         await storeDailySnapshot(env, board);
         const { stats } = await statsFor(env, board);
-        return html(venuesPageHtml({ board, stats, fetchedAt: board.fetched_at, origin: url.origin }));
+        // v46: the on-chain cleared column (Base USDC Transfer logs into each seller wallet)
+        const clearedOnchain = await readAntSeedCleared(env, board, {
+          fresh: url.searchParams.get('fresh') === '1',
+          onchain: url.searchParams.get('onchain') === '1',
+        });
+        return html(venuesPageHtml({ board, stats, fetchedAt: board.fetched_at, origin: url.origin, clearedOnchain }));
       }
       if (p === '/diem' || p === '/diem/') {
         const board = await getBoard(env, { fresh: url.searchParams.get('fresh') === '1' });

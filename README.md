@@ -1,4 +1,64 @@
-# price-board v45 — the counted coverage-loss line on `/api/finding`: `coverage.venues_lost`
+# price-board v46 — AntSeed cleared USDC beside the asks: per-model settled volume (`GET /api/cleared`) and the on-chain per-seller read on Base (`GET /api/antseed-cleared`)
+
+## What's new in v46
+
+Asked for on X by @AeroAntHQ: an ask is a listing, not a sale — show cleared volume next to the asks.
+v46 adds two additive reads; nothing existing changed shape.
+
+### 1. On-chain, per seller: `GET /api/antseed-cleared` (task t205)
+
+Counts Base USDC (`0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`) ERC-20 Transfer logs **into each top
+AntSeed seller wallet** over one stated block window — the last 43,200 Base blocks (~24h at 2s per
+block), from public Base RPCs in ONE BATCHED `eth_getLogs` per block window: Base USDC, Transfer,
+any payer (`topics[1] = null`), `topics[2]` = the ARRAY of every seller wallet topic plus an inert
+control address (`0x…0001`) so the filter is shown to be per-address. Each log is attributed to its
+`topics[2]` recipient.
+
+Transport (v46.2): a failed query is retried up to 3 times with backoff (400ms, 1200ms) across the
+public Base RPC fallbacks (`base-rpc.publicnode.com`, `mainnet.base.org`, `base.llamarpc.com`,
+`base.drpc.org`), and the RPC that answered is tried first next. A window the node refuses as too
+large ("more than 10000 results", "block range too large"), or whose reply hits the 10,000-log cap
+or is cut off, is halved into two DISJOINT sub-windows, down to 500 blocks, so no block is asked
+twice. A pure transport outage fails the window at once. Every batched query covers every wallet,
+so a sub-window that still fails at the floor leaves every seller null (unavailable, never 0 and
+never a partial sum) and the payload is `ok:false` when nothing could be read. Seller
+wallet addresses come from antseedstats.com/api/v1/sellers (its `address` field, CC BY 4.0); each
+seller's cheapest paid ask is joined from the board's own trusted listings.
+
+Returns: `read_at`, `source {rpc, token, sellers, request}`, `window {from_block, to_block, blocks,
+block_seconds_assumed, approx_hours}`, `sellers[] {name, address, claimed_revenue_24h_usd, ask
+{input_usd_per_m, output_usd_per_m, blend_usd_per_m, model, model_display, listings}, settled_usdc,
+transfers, payers}`, `sellers_read`, `sellers_failed`, `partial`, `total_settled_usdc`, `control
+{address, label, settled_usdc, transfers, payers}`, `note`, `rpc_used`, `windows_read`,
+`windows_failed`, `window_splits`, `getlogs_calls`, `unattributed_logs`, `windows {requested,
+min_window_blocks, splits, read[], failed[], calls}` (only when a window was split or failed), and
+`cache`. Counted, not claimed: a transfer into a seller wallet includes AntSeed settlements and any
+other USDC sent to that wallet. A failed RPC read is `ok:false` with an error and every figure null
+(unavailable), never 0. A successful read is cached 10 minutes in D1 (`antseed_cleared_cache`, keyed
+by a 10-minute bucket) and 5 minutes in memory; `?fresh=1` bypasses both; a failed read is never
+cached in D1.
+
+`/venues` shows a **Cleared · 24h on Base** column beside each seller's **Cheapest ask · in / out**
+in the top-sellers table, plus a line naming the block window, the read time and the control.
+
+### 2. Per-model and network settled volume: `GET /api/cleared` (MCP tool `cleared_volume`)
+
+Two reads from antseedstats.com (CC BY 4.0): network settled totals from /api/v1/network/summary
+and per-model cleared volume in the 24h rolling window from /api/v1/models?sort=revenue&period=24h.
+Per-model cleared volume is a lower bound (buyers opt in to sharing the per-model split on-chain).
+The `/venues`, `/prices` and `/finding` pages carry a Cleared line from the same read; a failed read
+is `ok:false` with nulls, never 0.
+
+### Small fixes (t204, from Ignace's 01-01 recount)
+
+- The /api/index basket maps the name `glm-4-6` to the board slug `zai-org-glm-4-6`, so a GLM 4.6
+  priced on 3+ venues is in the basket and never in `basket_absent`.
+- `/api/finding`'s `power_of_10_scan.note` states that `rows_compared` counts PRICED rows only (a
+  model x venue row carrying a posted list price on both stored days; a free row has none, and a
+  row missing on either day is not compared).
+
+## v45 (previous)
+
 
 ## What's new in v45
 

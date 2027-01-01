@@ -17,7 +17,7 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '45.0.0';
+export const BOARD_VERSION = '46.3.0';
 
 /** Official MCP Registry domain-verification key (GET /.well-known/mcp-registry-auth): the raw
  *  32-byte Ed25519 public key (base64); the matching private key signs a timestamp for server.json. */
@@ -67,9 +67,10 @@ export const RPC_INTERNAL_ERROR = -32603;
 export const MCP_INSTRUCTIONS =
   'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
-/** The tools an MCP client sees at tools/list. 11 tools (v30 added venue_leaderboard, v31 added
+/** The tools an MCP client sees at tools/list. 12 tools (v30 added venue_leaderboard, v31 added
  *  inference_index, v33 added daily_finding, v35 added cost_to_run, v37 documents its tokens_in /
- *  tokens_out / days arguments, v38 added price_history, v40 added venue_spread), each with a JSON
+ *  tokens_out / days arguments, v38 added price_history, v40 added venue_spread, v46 added
+ *  cleared_volume — what buyers actually settled on AntSeed, next to the asks), each with a JSON
  *  Schema inputSchema. */
 export const MCP_TOOLS = [
   {
@@ -211,6 +212,18 @@ export const MCP_TOOLS = [
         snapshot: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'a stored UTC day YYYY-MM-DD to pin; default the latest stored day' },
         read_at: { type: 'string', description: 'pin the stored snapshot by its ISO read time instead of its day' },
         min_venues: { type: 'number', minimum: 1, maximum: 50, default: 2, description: 'the fewest shared models a venue pair needs to be reported (default 2)' },
+      },
+    },
+  },
+  {
+    name: 'cleared_volume',
+    description:
+      'v46: what buyers actually SETTLED on AntSeed, next to the asks — an ask is a listing, not a sale. Two reads from antseedstats.com (CC BY 4.0): the network totals from /api/v1/network/summary and per-model cleared volume in the 24h rolling window from /api/v1/models?sort=revenue&period=24h&limit=200. Returns ok, error, period ("24h"), asks {listings, models_listed, sellers} (the board\'s AntSeed prices read: trusted live listings, distinct models, sellers), cleared {settled_24h_usd, settled_7d_usd, settled_30d_usd, settles_24h, buyers_24h, sellers_24h, models_paid_24h, models_paid_share_pct (models_paid_24h / models_listed x 100, 1 dp), week_over_week_pct}, and models: the top-n models by cleared settled USD in the 24h window (or the one model asked for by slug), each {model (AntSeed model id), display, slug (the board\'s model slug when it matches one, else null), sellers, ask {input_usd_per_m, output_usd_per_m} (the model\'s MINIMUM ask), cleared_24h {settled_usd, tokens, buyers}}. v46.3 PER-SELLER TABLE: also returns sellers (top AntSeed sellers by cleared 24h USDC, from antseedstats.com/api/v1/sellers, chain-indexed), each {name, address, ask {input_usd_per_m, output_usd_per_m, blend_usd_per_m, model, model_display, listings} (that seller\'s cheapest paid ask beside the cleared figure), cleared_usdc_24h, cleared_usdc_7d, cleared_usdc_all_time, settles, requests, reputation, organic}, with sellers_ok, sellers_error, sellers_read_at, sellers_source {url, license "CC BY 4.0, antseedstats.com", figures, as_of_block, as_of_ts, indexer_lag_blocks, generated_at}, sellers_source_line and sellers_note. Cleared = on-chain settled USDC indexed by antseedstats.com for that seller wallet (it includes any USDC settled to that wallet through AntSeed), never a claim and never 0 on failure (nulls + ok:false). Lower bound: per-model usage comes ONLY from settlements whose buyers share the per-model split on-chain (opt-in), so per-model cleared volume is a lower bound on real usage, and the models table counts organic providers only; the network totals come from /api/v1/network/summary. Argument n = top models to return (integer 1..25, default 10); argument slug = one board slug or AntSeed model id to look up (a slug with no cleared figure is a tool error). A failed upstream read is ok:false with an error and nulls, never 0; a bad n is a tool error. Same JSON as GET /api/cleared plus the per-seller table.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        n: { type: 'number', minimum: 1, maximum: 25, default: 10, description: 'how many top models by cleared settled USD in the 24h window to return (1..25, default 10)' },
+        slug: { type: 'string', description: 'one model to look up: a board slug (e.g. "gpt-62-sol") or an AntSeed model id (e.g. "openai-gpt-62-sol")' },
       },
     },
   },

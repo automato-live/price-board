@@ -94,7 +94,9 @@ export const POPULAR_BASKET = [
   { name: 'llama-3-3-70b', slugs: ['llama-3-3-70b'] },
   { name: 'qwen-3-235b', slugs: ['qwen-3-235b', 'qwen3-235b-a22b-instruct-2507'] },
   { name: 'qwen-4-35b-a3b', slugs: ['qwen-4-35b-a3b'] },
-  { name: 'glm-4-6', slugs: ['glm-4-6'] },
+  // v46 (t204): the board's slug for GLM 4.6 is zai-org-glm-4-6 (the name glm-4-6 never appears as
+  // a row slug), so the basket maps the name to the slugs it is priced under
+  { name: 'glm-4-6', slugs: ['glm-4-6', 'zai-org-glm-4-6'] },
   { name: 'kimi-k3', slugs: ['kimi-k3'] },
 ];
 

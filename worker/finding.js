@@ -75,6 +75,9 @@ import { pageShell, esc } from './site.js';
 import { INDEX_VENUES, INDEX_VENUE_LABELS, INDEX_MIN_VENUES, venuePrices, rowsByKey, selectBasket } from './basket-index.js';
 import { leaderboardSnapshotBlock, LEADERBOARD_POSTED_LIST_VENUES } from './leaderboard.js';
 import { p1m } from './pages.js';
+// v46: one short cleared-volume line next to the AntSeed ask coverage (what buyers settled in the
+// last 24h, from antseedstats.com — an unavailable read says so, never $0)
+import { findingClearedLine } from './cleared.js';
 
 export const FINDING_BASKET = 'popular';
 export const FINDING_MIN_VENUES = INDEX_MIN_VENUES; // 3
@@ -453,6 +456,9 @@ export function suspectMovesForRow(curRow, prevRow) {
 /** v36: the diagnostic scan — every model x venue row present in BOTH stored days (all models,
  *  not just the basket) where input AND output both moved by an exact power of ten. Returns
  *  { rows_compared, count, listed (capped), capped, cap }. Pure. */
+// v46 (t204): what rows_compared counts, said in the JSON itself — priced rows only.
+export const FINDING_POW10_SCAN_NOTE =
+  'rows_compared counts PRICED rows only: a model x venue row that carries a posted list price on BOTH stored days (input and output both finite and above 0, a free row has none). A model or venue missing on either day is not compared.';
 export function powerOfTenScan(curRows, prevRows, { cap = FINDING_POW10_SCAN_CAP } = {}) {
   const curByKey = rowsByKey(curRows);
   const prevByKey = rowsByKey(prevRows);
@@ -485,7 +491,7 @@ export function powerOfTenScan(curRows, prevRows, { cap = FINDING_POW10_SCAN_CAP
   }
   hits.sort((x, y) => (x.slug < y.slug ? -1 : x.slug > y.slug ? 1 : INDEX_VENUES.indexOf(x.venue) - INDEX_VENUES.indexOf(y.venue)));
   const limit = Number.isInteger(cap) && cap > 0 ? cap : FINDING_POW10_SCAN_CAP;
-  return { rows_compared: compared, count: hits.length, listed: hits.slice(0, limit), capped: hits.length > limit, cap: limit };
+  return { rows_compared: compared, count: hits.length, listed: hits.slice(0, limit), capped: hits.length > limit, cap: limit, note: FINDING_POW10_SCAN_NOTE };
 }
 
 /** The five venues for one snapshot row: every venue in board order, listed or not. A venue that
@@ -1020,7 +1026,7 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
   const readAt = cur.fetched_at ?? null;
   const scan = prev
     ? { days: [prevDay, cur.day], ...powerOfTenScan(cur.rows, prev.rows) }
-    : { days: [null, cur.day], rows_compared: 0, count: null, listed: [], capped: false, cap: FINDING_POW10_SCAN_CAP, reason: 'no earlier stored day: nothing to compare' };
+    : { days: [null, cur.day], rows_compared: 0, count: null, listed: [], capped: false, cap: FINDING_POW10_SCAN_CAP, reason: 'no earlier stored day: nothing to compare', note: FINDING_POW10_SCAN_NOTE };
   const pinLabel = pin ? String(pin) : `day=${parsed.day}`;
   const pinnedNote = parsed.day
     ? `pinned: true — ?${pinLabel} asked for this stored day; the finding was computed from snapshot day ${cur.day}, read ${readAt ?? 'at an unrecorded time'}, and the stored day before it is the change baseline`
@@ -1195,9 +1201,11 @@ ${guard.all_candidates_skipped ? `<p class="tiny"><span class="pill bad">all can
 
 /** v39: the coverage panel — per venue, rows stored on the previous day, on today, and the
  *  overlap (models listed on that venue on BOTH days). */
-function coveragePanelHtml(f) {
+function coveragePanelHtml(f, cleared = null) {
   const cov = f?.coverage ?? null;
   if (!cov || !cov.venues) return '';
+  // v46: the cleared 24h total and the models-with-paid-requests count, beside the AntSeed row
+  const clearedLine = findingClearedLine(cleared);
   const days = (cov.days ?? []).filter(Boolean).join(' → ');
   const rows = INDEX_VENUES.map((v) => {
     const c = cov.venues[v] ?? {};
@@ -1227,6 +1235,7 @@ ${lostHtml}
 ${rows}
 </tbody></table></div>
 <p class="tiny muted">Models in the stored snapshots: ${esc(String(cov.models?.rows_prev_day ?? '—'))} on the previous stored day, ${esc(String(cov.models?.rows_today ?? '—'))} today, ${esc(String(cov.models?.rows_both_days ?? '—'))} listed on both days.</p>
+<p class="tiny" id="cleared-line">${esc(clearedLine)} <a href="/api/cleared" class="mono">/api/cleared</a></p>
 </section>`;
 }
 
@@ -1249,7 +1258,7 @@ function findingRuleHtml(f) {
 
 /** v39: the page when nothing was picked — the reasons why, the coverage of the two stored days,
  *  the guard-skipped moves, the scan, the runners and the rules. Never a table of invented numbers. */
-function noPickPageBody(f, base) {
+function noPickPageBody(f, base, cleared = null) {
   const readAt = f?.read_at ?? null;
   const when = (iso) => (iso ? String(iso).replace('T', ' ').slice(0, 16) : '—');
   const reasons = Array.isArray(f?.reasons) ? f.reasons : [];
@@ -1274,7 +1283,7 @@ function noPickPageBody(f, base) {
 <ul class="tiny">${reasonsRows || '<li>no reason recorded</li>'}</ul>
 <p class="tiny muted">A model is picked only when the cheapest posted-list price itself moved between the two stored days on a posted-list venue stored on BOTH days. Otherwise pick is null and the reasons above say why: the board never turns a venue appearing, a growing tie or a missing day into a change.</p>
 </section>
-${coveragePanelHtml(f)}
+${coveragePanelHtml(f, cleared)}
 ${findingSkippedHtml(f)}
 <section class="panel" id="runners">
 <h2 style="margin-top:0">The runners <span class="tiny muted">— the next ${esc(String((f.runners ?? []).length))} of ${esc(String(f.models_ranked))} basket models in the picker's order, guard-skipped candidates left out (not a pick)</span></h2>
@@ -1291,7 +1300,7 @@ ${findingRuleHtml(f)}
  *  and what changed against the previous stored day, the moves the power-of-10 guard skipped, the
  *  runners and the picking rule. `f` is the dailyFinding payload or an { error } object: an error
  *  renders the unavailable panel, never a table of zeros. */
-export function findingPageHtml({ f = null, origin = '', fetchedAt = null } = {}) {
+export function findingPageHtml({ f = null, origin = '', fetchedAt = null, cleared = null } = {}) {
   const base = String(origin ?? '').replace(/\/+$/, '');
   const err = f && f.error ? String(f.error) : (!f ? 'no finding payload on this read' : null);
   const when = (iso) => (iso ? String(iso).replace('T', ' ').slice(0, 16) : '—');
@@ -1300,7 +1309,7 @@ export function findingPageHtml({ f = null, origin = '', fetchedAt = null } = {}
     ? `<main class="wrap"><header class="pagehead"><h1>The day's named <em>finding.</em></h1>
 <p class="sub">One popular model, its cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed's seller ask, and what changed against the previous stored day — computed only from the board's stored daily snapshots.</p></header>
 <section class="panel" id="unavailable"><p><span class="pill bad">unavailable</span> <span class="tiny muted">${esc(err)} — a finding with no stored snapshot is unavailable, never a table of zeros.</span></p></section></main>`
-    : (!f.model ? noPickPageBody(f, base) : (() => {
+    : (!f.model ? noPickPageBody(f, base, cleared) : (() => {
       const c = f.cheapest;
       const cpl = f.cheapest_posted_list ?? null;
       const cia = f.cheapest_including_asks ?? c ?? null;
@@ -1395,7 +1404,7 @@ ${movesBlock}
 ${(ch.venues_added ?? []).length ? `<p class="tiny muted">Newly listed: ${esc(ch.venues_added.map(labelOf).join(', '))}.</p>` : ''}
 ${(ch.venues_removed ?? []).length ? `<p class="tiny muted">No longer listed: ${esc(ch.venues_removed.map(labelOf).join(', '))}.</p>` : ''}
 </section>
-${coveragePanelHtml(f)}
+${coveragePanelHtml(f, cleared)}
 ${findingSkippedHtml(f)}
 <section class="panel" id="runners">
 <h2 style="margin-top:0">The runners <span class="tiny muted">— the next ${esc(String((f.runners ?? []).length))} of ${esc(String(f.models_ranked))} basket models, guard-skipped candidates left out</span></h2>

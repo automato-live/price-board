@@ -9,6 +9,11 @@
 
 import { pageShell, esc } from './site.js';
 import { fmtNum, fmtUsd } from './stats.js';
+// v46: the cleared-volume sentence (what buyers settled on AntSeed, next to the asks) — from the
+// same board read, never hardcoded; an unavailable read says so, never $0
+import { clearedPayload, clearedSentence } from './cleared.js';
+// v46: per-seller cleared USDC (antseedstats.com, chain-indexed) beside each seller's cheapest ask
+import { antseedClearedSentence } from './antseed-cleared.js';
 import { diemLineSvg } from './charts.js';
 
 /** USD per 1M tokens, more decimals for a small price and never padded past 2. null -> '—'. */
@@ -54,6 +59,8 @@ export function pricesPageHtml({ board = {}, stats = null, fetchedAt = null, q =
   const errs = board.errors ?? {};
   const counts = board.counts ?? {};
   const readAt = fetchedAt ?? board.fetched_at ?? null;
+  // v46: the cleared-volume line (what buyers actually settled on AntSeed, last 24h)
+  const clearedTxt = clearedSentence(clearedPayload(board, { fetchedAt: readAt, n: 1 }));
   const qq = String(q ?? '').trim().toLowerCase();
   const priced = rows.filter((r) => r && r.free !== true);
   // server-side ?q= filter (works without JS); the inline script filters the same way as you type
@@ -161,6 +168,7 @@ ${errBanner}
 <div class="panel flush" style="padding:10px 12px">
 ${tableHtml}
 <p class="tiny muted" style="margin:8px 0 0">Blended price = 0.75 × input + 0.25 × output, USD per 1M tokens. Click a column heading to sort. A missing price is “—”, never 0; a source that failed to answer shows in the banner above and leaves its column empty. A Surplus spot ask is a live spot market that varies per offer; its reference price is the listed one. “Spot sellers (this model)” is upstream num_sellers (distinct sellers on that model); Surplus also publishes a healthy_seller_count counted per provider, which can be higher and is not a subset of it. AntSeed is the cheapest trusted seller's listed price, not a sale; DeepInfra is its public list price per 1M tokens (cents per token x 10000).</p>
+<p class="tiny" id="cleared-note"><b>AntSeed cleared.</b> ${esc(clearedTxt)} <a href="/api/cleared" class="mono">/api/cleared</a></p>
 </div>
 ${free.length ? `<section class="panel" id="free">
 <h2 style="margin-top:0">Free listings ($0)</h2>
@@ -238,7 +246,7 @@ ${free.length ? `<section class="panel" id="free">
 
 /** GET /venues — one section per venue: what it listed, which models it is cheapest on, its read
  *  time and a failed-read state. Every number from the board read and the /api/stats payload. */
-export function venuesPageHtml({ board = {}, stats = null, fetchedAt = null, origin = '' } = {}) {
+export function venuesPageHtml({ board = {}, stats = null, fetchedAt = null, origin = '', clearedOnchain = null } = {}) {
   const readAt = fetchedAt ?? board.fetched_at ?? null;
   const st = stats ?? {};
   const counts = board.counts ?? {};
@@ -275,11 +283,27 @@ export function venuesPageHtml({ board = {}, stats = null, fetchedAt = null, ori
   const veniceCount = counts.venice_text_priced;
   const orCount = counts.openrouter_priced;
   const as = board.antseed ?? {};
+  // v46: what buyers actually settled on AntSeed, next to the asks (unavailable, never $0)
+  const clearedTxt = clearedSentence(clearedPayload(board, { fetchedAt, n: 1 }));
   const sp = board.surplus ?? {};
   const spStats = (st.surplus && st.surplus.spot_stats) ?? null;
   const asStats = st.antseed ?? {};
   const asSum = asStats.sales_summary ?? as.summary ?? null;
   const topSellers = Array.isArray(asStats.top_sellers) ? asStats.top_sellers : [];
+  // v46.3: the per-seller cleared USDC read (antseedstats.com/api/v1/sellers, chain-indexed) with
+  // each seller's cheapest paid ask beside it. Every cell comes from that payload; an unavailable
+  // read says so, never $0.
+  const onchainTxt = antseedClearedSentence(clearedOnchain);
+  const clearedSellers = Array.isArray(clearedOnchain?.sellers) ? clearedOnchain.sellers : [];
+  const clearedSellersOk = clearedOnchain?.ok === true && clearedSellers.length > 0;
+  const sellerAskTxt = (s) => (s && s.ask ? `${p1m(s.ask.input_usd_per_m)} / ${p1m(s.ask.output_usd_per_m)}` : 'not listed');
+  const sellerUsdCell = (v) => (v === null || v === undefined ? 'unavailable' : fmtUsd(v));
+  const sellerIntCell = (v) => (v === null || v === undefined ? 'unavailable' : fmtNum(v));
+  const clearedSellerRow = (s) => {
+    const rep = s.reputation === null || s.reputation === undefined ? 'unavailable' : String(s.reputation);
+    const org = s.organic === true ? 'yes' : (s.organic === false ? 'no' : 'unavailable');
+    return `<tr><td class="left">${esc(s.name ?? s.address ?? '—')}</td><td>${esc(sellerAskTxt(s))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_24h))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_7d))}</td><td>${esc(sellerUsdCell(s.cleared_usdc_all_time))}</td><td>${esc(sellerIntCell(s.settles))}</td><td>${esc(sellerIntCell(s.requests))}</td><td>${esc(rep)}</td><td>${esc(org)}</td></tr>`;
+  };
 
   const veniceSec = `<section class="panel" id="venice">
 <h2 style="margin-top:0">${pill('venice')} Venice</h2>
@@ -337,11 +361,13 @@ ${tile('Listings read', as.ok ? fmtNum(as.listings_read) : 'unavailable', as.lis
 ${tile('Models matched', as.ok ? fmtNum(counts.matched_antseed) : 'unavailable', 'to a Venice model')}
 ${tile('Cheapest on', wins && wins.total ? fmtNum(wins.antseed ?? 0) : '—', winLine('antseed'))}
 </div>
+<p class="tiny" id="cleared"><b>Cleared.</b> ${esc(clearedTxt)} <a href="/api/cleared" class="mono">/api/cleared</a></p>
 <h3>Cheapest on AntSeed</h3>
 ${winTable('antseed')}
-<h3>Top sellers by 24h settled revenue</h3>
-${topSellers.length ? `<div class="scroll"><table><thead><tr><th class="left">Seller</th><th>Revenue · 24h</th><th>7d</th><th>Models</th><th>Settles</th></tr></thead><tbody>${topSellers.slice(0, 10).map((s) => `<tr><td class="left">${esc(s.name ?? s.address ?? '—')}</td><td>${esc(fmtUsd(s.revenue_24h_usd))}</td><td>${esc(fmtUsd(s.revenue_7d_usd))}</td><td>${esc(fmtNum(s.models))}</td><td>${esc(fmtNum(s.settles))}</td></tr>`).join('')}</tbody></table></div>` : `<p class="empty">${as.ok === false ? 'Seller list unavailable: antseedstats did not answer.' : 'No seller list in this read.'}</p>`}
-<p class="tiny muted">A seller's revenue is what buyers settled to it on-chain, not a count of outside buyers. JSON: <a href="/api/antseed" class="mono">/api/antseed</a> · <a href="/api/sellers" class="mono">/api/sellers</a>.</p>
+<h3>Top AntSeed sellers · cheapest ask beside cleared 24h USDC</h3>
+${clearedSellersOk ? `<div class="scroll"><table><thead><tr><th class="left">Seller</th><th>Cheapest ask · in / out</th><th>Cleared · 24h</th><th>7d</th><th>All time</th><th>Settles</th><th>Requests</th><th>Reputation</th><th>Organic</th></tr></thead><tbody>${clearedSellers.slice(0, 10).map(clearedSellerRow).join('')}</tbody></table></div>` : `<p class="empty"><span class="pill bad">unavailable</span> ${esc(onchainTxt)} — no seller figure is shown, never zero.</p>`}
+<p class="tiny" id="cleared-onchain"><b>Cleared per seller.</b> ${esc(onchainTxt)} <a href="/api/antseed-cleared" class="mono">/api/antseed-cleared</a></p>
+<p class="tiny muted">Cleared USDC is antseedstats.com's chain-indexed settled USDC for that seller wallet (it includes any USDC settled to that wallet through AntSeed); the cheapest ask beside it is the board's AntSeed prices read (a seller's trusted, live paid listing). Neither is a count of outside buyers. <a href="/api/antseed-cleared?onchain=1" class="mono">/api/antseed-cleared?onchain=1</a> adds an independent Base Transfer-log cross-check. JSON: <a href="/api/antseed" class="mono">/api/antseed</a> · <a href="/api/sellers" class="mono">/api/sellers</a> · <a href="/api/antseed-cleared" class="mono">/api/antseed-cleared</a>.</p>
 </section>`;
 
   const spOk = sp.ok === true;

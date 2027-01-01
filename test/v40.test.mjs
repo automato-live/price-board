@@ -596,10 +596,10 @@ await test('worker: GET /spread renders the page from the stored snapshot; with 
 });
 
 // ── 15. MCP ──
-await test('MCP: tools/list lists venue_spread (11 tools) with pair, pairs, basis, scope, snapshot, read_at and min_venues; tools/call venue_spread answers the v40 payload; a bad argument is an honest tool error', async () => {
+await test('MCP: tools/list lists venue_spread (12 tools) with pair, pairs, basis, scope, snapshot, read_at and min_venues; tools/call venue_spread answers the v40 payload; a bad argument is an honest tool error', async () => {
   const list = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = list.json.result.tools;
-  assert.equal(tools.length, 11);
+  assert.equal(tools.length, 12);
   const tool = tools.find((t) => t.name === 'venue_spread');
   assert.ok(tool, 'venue_spread is listed');
   for (const k of ['pair', 'pairs', 'basis', 'scope', 'snapshot', 'read_at', 'min_venues']) {
@@ -633,10 +633,10 @@ await test('MCP: tools/list lists venue_spread (11 tools) with pair, pairs, basi
 });
 
 // ── 16. docs wiring ──
-await test('docs wiring: version 45.0.0 in package.json / BOARD_VERSION / the server card; nav, /api-docs, /llms.txt, /sitemap.xml, /mcp and the 404 endpoint list name /api/spread, /spread, venue_spread and the card', async () => {
-  assert.equal(PKG.version, '45.0.0');
-  assert.equal(BOARD_VERSION, '45.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '45.0.0');
+await test('docs wiring: version 46.3.0 in package.json / BOARD_VERSION / the server card; nav, /api-docs, /llms.txt, /sitemap.xml, /mcp and the 404 endpoint list name /api/spread, /spread, venue_spread and the card', async () => {
+  assert.equal(PKG.version, '46.3.0');
+  assert.equal(BOARD_VERSION, '46.3.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '46.3.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'venue_spread'));
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, env);
   assert.equal(docs.status, 200);
@@ -654,11 +654,11 @@ await test('docs wiring: version 45.0.0 in package.json / BOARD_VERSION / the se
   const home = await get('/', { headers: { accept: 'text/html' } }, env);
   assert.equal(home.status, 200);
   assert.ok(home.text.includes('href="/spread"'), 'the nav links /spread');
-  assert.ok(home.text.includes('11 tools') && home.text.includes('venue_spread'), 'the landing page names 11 tools including venue_spread');
+  assert.ok(home.text.includes('12 tools') && home.text.includes('venue_spread'), 'the landing page names 12 tools including venue_spread');
   const mcpPage = await get('/mcp', { headers: { accept: 'text/html' } }, env);
   assert.equal(mcpPage.status, 200);
   assert.ok(mcpPage.text.includes('venue_spread'));
-  assert.ok(mcpPage.text.includes('Tools (11)'));
+  assert.ok(mcpPage.text.includes('Tools (12)'));
   const nf = await get('/api/nope-nope', {}, env);
   assert.equal(nf.status, 404);
   assert.ok(nf.body.endpoints.includes('/spread'));
