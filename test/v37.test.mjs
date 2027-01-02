@@ -472,7 +472,7 @@ await test('worker: GET /api/cost?calls_per_day=200&tokens_in=2000&tokens_out=50
 });
 
 await test('worker: MCP lists cost_to_run with the v37 arguments (tokens_in, tokens_out, days) and tools/call answers with the v37 payload', async () => {
-  assert.equal(BOARD_VERSION, '57.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
   const list = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = list.json.result.tools;
   assert.equal(tools.length, 13);
@@ -503,10 +503,10 @@ await test('worker: MCP lists cost_to_run with the v37 arguments (tokens_in, tok
   assert.ok(/days must be a number from 1 to 365/.test(bad.json.result.content[0].text));
 });
 
-await test('docs wiring: version 57.0.0, /api-docs, /llms.txt and /mcp name tokens_in, tokens_out, days, diem_to_stake_per_day and cache_rate_available', async () => {
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '57.0.0');
+await test('docs wiring: version 58.0.0, /api-docs, /llms.txt and /mcp name tokens_in, tokens_out, days, diem_to_stake_per_day and cache_rate_available', async () => {
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, env);
   assert.equal(docs.status, 200);
   for (const s of ['/api/cost', 'tokens_in=', 'days=', 'diem_to_stake_per_day', 'cache_rate_available', 'cheapest_posted_list', 'pricing']) {

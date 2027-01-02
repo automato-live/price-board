@@ -302,28 +302,33 @@ await test('dailyFinding: a genuine both-day repricing on the same pair IS picke
   assert.ok(out.headline.length <= FINDING_HEADLINE_MAX);
 });
 
-await test('dailyFinding: a tie that grows at the same price is tie_added_only (pick null), and a one-day board has no_earlier_stored_day (pick null, headline null)', () => {
+await test('dailyFinding: a tie that grows at the same price is tie_added (never "changed"), and v58 picks the posted-list venue that moved; a one-day board has no_earlier_stored_day (pick null, headline null)', () => {
   const days = [
     snap('2026-12-30', [row('gpt-4o-mini', [1, 4], [2, 8], null, [4, 16], null)]),
     snap('2026-12-31', [row('gpt-4o-mini', [1, 4], [1, 4], null, [4, 16], null)]),
   ];
   const out = dailyFinding(days, { origin: 'https://x.example', generatedAt: 't' });
-  // v39: a growing tie is never a price move — no change pick, change stays null.
-  // v56: the quiet-day fallback still names the widest both-day posted-list spread:
-  // gpt-4o-mini, Venice/OpenRouter tied at $1 in vs DeepInfra $4 in (300%, 4 times more)
-  assert.equal(out.pick_kind, 'quiet_day_spread');
-  assert.equal(out.change, null);
+  // v39: the cheapest-set change is a growing tie (tie_added), never "changed" — the cheapest
+  // posted-list price itself stayed $1. v58: OpenRouter's own posted-list price moved (input 2 -> 1
+  // and output 8 -> 4), which /api/daily-brief counts as a posted-list change, so it IS a change
+  // pick now, named with the venue, field and from -> to — never the quiet-day fallback.
+  assert.equal(out.pick_kind, 'posted_list_venue_price_move');
+  assert.equal(out.pick_reason, 'posted_list_venue_price_moved_on_both_day_venues');
   assert.equal(out.model.slug, 'gpt-4o-mini');
-  assert.ok(out.reasons.includes('no_both_day_venue_cheapest_move'), JSON.stringify(out.reasons));
-  assert.ok(out.reasons.includes('tie_added_only'), JSON.stringify(out.reasons));
-  assert.ok(out.reasons.includes('quiet_day_fallback'), JSON.stringify(out.reasons));
-  assert.equal(out.spread_pct, 300);
+  assert.equal(out.change.cheapest_posted_list_change_kind, 'tie_added', 'v39: a growing tie is never "changed"');
+  assert.equal(out.change.cheapest_posted_list_changed, false);
+  assert.equal(out.change.moved_venue.venue, 'openrouter', 'v39: OpenRouter joined the cheapest set by its own price move');
+  assert.equal(out.change.moved_venue.cheapest_set_change, true);
+  assert.equal(out.named_move.venue, 'openrouter');
+  assert.equal(out.named_move.field, 'input');
+  assert.equal(out.named_move.from, 2);
+  assert.equal(out.named_move.to, 1);
+  assert.equal(out.named_move.direction, 'cut');
   assert.equal(out.cheapest_posted_list.tied, true);
-  assert.equal(out.next_cheapest.venue, 'deepinfra');
-  assert.ok(out.headline.startsWith('No posted-list price moved today. Widest gap: gpt-4o-mini'), out.headline);
-  const cand = out.runners[0];
-  assert.equal(cand.cheapest_venue_changed, false, 'v39: a growing tie is never "changed"');
-  assert.equal(cand.cheapest_posted_list_changed, false);
+  assert.ok(/OpenRouter cut gpt-4o-mini input from \$2\.00 to \$1\.00/.test(out.headline), out.headline);
+  assert.deepEqual(out.reasons, []);
+  assert.equal(out.change.cheapest_venue_changed, false, 'v39: a growing tie is never "changed"');
+  assert.equal(out.change.cheapest_posted_list_changed, false);
   // one stored day: no earlier day to compare
   const alone = dailyFinding([days[1]], { origin: 'https://x.example', generatedAt: 't' });
   assert.equal(alone.pick, null);
@@ -481,10 +486,10 @@ await test('MCP: daily_finding carries the v39 contract (pick null + reasons + c
   assert.deepEqual(p2.reasons, []);
 });
 
-await test('docs wiring: version 57.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the both-days rule, the reasons and the coverage block', async () => {
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '57.0.0');
+await test('docs wiring: version 58.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the both-days rule, the reasons and the coverage block', async () => {
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
   const docs = await get('/api-docs', {}, envPicked);
   assert.equal(docs.status, 200);
   for (const s of ['tie_added', 'rows_both_days', 'rows_prev_day', 'appeared_today', 'no_both_day_venue_cheapest_move', 'venues_added_unpriced', 'coverage_growth', 'both_day_rule', 'baseline_day', 'fallback_model', 'pick_kind']) {

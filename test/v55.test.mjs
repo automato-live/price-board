@@ -25,7 +25,7 @@
 //      MCP premium_streak answers the same payload;
 //   7. every existing v52 field keeps its meaning (streak_days, streak_start_day,
 //      latest_premium_pct, cheapest_latest, venue_latest, days_priced_in_window ...);
-//   8. docs wiring: version 57.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
+//   8. docs wiring: version 58.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
 //      card / registry/server.json; llms.txt, /api-docs and the MCP premium_streak description name
 //      venue_days, streak_days_fresh, carried_days_in_streak, streak_basis and the stale rule.
 
@@ -87,7 +87,7 @@ const ORIGIN = 'https://app-price-board.example';
 await test('fresh streak: every stored day read fresh -> streak_days_fresh === streak_days, carried/unrecorded 0, basis "fresh"; window.venue_days lists one entry per stored day', () => {
   const out = premiumStreaks(FRESH_SNAPS, {}, { origin: ORIGIN, generatedAt: GEN });
   assert.equal(out.error, undefined);
-  assert.equal(out.version, '57.0.0');
+  assert.equal(out.version, '58.0.0');
   assert.equal(out.stale_note, PREMIUM_STALE_NOTE);
   assert.ok(/does not reset the streak/.test(out.stale_note) && /streak_days_fresh/.test(out.stale_note));
 
@@ -411,7 +411,7 @@ await test('worker: GET /api/premium answers the v55 payload — window.venue_da
   assert.equal(r.status, 200);
   assert.ok(r.ct.includes('application/json'));
   assert.equal(r.cors, '*');
-  assert.equal(r.body.version, '57.0.0');
+  assert.equal(r.body.version, '58.0.0');
   assert.equal(r.body.venue, 'venice');
   assert.equal(r.body.stale_note, PREMIUM_STALE_NOTE);
   assert.equal(r.body.window.stored_days, 3);
@@ -503,7 +503,7 @@ await test('MCP: premium_streak answers the v55 payload (window.venue_days, stre
   const call = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'premium_streak', arguments: { venue: 'venice', n: 5 } } });
   assert.equal(call.json.result.isError === true, false);
   const payload = JSON.parse(call.json.result.content[0].text);
-  assert.equal(payload.version, '57.0.0');
+  assert.equal(payload.version, '58.0.0');
   assert.equal(payload.stale_note, PREMIUM_STALE_NOTE);
   assert.equal(payload.window.venue_days.length, 3);
   const cm = payload.rows.find((x) => x.slug === 'carried-model');
@@ -519,12 +519,12 @@ await test('MCP: premium_streak answers the v55 payload (window.venue_days, stre
 });
 
 // ── I. docs wiring ──
-await test('docs wiring: version 57.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP note name venue_days, streak_days_fresh, carried_days_in_streak and streak_basis', () => {
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(PREMIUM_VERSION, '57.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '57.0.0');
-  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '57.0.0');
+await test('docs wiring: version 58.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP note name venue_days, streak_days_fresh, carried_days_in_streak and streak_basis', () => {
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(PREMIUM_VERSION, '58.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '58.0.0');
+  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '58.0.0');
   assert.ok(/does not reset the streak/.test(PREMIUM_STALE_NOTE));
   assert.ok(/streak_days_fresh/.test(PREMIUM_STALE_NOTE) && /carried_days_in_streak/.test(PREMIUM_STALE_NOTE) && /unrecorded_days_in_streak/.test(PREMIUM_STALE_NOTE) && /streak_basis/.test(PREMIUM_STALE_NOTE));
   const llms = llmsTxt({ origin: 'https://app-runway.automato.workers.dev', fetchedAt: GEN });

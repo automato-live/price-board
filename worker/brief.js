@@ -598,6 +598,9 @@ export function briefNamedFinding(finding, { base = '' } = {}) {
     pick_reason: finding.pick_reason ?? null,
     pick: model ? { name: model.name, slug: model.slug } : null,
     model,
+    // v58: the venue, field and from -> to the pick is named after (posted-list move on a venue
+    // stored on both days) — null when the pick's moves are only AntSeed's ask / Surplus's spot
+    named_move: finding.named_move ?? (finding.change && finding.change.named_move) ?? null,
     change: finding.change ?? null,
     venues,
     cheapest_posted_list: cpl,

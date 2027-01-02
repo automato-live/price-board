@@ -1068,10 +1068,10 @@ await test('worker: a broken D1 (every prepare throws) cannot fail /api/antseed-
 });
 
 // ── 4. docs wiring ──
-await test('docs wiring: version 57.0.0; /api-docs and /llms.txt describe the ChannelSettled cross-check over 432,000 Base blocks at 200ms (5/sec), the 54,000-block split floor, its D1 cache and the stale read; no Transfer-log / 43,200 / 2s claim is left', async () => {
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '57.0.0');
+await test('docs wiring: version 58.0.0; /api-docs and /llms.txt describe the ChannelSettled cross-check over 432,000 Base blocks at 200ms (5/sec), the 54,000-block split floor, its D1 cache and the stale read; no Transfer-log / 43,200 / 2s claim is left', async () => {
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '58.0.0');
   assert.ok(PKG.scripts.test.includes('test/v46-onchain.test.mjs'), 'npm test runs this file');
   const { get } = await mk();
   const docs = await get('/api-docs');

@@ -29,7 +29,7 @@
 //       $A/$B, N times more." (and "on <day>" when pinned);
 //   7. /card/finding.svg and /card/finding.png draw that model, its venues and those numbers
 //      (short words only: no posted-list price moved · widest gap ... times more);
-//   8. docs wiring: version 57.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
+//   8. docs wiring: version 58.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
 //      card / registry/server.json; llms.txt, /api-docs and the MCP daily_finding note name
 //      quiet_day_spread, no_price_moved_widest_gap, quiet_day_fallback and quiet_day; npm test
 //      runs this file.
@@ -532,12 +532,12 @@ await test('worker (v56): MCP daily_finding serves the same quiet-day payload', 
 });
 
 // ── 7. docs wiring ──
-await test('docs wiring (v56): version 57.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP daily_finding note name quiet_day_spread, no_price_moved_widest_gap, quiet_day_fallback and quiet_day; npm test runs this file', () => {
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(PREMIUM_VERSION, '57.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '57.0.0');
-  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '57.0.0');
+await test('docs wiring (v56): version 58.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP daily_finding note name quiet_day_spread, no_price_moved_widest_gap, quiet_day_fallback and quiet_day; npm test runs this file', () => {
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(PREMIUM_VERSION, '58.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '58.0.0');
+  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '58.0.0');
   assert.equal(FINDING_QUIET_DAY_KIND, 'quiet_day_spread');
   assert.equal(FINDING_QUIET_DAY_PICK_REASON, 'no_price_moved_widest_gap');
   assert.equal(FINDING_QUIET_DAY_CODE, 'quiet_day_fallback');

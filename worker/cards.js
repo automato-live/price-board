@@ -1301,7 +1301,9 @@ export function findingCardChange(f, { compact = false } = {}) {
   const ch = f?.change ?? null;
   const vs = ch?.vs_day ? ` vs ${ch.vs_day}` : '';
   if (!ch) return { text: 'no earlier stored day to compare', color: C.dim2 };
-  const mv = ch.moved_venue ?? null;
+  // v58: a pick named after a posted-list venue's own input / output move carries named_move
+  // (moved_venue is only ever named when the venue was in the cheapest set, v39)
+  const mv = f?.named_move ?? ch.moved_venue ?? null;
   if (mv && (mv.input || mv.output)) {
     const bits = [];
     const side = (name, m) => `${compact ? (name === 'input' ? 'in' : 'out') : name} ${price(m.from)} -> ${price(m.to)}${compact ? '' : signedPct(m.pct)}`;

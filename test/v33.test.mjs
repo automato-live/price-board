@@ -184,10 +184,24 @@ await test('picker (v39): no genuine both-day posted-list price move -> pick nul
   samePrice[0].rows[2] = row('gemini-4-carbon', [2, 25], [4, 20], null, [4, 15], null);
   samePrice[1].rows[2] = row('gemini-4-carbon', [5, 25], [2, 20], null, [4, 15], null);
   const outSame = dailyFinding(samePrice, { origin: 'https://x.example', generatedAt: 't' });
-  assert.equal(outSame.pick_kind, 'quiet_day_spread', 'cheapest posted-list price stayed $2 while the cheapest venue swapped: not a price move — the quiet-day fallback names a gap instead');
-  assert.equal(outSame.change, null);
-  assert.ok(outSame.reasons.includes('no_both_day_venue_cheapest_move'));
-  assert.ok(outSame.reasons.includes('quiet_day_fallback'));
+  // v58: the cheapest posted-list price stayed $2 while two posted-list venues repriced their own
+  // input (Venice 2 -> 5, OpenRouter 4 -> 2): the cheapest-price claim did not move (set_changed_
+  // same_price) but a posted-list venue's own price did, so it IS a change pick now — named with
+  // the venue, field and from -> to — never the quiet-day fallback.
+  assert.equal(outSame.pick_kind, 'posted_list_venue_price_move');
+  assert.equal(outSame.pick_reason, 'posted_list_venue_price_moved_on_both_day_venues');
+  assert.equal(outSame.model.name, 'gemini-4-carbon');
+  assert.equal(outSame.change.cheapest_posted_list_change_kind, 'set_changed_same_price', 'the cheapest price itself did not move');
+  assert.equal(outSame.change.cheapest_posted_list_changed, false);
+  assert.equal(outSame.change.moved_venue.venue, 'venice', 'v39: moved_venue names the venue that was cheapest on one of the two days and moved itself');
+  assert.equal(outSame.change.moved_venue.cheapest_set_change, true);
+  assert.ok(outSame.named_move, 'v58: named_move names the posted-list venue move');
+  assert.equal(outSame.named_move.venue, 'venice');
+  assert.equal(outSame.named_move.field, 'input');
+  assert.equal(outSame.named_move.from, 2);
+  assert.equal(outSame.named_move.to, 5);
+  assert.ok(/Venice raised gemini-4-carbon input from \$2\.00 to \$5\.00/.test(outSame.headline), outSame.headline);
+  assert.deepEqual(outSame.reasons, []);
   // now a genuine both-day move: venice cuts gemini-4-carbon 5 -> 1 on the last day (posted-list, both days)
   const days = twoDays();
   days[0].rows[2] = row('gemini-4-carbon', [5, 25], [4, 20], null, [4, 15], null);
@@ -252,9 +266,11 @@ await test('the basket is the same fixed popular basket as /api/index (FINDING_M
   assert.ok(/tie/i.test(FINDING_BASIS.ties));
   assert.ok(/spot ask/i.test(FINDING_BASIS.spot_ask) && /excluded/.test(FINDING_BASIS.spot_ask));
   assert.ok(/never \$0/.test(FINDING_BASIS.missing));
-  assert.ok(FINDING_PICK_RULE.rank.length === 3);
+  // v58: the rank list gained the posted-list venue input/output move key (key 2)
+  assert.ok(FINDING_PICK_RULE.rank.length === 4);
   assert.ok(/cheapest posted-list price moved/i.test(FINDING_PICK_RULE.rank[0]), 'v39: key 1 is a genuine both-day posted-list price move');
-  assert.ok(/most expensive/i.test(FINDING_PICK_RULE.rank[1]));
+  assert.ok(/posted-list venue stored on BOTH days/i.test(FINDING_PICK_RULE.rank[1]), 'v58: key 2 is a posted-list venue repricing the model on input or output');
+  assert.ok(/most expensive/i.test(FINDING_PICK_RULE.rank[2]));
 });
 
 // ── 4. the headline ──
@@ -608,9 +624,9 @@ await test('MCP: daily_finding is registered, answers the same JSON as /api/find
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt, the 404 endpoint list, the sitemap, the install page and the usage grouping name the finding', async () => {
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '57.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'daily_finding'));
   const docs = await get('/api-docs', {}, env);
   for (const s of ['/api/finding', 'daily_finding', 'Twelve tools', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {

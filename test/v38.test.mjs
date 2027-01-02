@@ -635,7 +635,7 @@ await test('worker: GET /history renders the page (summary, chart, table, legend
 });
 
 await test('worker: MCP lists price_history (13 tools) with model required and days default 30; tools/call price_history answers the v38 payload; a bad model or a missing model is an honest tool error', async () => {
-  assert.equal(BOARD_VERSION, '57.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
   const list = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = list.json.result.tools;
   assert.equal(tools.length, 13);
@@ -678,10 +678,10 @@ await test('worker: MCP lists price_history (13 tools) with model required and d
   assert.ok(/model is required/.test(miss.json.result.content[0].text));
 });
 
-await test('docs wiring: version 57.0.0, /api-docs, /llms.txt, /sitemap.xml and /mcp name /api/history?model=, /history and price_history', async () => {
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '57.0.0');
+await test('docs wiring: version 58.0.0, /api-docs, /llms.txt, /sitemap.xml and /mcp name /api/history?model=, /history and price_history', async () => {
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, env);
   assert.equal(docs.status, 200);
   for (const s of ['/api/history?model=', 'days=N', '/history', 'price_history', 'cheapest_posted_list_change_over_window', 'venue_that_changed_cheapest', 'spread_now']) {

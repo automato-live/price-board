@@ -22,7 +22,7 @@
 //      price moved" beside a day total above zero).
 //   5. worker: GET /api/daily-brief keeps every v56 field (backwards compatible), adds spot_moves,
 //      named_finding and quiet_day, and its named_finding matches GET /api/finding.
-//   6. docs wiring: version 57.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
+//   6. docs wiring: version 58.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
 //      card / registry/server.json; llms.txt and /api-docs name spot_moves, named_finding and the
 //      quiet-day headline; npm test runs this file.
 
@@ -286,19 +286,26 @@ await test('v57 named_finding is the same pick /api/finding computes (quiet-day 
   assert.equal(checkTextAgainstBrief(bc, bc.text).ok, true);
 });
 
-await test('v57 a day that moved keeps the change headline even when the basket finding is quiet (never a false "no posted-list price moved")', () => {
+await test('v57 a day that moved keeps the change headline, and (v58) the finding names the same non-basket move instead of a quiet-day gap (never a false "no posted-list price moved")', () => {
   // the basket is quiet (as in QUIET_*), and a NON-basket model's posted list price moved
   const prev = snap(D1, [...QUIET_PREV.rows, row('other-model', [2, 4])]);
   const cur = snap(D2, [...QUIET_CUR.rows, row('other-model', [1, 4])]);
   const f = findingFor(prev, cur);
-  assert.equal(f.pick_kind, FINDING_QUIET_DAY_KIND, 'fixture: the basket finding is the quiet-day gap pick');
+  // v58: before v58 the finding called this a quiet day (pick_kind quiet_day_spread, the basket only)
+  // while the brief counted the move; now the finding names the non-basket posted-list move too
+  assert.equal(f.pick_kind, 'posted_list_venue_price_move', 'v58: the finding sees the non-basket posted-list move');
+  assert.equal(f.pick_scope, 'outside_basket');
+  assert.equal(f.pick.slug, 'other-model');
   const b = dailyBrief({ cur, prev, finding: f, origin: ORIGIN });
   assert.equal(b.counts.changes, 1, 'one posted-list change (the non-basket model)');
   assert.equal(b.quiet_day.used, false, 'the quiet-day sentence is NOT used on a day with a posted-list move');
   assert.equal(b.quiet_day.reason, 'posted_list_changes: posted-list prices moved between the two stored days');
   assert.equal(/No posted-list price moved/.test(b.headline), false, 'never a false "no posted-list price moved"');
   assert.ok(/other-model/.test(b.headline), `headline names the model that moved: ${b.headline}`);
-  assert.equal(b.named_finding.pick_kind, FINDING_QUIET_DAY_KIND, 'the gap pick is still carried in named_finding');
+  assert.equal(b.named_finding.pick_kind, 'posted_list_venue_price_move', 'named_finding carries the same pick as /api/finding');
+  assert.equal(b.named_finding.pick.slug, 'other-model');
+  assert.equal(b.named_finding.named_move.venue, 'venice');
+  assert.equal(b.named_finding.gap_pct, null, 'gap_pct is the quiet-day spread: null on a change pick');
   assert.equal(checkTextAgainstBrief(b, b.text).ok, true);
 });
 
@@ -462,12 +469,12 @@ await test('v57 brief card: a quiet day draws the named gap pick and its posted-
 });
 
 // ── 6. docs + version wiring ──
-await test('v57 wiring: version 57.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt and /api-docs name spot_moves, named_finding and the quiet-day headline; npm test runs this file', () => {
-  assert.equal(PKG.version, '57.0.0');
-  assert.equal(BOARD_VERSION, '57.0.0');
-  assert.equal(PREMIUM_VERSION, '57.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '57.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '57.0.0');
+await test('v57 wiring: version 58.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt and /api-docs name spot_moves, named_finding and the quiet-day headline; npm test runs this file', () => {
+  assert.equal(PKG.version, '58.0.0');
+  assert.equal(BOARD_VERSION, '58.0.0');
+  assert.equal(PREMIUM_VERSION, '58.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '58.0.0');
   const llms = llmsTxt(ORIGIN);
   assert.ok(/spot_moves/.test(llms), 'llms.txt names spot_moves');
   assert.ok(/named_finding/.test(llms), 'llms.txt names named_finding');
