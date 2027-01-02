@@ -605,7 +605,7 @@ await test('worker: GET /cost renders the estimator page from the stored snapsho
 await test('worker: MCP lists cost_to_run (9 tools) and tools/call cost_to_run answers from the stored snapshot; a bad model is an honest tool error', async () => {
   const list = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = list.json.result.tools;
-  assert.equal(tools.length, 12, 'the v35 tools plus price_history (v38) and venue_spread (v40)');
+  assert.equal(tools.length, 13, 'the v35 tools plus price_history (v38) and venue_spread (v40)');
   const tool = tools.find((t) => t.name === 'cost_to_run');
   assert.ok(tool, 'cost_to_run is listed');
   assert.deepEqual(tool.inputSchema.required, ['model']);
@@ -642,9 +642,9 @@ await test('worker: MCP lists cost_to_run (9 tools) and tools/call cost_to_run a
 });
 
 await test('docs wiring: /api-docs, /llms.txt, /mcp and the finding / leaderboard pages name /api/cost, /cost, /card/cost and cost_to_run; the version is 35', async () => {
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
   assert.ok(JSON.stringify(mcpServerCard(ORIGIN)).includes('cost_to_run'), 'the /.well-known/mcp.json server card lists cost_to_run');
   const docs = await get('/api-docs', {}, env);
   assert.equal(docs.status, 200);
@@ -656,7 +656,7 @@ await test('docs wiring: /api-docs, /llms.txt, /mcp and the finding / leaderboar
   const mcpPage = await get('/mcp', { headers: { accept: 'text/html' } }, env);
   assert.equal(mcpPage.status, 200);
   assert.ok(mcpPage.text.includes('cost_to_run'), '/mcp install page lists cost_to_run');
-  assert.ok(mcpPage.text.includes('Tools (12)'), '/mcp install page says 12 tools');
+  assert.ok(mcpPage.text.includes('Tools (13)'), '/mcp install page says 13 tools');
   const finding = await get('/finding', {}, env);
   assert.equal(finding.status, 200);
   assert.ok(finding.text.includes('/cost'), '/finding links to the cost estimator');

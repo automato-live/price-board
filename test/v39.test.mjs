@@ -472,10 +472,10 @@ await test('MCP: daily_finding carries the v39 contract (pick null + reasons + c
   assert.deepEqual(p2.reasons, []);
 });
 
-await test('docs wiring: version 51.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the both-days rule, the reasons and the coverage block', async () => {
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
+await test('docs wiring: version 52.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the both-days rule, the reasons and the coverage block', async () => {
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
   const docs = await get('/api-docs', {}, envPicked);
   assert.equal(docs.status, 200);
   for (const s of ['tie_added', 'rows_both_days', 'rows_prev_day', 'appeared_today', 'no_both_day_venue_cheapest_move', 'venues_added_unpriced', 'coverage_growth', 'both_day_rule', 'baseline_day', 'fallback_model', 'pick_kind']) {

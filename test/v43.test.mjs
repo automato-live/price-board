@@ -261,14 +261,14 @@ await test('worker: both discovery documents are static — they answer 200 even
 });
 
 // ── 5. wiring: version, docs, health, 404 list, usage ──
-await test('wiring: version 51.0.0 in package.json / BOARD_VERSION / the server cards; npm test runs this file', async () => {
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0', 'the v1 server card at /mcp/server-card carries the board version');
+await test('wiring: version 52.0.0 in package.json / BOARD_VERSION / the server cards; npm test runs this file', async () => {
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0', 'the v1 server card at /mcp/server-card carries the board version');
   assert.equal(mcpServerCard(ORIGIN).version, '1.0.0', 'the v14 server card stays untouched');
   assert.equal(mcpServerCardWellKnown(ORIGIN).version, '1.0.0', 'the PulseMCP card keeps its own format version');
   assert.ok(PKG.scripts.test.includes('test/v43.test.mjs'), 'npm test runs this file');
-  assert.ok(PKG.description.startsWith('v51'), 'package.json describes the current version (v48)');
+  assert.ok(PKG.description.startsWith('v52'), 'package.json describes the current version (v48)');
 });
 
 await test('wiring: llms.txt, the install page, /api/health and the 404 list name both new routes', async () => {

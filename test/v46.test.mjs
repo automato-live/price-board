@@ -10,10 +10,10 @@
 //      model's MINIMUM ask), ?n= and ?slug=, a bad n is 400, the note is the lower-bound sentence.
 //   3. A failed source: /api/cleared is ok:false with an error and nulls (never 0), the pages say
 //      "unavailable", nothing else on the board breaks.
-//   4. MCP: cleared_volume is listed (12 tools), callable, honest about a bad n and an unknown slug.
+//   4. MCP: cleared_volume is listed (13 tools), callable, honest about a bad n and an unknown slug.
 //   5. The page lines: /venues (#cleared), /prices (#cleared-note), /finding (#cleared-line) carry
-//      the live values, never hardcoded; /api/health carries version 51.0.0 + a cleared_volume block.
-//   6. Docs wiring: version 51.0.0 everywhere, /api-docs, /llms.txt, the 404 endpoint list and the
+//      the live values, never hardcoded; /api/health carries version 52.0.0 + a cleared_volume block.
+//   6. Docs wiring: version 52.0.0 everywhere, /api-docs, /llms.txt, the 404 endpoint list and the
 //      /mcp install page name /api/cleared and cleared_volume; npm test runs this file.
 
 import assert from 'node:assert/strict';
@@ -364,12 +364,12 @@ await test('worker: the /venues, /prices and /finding pages carry the cleared li
   globalThis.fetch = realFetch;
 });
 
-await test('worker: /api/health carries version 51.0.0 and a cleared_volume block pointing at /api/cleared (the rest of the payload is unchanged)', async () => {
+await test('worker: /api/health carries version 52.0.0 and a cleared_volume block pointing at /api/cleared (the rest of the payload is unchanged)', async () => {
   stubFetch();
   const { get } = await mk();
   const r = await get('/api/health');
   assert.equal(r.status, 200);
-  assert.equal(r.body.version, '51.0.0');
+  assert.equal(r.body.version, '52.0.0');
   assert.equal(r.body.cleared_volume.endpoint, `${ORIGIN}/api/cleared`);
   assert.equal(r.body.cleared_volume.ok, true);
   assert.equal(r.body.cleared_volume.settled_24h_usd, 12323.8);
@@ -394,12 +394,12 @@ await test('worker: the cleared read does not change /api/prices, /api/antseed o
 });
 
 // ── 4. MCP ──
-await test('MCP: cleared_volume is listed (12 tools) with n and slug, and its description names the lower bound and the ask-is-not-a-sale rule', async () => {
+await test('MCP: cleared_volume is listed (13 tools) with n and slug, and its description names the lower bound and the ask-is-not-a-sale rule', async () => {
   stubFetch();
   const { mcp } = await mk();
   const list = await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = list.json.result.tools;
-  assert.equal(tools.length, 12);
+  assert.equal(tools.length, 13);
   const t = tools.find((x) => x.name === 'cleared_volume');
   assert.ok(t, 'cleared_volume is in tools/list');
   assert.deepEqual(Object.keys(t.inputSchema.properties).sort(), ['n', 'slug']);
@@ -410,7 +410,7 @@ await test('MCP: cleared_volume is listed (12 tools) with n and slug, and its de
     assert.ok(t.description.includes(s), `the description names "${s}"`);
   }
   assert.ok(MCP_TOOL_NAMES.includes('cleared_volume'));
-  assert.equal(MCP_TOOLS.length, 12);
+  assert.equal(MCP_TOOLS.length, 13);
 });
 
 await test('MCP: tools/call cleared_volume returns the same JSON as /api/cleared (default n 10), honours n and slug, and a bad n or an unknown slug is an honest tool error', async () => {
@@ -482,16 +482,16 @@ await test('MCP: with antseedstats down, cleared_volume answers ok:false with nu
 });
 
 // ── 5. docs wiring ──
-await test('docs wiring: version 51.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt, the 404 list, the landing page and the /mcp install page name /api/cleared and cleared_volume; npm test runs this file', async () => {
+await test('docs wiring: version 52.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt, the 404 list, the landing page and the /mcp install page name /api/cleared and cleared_volume; npm test runs this file', async () => {
   stubFetch();
   const { get } = await mk();
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
-  assert.ok(PKG.description.startsWith('v51'), 'package.json describes v46');
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
+  assert.ok(PKG.description.startsWith('v52'), 'package.json describes v46');
   assert.ok(PKG.scripts.test.includes('test/v46.test.mjs'), 'npm test runs test/v46.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '51.0.0');
+  assert.equal(manifest.version, '52.0.0');
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } });
   assert.equal(docs.status, 200);
   for (const s of ['/api/cleared', 'cleared_volume', 'Twelve tools', 'lower bound', 'models_paid_share_pct', 'antseedstats.com', 'CC BY 4.0']) {
@@ -506,10 +506,10 @@ await test('docs wiring: version 51.0.0 in package.json / BOARD_VERSION / the se
   assert.equal(nf.status, 404);
   assert.ok(nf.body.endpoints.includes('/api/cleared'), 'the 404 list names /api/cleared');
   const home = await get('/', { headers: { accept: 'text/html' } });
-  assert.ok(home.text.includes('12 tools') && home.text.includes('cleared_volume'));
+  assert.ok(home.text.includes('13 tools') && home.text.includes('cleared_volume'));
   const mcpPage = await get('/mcp', { headers: { accept: 'text/html' } });
   assert.equal(mcpPage.status, 200);
-  assert.ok(mcpPage.text.includes('cleared_volume') && mcpPage.text.includes('Tools (12)'));
+  assert.ok(mcpPage.text.includes('cleared_volume') && mcpPage.text.includes('Tools (13)'));
 });
 
 console.log(failed ? `\n${passed} passed, ${failed} failed` : `\n${passed} passed`);

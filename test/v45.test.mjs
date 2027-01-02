@@ -416,14 +416,14 @@ await test('MCP: daily_finding returns the same coverage.venues_lost as /api/fin
   assert.deepEqual(p.coverage.venues_lost.venues, ['deepinfra']);
 });
 
-await test('docs wiring: version 51.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name venues_lost; npm test runs this file', async () => {
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
-  assert.ok(PKG.description.startsWith('v51'), 'package.json describes v48 (v45 wiring kept: venues_lost still named below)');
+await test('docs wiring: version 52.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name venues_lost; npm test runs this file', async () => {
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
+  assert.ok(PKG.description.startsWith('v52'), 'package.json describes v48 (v45 wiring kept: venues_lost still named below)');
   assert.ok(PKG.scripts.test.includes('test/v45.test.mjs'), 'npm test runs test/v45.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '51.0.0');
+  assert.equal(manifest.version, '52.0.0');
   const docs = await get('/api-docs', {}, envNormal);
   assert.equal(docs.status, 200);
   for (const s of ['venues_lost', 'v45 coverage loss', 'lost_reason', 'source_unavailable', 'no_rows_today', 'affected_models', 'lost_venue_affects_cheapest_set', 'source_today']) {

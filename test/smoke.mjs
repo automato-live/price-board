@@ -828,7 +828,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
   assert.equal(notif.res.status, 202, 'notifications/initialized 202');
   assert.equal(notif.text, '', 'no body on a notification');
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  assert.equal(list.json.result.tools.length, 12, '12 tools');
+  assert.equal(list.json.result.tools.length, 13, '13 tools');
   const callRes = await post({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_model_price', arguments: { model: 'gemini-4-carbon' } } });
   const payload = JSON.parse(callRes.json.result.content[0].text);
   assert.ok(['venice', 'openrouter', 'antseed', 'surplus'].includes(payload.model.cheapest.source), 'get_model_price names the cheapest venue');
@@ -1014,7 +1014,7 @@ console.log(`v6 index card: /card/index.svg renders today's row (median gap ${it
     assert.equal(c.url, 'https://app-price-board.example/mcp');
     assert.equal(c.transport, 'streamable-http');
     assert.deepEqual(c.auth, { type: 'none', required: false });
-    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index', 'daily_finding', 'cost_to_run', 'price_history', 'venue_spread', 'cleared_volume']);
+    assert.deepEqual(c.tools.map((t) => t.name), ['get_model_price', 'cheapest_models', 'price_changes', 'price_index', 'diem', 'venue_leaderboard', 'inference_index', 'daily_finding', 'cost_to_run', 'price_history', 'venue_spread', 'cleared_volume', 'premium_streak']);
   }
   // the manifest file in the repo matches the code
   const { readFileSync } = await import('node:fs');

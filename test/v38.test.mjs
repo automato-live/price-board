@@ -634,11 +634,11 @@ await test('worker: GET /history renders the page (summary, chart, table, legend
   assert.ok(/never a table of zeros/.test(none.text));
 });
 
-await test('worker: MCP lists price_history (12 tools) with model required and days default 30; tools/call price_history answers the v38 payload; a bad model or a missing model is an honest tool error', async () => {
-  assert.equal(BOARD_VERSION, '51.0.0');
+await test('worker: MCP lists price_history (13 tools) with model required and days default 30; tools/call price_history answers the v38 payload; a bad model or a missing model is an honest tool error', async () => {
+  assert.equal(BOARD_VERSION, '52.0.0');
   const list = await mcpPost({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
   const tools = list.json.result.tools;
-  assert.equal(tools.length, 12);
+  assert.equal(tools.length, 13);
   const tool = tools.find((t) => t.name === 'price_history');
   assert.ok(tool, 'price_history is listed');
   assert.deepEqual(tool.inputSchema.required, ['model']);
@@ -678,10 +678,10 @@ await test('worker: MCP lists price_history (12 tools) with model required and d
   assert.ok(/model is required/.test(miss.json.result.content[0].text));
 });
 
-await test('docs wiring: version 51.0.0, /api-docs, /llms.txt, /sitemap.xml and /mcp name /api/history?model=, /history and price_history', async () => {
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
+await test('docs wiring: version 52.0.0, /api-docs, /llms.txt, /sitemap.xml and /mcp name /api/history?model=, /history and price_history', async () => {
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, env);
   assert.equal(docs.status, 200);
   for (const s of ['/api/history?model=', 'days=N', '/history', 'price_history', 'cheapest_posted_list_change_over_window', 'venue_that_changed_cheapest', 'spread_now']) {
@@ -689,7 +689,7 @@ await test('docs wiring: version 51.0.0, /api-docs, /llms.txt, /sitemap.xml and 
   }
   const landing = await get('/', { headers: { accept: 'text/html' } }, env);
   assert.equal(landing.status, 200);
-  assert.ok(landing.text.includes('12 tools') && landing.text.includes('price_history'), 'the landing page names the 12 tools including price_history');
+  assert.ok(landing.text.includes('13 tools') && landing.text.includes('price_history'), 'the landing page names the 13 tools including price_history');
   const llms = await get('/llms.txt', {}, env);
   assert.equal(llms.status, 200);
   for (const s of ['/api/history?model=<slug>', '/history?model=<slug>', 'price_history {model, days?}', 'venue_that_changed_cheapest']) {
@@ -698,7 +698,7 @@ await test('docs wiring: version 51.0.0, /api-docs, /llms.txt, /sitemap.xml and 
   const mcpPage = await get('/mcp', { headers: { accept: 'text/html' } }, env);
   assert.equal(mcpPage.status, 200);
   assert.ok(mcpPage.text.includes('price_history'));
-  assert.ok(mcpPage.text.includes('Tools (12)'));
+  assert.ok(mcpPage.text.includes('Tools (13)'));
   const map = await get('/sitemap.xml', {}, env);
   assert.equal(map.status, 200);
   assert.ok(map.text.includes('/history<') || map.text.includes('/history\n') || /\/history<\/loc>/.test(map.text), 'sitemap lists /history');

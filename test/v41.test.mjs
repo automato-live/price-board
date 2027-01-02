@@ -421,10 +421,10 @@ await test('MCP: daily_finding takes snapshot and read_at, returns card_url / ca
 });
 
 // ── 8. docs wiring ──
-await test('docs wiring: version 51.0.0 in package.json / BOARD_VERSION / the server card; /api-docs, /llms.txt, /mcp, /cards and the 404 endpoint list name /card/finding.png and the pin', async () => {
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
+await test('docs wiring: version 52.0.0 in package.json / BOARD_VERSION / the server card; /api-docs, /llms.txt, /mcp, /cards and the 404 endpoint list name /card/finding.png and the pin', async () => {
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
   assert.ok(PKG.scripts.test.includes('test/v41.test.mjs'), 'npm test runs this file');
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } }, envPicked);
   assert.equal(docs.status, 200);
@@ -439,7 +439,7 @@ await test('docs wiring: version 51.0.0 in package.json / BOARD_VERSION / the se
   const mcpPage = await get('/mcp', { headers: { accept: 'text/html' } }, envPicked);
   assert.equal(mcpPage.status, 200);
   assert.ok(mcpPage.text.includes('/card/finding.png'), '/mcp names the finding card');
-  assert.ok(mcpPage.text.includes('Tools (12)'), 'still 12 tools (the card is a route, not a new tool)');
+  assert.ok(mcpPage.text.includes('Tools (13)'), 'still 13 tools (the card is a route, not a new tool)');
   const cards = await get('/cards', { headers: { accept: 'text/html' } }, envPicked);
   assert.equal(cards.status, 200);
   assert.ok(cards.text.includes('/card/finding.svg') && cards.text.includes('/card/finding.png'), '/cards names the finding card');

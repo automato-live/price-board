@@ -17,7 +17,7 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '51.0.0';
+export const BOARD_VERSION = '52.0.0';
 
 /** Official MCP Registry domain-verification key (GET /.well-known/mcp-registry-auth): the raw
  *  32-byte Ed25519 public key (base64); the matching private key signs a timestamp for server.json. */
@@ -67,7 +67,7 @@ export const RPC_INTERNAL_ERROR = -32603;
 export const MCP_INSTRUCTIONS =
   'Live AI inference prices in USD per 1M tokens for the same model on Venice, OpenRouter, AntSeed, DeepInfra and Surplus Intelligence, plus DIEM supply/staked counts (never a price). Every read is live with a 10-minute cache. A failed upstream read is reported as unavailable (null), never 0. blended = 0.75 x input + 0.25 x output. No key required.';
 
-/** The tools an MCP client sees at tools/list. 12 tools (v30 added venue_leaderboard, v31 added
+/** The tools an MCP client sees at tools/list. 13 tools (v30 added venue_leaderboard, v31 added
  *  inference_index, v33 added daily_finding, v35 added cost_to_run, v37 documents its tokens_in /
  *  tokens_out / days arguments, v38 added price_history, v40 added venue_spread, v46 added
  *  cleared_volume — what buyers actually settled on AntSeed, next to the asks), each with a JSON
@@ -224,6 +224,19 @@ export const MCP_TOOLS = [
       properties: {
         n: { type: 'number', minimum: 1, maximum: 25, default: 10, description: 'how many top models by cleared settled USD in the 24h window to return (1..25, default 10)' },
         slug: { type: 'string', description: 'one model to look up: a board slug (e.g. "gpt-62-sol") or an AntSeed model id (e.g. "openai-gpt-62-sol")' },
+      },
+    },
+  },
+  {
+    name: 'premium_streak',
+    description:
+      'v52: the premium streak — how many consecutive STORED days a posted-list venue has priced ABOVE the cheapest posted list price, model by model, from the board\'s stored daily snapshots (no fresh upstream read). Posted-list venues ONLY: Venice (snapshot key v), OpenRouter (o), DeepInfra (d) and Surplus\'s reference list price (p); excluded: Surplus live spot asks (x), AntSeed seller asks (a) and free rows (f = 1). Blend = 0.75 x input + 0.25 x output (USD per 1M tokens, unrounded stored prices); a stored day is "above" for the venue when venue_blended > cheapest_blended x 1.001 (0.1% tolerance); a stored day where the venue is not priced, or where it is the cheapest (within tolerance), ends the streak; a calendar day with no stored snapshot is never invented and never breaks a streak. Returns version, generated_at, venue, venue_label, days, window {from_day, to_day, stored_days, days}, summary {models_compared_latest_day, venue_cheapest_count, venue_above_cheapest_count, venue_above_cheapest_share, venue_above_cheapest_share_pct, venue_not_priced_count, longest_streak {slug, name, streak_days, streak_start_day}, streaks_ge_2, streaks_ge_3, latest_day}, rows sorted streak desc then latest_premium_pct desc: each {slug, name, streak_days, streak_start_day, latest_premium_pct (venue vs cheapest, 1 dp), cheapest_venue_latest, venue_latest {input, output, blend}, cheapest_latest {venue, input, output, blend}, days_priced_in_window, above_cheapest_latest, is_cheapest_latest}, rows_total, rows_returned, blend_weights, blend_note, excluded_note, above_rule, pricing_rule, snapshot, read_at, source, api_url, page_url, note. Rows are the models priced on a posted-list venue on the latest stored day (?n= default 50, max 200). A missing price is null, never 0. Arguments: venue = venice (default) | openrouter | deepinfra | surplus (any other venue is a tool error); days = stored days in the window (default 14, clamped 2..90); n = rows to return (default 50, clamped 1..200). Same JSON as GET /api/premium.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        venue: { type: 'string', enum: ['venice', 'openrouter', 'deepinfra', 'surplus'], default: 'venice', description: 'the posted-list venue whose streak to count (default venice); AntSeed seller asks and Surplus live spot asks are never compared' },
+        days: { type: 'number', minimum: 2, maximum: 90, default: 14, description: 'how many stored day snapshots the window spans (2..90, default 14; clamped)' },
+        n: { type: 'number', minimum: 1, maximum: 200, default: 50, description: 'how many rows to return, sorted by streak desc then latest premium % desc (1..200, default 50; clamped)' },
       },
     },
   },
@@ -992,6 +1005,7 @@ const TOOL_ARGS_EXAMPLE = {
   cost_to_run: { model: 'gemini-4-carbon', calls_per_day: 100, cache_hit: 0.5, days: 30 },
   price_history: { model: 'gemini-4-carbon', days: 30 },
   venue_spread: { pair: 'venice:openrouter', basis: 'blend', scope: 'posted_list' },
+  premium_streak: { venue: 'venice', days: 14, n: 5 },
 };
 
 /** GET /mcp for a browser (Accept: text/html): the install page — how to put the board's prices

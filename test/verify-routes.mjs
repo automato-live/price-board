@@ -230,7 +230,7 @@ await check('404', '/no-such-route-xyz', { expect: 404, html: false, ct: 'applic
   push({ label: 'MCP POST initialize', path: '/mcp', status: init.status, ct: 'json', ok: init.status === 200 && initOk, notes: initOk ? 'serverInfo present' : 'NO serverInfo' });
   const list = await post({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   let tools = []; try { tools = JSON.parse(list.text)?.result?.tools ?? []; } catch { /* noop */ }
-  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 12, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
+  push({ label: 'MCP POST tools/list', path: '/mcp', status: list.status, ct: 'json', ok: list.status === 200 && tools.length === 13, notes: `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` });
   const argsFor = { inference_prices: { model: 'gemini-4-carbon' }, price_changes: {}, diem_stats: {}, list_models: {}, price_gap: {} };
   let id = 3;
   for (const t of tools) {

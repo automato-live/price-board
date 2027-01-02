@@ -590,9 +590,9 @@ await test('MCP: daily_finding is registered, answers the same JSON as /api/find
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt, the 404 endpoint list, the sitemap, the install page and the usage grouping name the finding', async () => {
-  assert.equal(BOARD_VERSION, '51.0.0');
-  assert.equal(PKG.version, '51.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
+  assert.equal(BOARD_VERSION, '52.0.0');
+  assert.equal(PKG.version, '52.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'daily_finding'));
   const docs = await get('/api-docs', {}, env);
   for (const s of ['/api/finding', 'daily_finding', 'Twelve tools', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {

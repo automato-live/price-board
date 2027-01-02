@@ -59,6 +59,13 @@
 //                                  a seller ask: ask_included, never pairs[] of posted_list),
 //                                  snapshot/read_at pin a stored day; /spread is the page and
 //                                  /card/venue-spread.svg|png the card; MCP tool venue_spread
+//   GET /api/premium?venue=&days=&n=  v52: the premium streak — how many consecutive stored days
+//                                  a posted-list venue (venice default, openrouter, deepinfra,
+//                                  surplus reference list) has priced ABOVE the cheapest posted
+//                                  list price, model by model, from the stored day snapshots (blend
+//                                  0.75 x input + 0.25 x output, 0.1% tolerance; Surplus live spot
+//                                  asks, AntSeed asks and free rows excluded); /premium is the
+//                                  page, guarded like /api/finding; MCP tool premium_streak
 //   GET /api/history?slug=<id>     price per source by day, from snapshots (legacy shape)
 //   GET /api/watchlist?slugs=a,b,c the board rows for a slug list (backing the watchlist panel)
 //   GET /api/diem                  DIEM supply and staked (counts only), from Base; last good read if stale
@@ -131,6 +138,9 @@ import { historySeries, historyPageHtml, parseHistoryArgs, HISTORY_DAYS_DEFAULT,
 // v40: the venue spread statistics — /api/spread, /spread, /card/venue-spread.svg|png, MCP
 // venue_spread. Computed from the stored day snapshots only; no fresh read, no snapshot write.
 import { spreadStats, spreadPageHtml, parseSpreadArgs } from './spread.js';
+// v52: the premium streak — how many consecutive stored days a posted-list venue has priced above
+// the cheapest posted list price. /api/premium, /premium, MCP premium_streak. Stored snapshots only.
+import { premiumStreaks, premiumPageHtml, parsePremiumArgs, PREMIUM_READ_DAYS } from './premium.js';
 // v44: publish the board's /mcp to the Official MCP Registry from inside the worker — lazy WebCrypto
 // Ed25519 keypair in D1 (table registry_key), the auth marker served from storage when a key exists
 // (else the constant), POST /api/registry/publish (and /registry/publish) signs the current UTC
@@ -1672,6 +1682,7 @@ async function mcpInstallPage(env, url) {
       cost_to_run: await mcpToolCostToRun({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon', calls_per_day: 100, cache_hit: 0.5 }, env, board),
       price_history: await mcpToolPriceHistory({ model: (board.rows ?? []).find((r) => r.matched && !r.free)?.slug ?? 'gemini-4-carbon', days: HISTORY_DAYS_DEFAULT }, env, board),
       venue_spread: await mcpToolVenueSpread({}, env, board),
+      premium_streak: await mcpToolPremiumStreak({}, env, board),
     };
     examples = {};
     for (const name of MCP_TOOL_NAMES) {
@@ -2840,6 +2851,93 @@ async function mcpToolVenueSpread(args, env, board) {
   return { ok: { fetched_at: board.fetched_at, ...out.spread } };
 }
 
+// ── v52: the premium streak (GET /api/premium, /premium, MCP premium_streak) ─────────────────────
+// How many consecutive stored days a posted-list venue has priced ABOVE the cheapest posted list
+// price, from the stored day snapshots only (no board read, no upstream fetch, no snapshot write).
+// Guarded like /api/finding: every D1 read bounded at GUARD_READ_TIMEOUT_MS, the whole handler at
+// GUARD_ROUTE_BUDGET_MS, a hung/thrown read answered with a cached healthy copy (stale:true) or
+// HTTP 200 { ok:false, unavailable:true, error:'<short class>', read_at:null }, never a 500 or a hang.
+const premiumMem = new Map(); // isolate cache: key -> { at, body }
+const PREMIUM_CACHE_MS = 300000;
+
+/** v52: the cache key of a /api/premium read — venue, days and n, so one venue's cached answer is
+ *  never served for another. */
+export function premiumCacheKey(a = {}) {
+  return `venue=${a.venue ?? 'venice'}&days=${a.days ?? 14}&n=${a.n ?? 50}`;
+}
+
+/** v52: the premium-streak payload from the stored snapshots (bounded read). Returns { premium } or
+ *  { error, status, extra? } — never zeros. */
+async function premiumPayload(env, args = {}, { origin = '', generatedAt = null } = {}) {
+  const snaps = await readSnapshotsStrictBounded(env, PREMIUM_READ_DAYS);
+  if (snaps === null) return { error: 'no snapshot: the stored snapshots could not be read from D1', status: 503 };
+  const out = premiumStreaks(snaps, args, { origin, generatedAt });
+  if (out.error) return out;
+  return { premium: out };
+}
+
+function premiumArgsFromUrl(url) {
+  return { venue: url.searchParams.get('venue'), days: url.searchParams.get('days'), n: url.searchParams.get('n') };
+}
+
+/** v52: GET /api/premium?venue=&days=&n= — the premium streak. Routed AHEAD of the /api/ catch-all:
+ *  no board read, no upstream fetch, no snapshot write. A bad venue/days/n is 400; a healthy read is
+ *  200 { fetched_at, ...premium } (5-minute isolate cache, ?fresh=1 bypasses); a hung or thrown read
+ *  is a cached healthy copy (stale:true) or HTTP 200 { ok:false, unavailable:true, error:'<class>',
+ *  read_at:null }, never a 500 or a hang. CORS *. */
+async function premiumResponse(env, url) {
+  const started = Date.now();
+  const fetched_at = nowIso();
+  const parsed = parsePremiumArgs(premiumArgsFromUrl(url));
+  if (parsed.err) {
+    return json({ error: parsed.err, fetched_at, unavailable: true, ...(parsed.extra ?? {}) }, 400, { 'cache-control': 'no-store' });
+  }
+  const a = parsed.ok;
+  const cacheKey = premiumCacheKey(a);
+  const fresh = url.searchParams.get('fresh') === '1';
+  if (!fresh) {
+    const hit = premiumMem.get(cacheKey);
+    if (hit && Date.now() - hit.at < PREMIUM_CACHE_MS) return json(hit.body, 200, { 'cache-control': 'public, max-age=300' });
+  }
+  let failure = 'unavailable';
+  let handled = null;
+  try {
+    const r = await withTimeout(premiumPayload(env, premiumArgsFromUrl(url), { origin: url.origin, generatedAt: fetched_at }), guardBudget(started), 'premium');
+    if (r.ok) {
+      const out = r.value;
+      if (!out.error) {
+        const body = { fetched_at, ...out.premium };
+        premiumMem.set(cacheKey, { at: Date.now(), body });
+        if (premiumMem.size > 64) premiumMem.delete(premiumMem.keys().next().value);
+        await rememberGuardedPayload(env, 'premium', cacheKey, fetched_at, body);
+        return json(body, 200, { 'cache-control': 'public, max-age=300' });
+      }
+      const status = out.status ?? 503;
+      if (status !== 503) {
+        return json({ error: out.error, fetched_at, unavailable: true, ...(out.extra ?? {}) }, status, { 'cache-control': 'no-store' });
+      }
+      handled = out;
+      failure = guardErrorClass(out.error);
+    } else {
+      failure = r.error ?? 'unavailable';
+    }
+  } catch (e) {
+    failure = guardErrorClass(e);
+  }
+  const stale = await guardedStalePayload(env, 'premium', cacheKey, started);
+  if (stale) return json(stale, 200, { 'cache-control': 'no-store' });
+  if (handled) return json({ error: handled.error, fetched_at, unavailable: true, ...(handled.extra ?? {}) }, 503, { 'cache-control': 'no-store' });
+  return json({ ...guardedUnavailableBody({ error: failure, day: null, baseline_day: null }), fetched_at, venue: a.venue }, 200, { 'cache-control': 'no-store' });
+}
+
+async function mcpToolPremiumStreak(args, env, board) {
+  // v52: the same payload GET /api/premium serves, from the same stored snapshots. A bad venue/days/n
+  // or no stored snapshot is an honest tool error, never zeros.
+  const out = await premiumPayload(env, { venue: args?.venue ?? null, days: args?.days ?? null, n: args?.n ?? null }, { origin: BOARD_CANONICAL_ORIGIN, generatedAt: nowIso() });
+  if (out.error) return { err: out.error, extra: { unavailable: true, ...(out.extra ?? {}) } };
+  return { ok: { fetched_at: board.fetched_at, ...out.premium } };
+}
+
 // ── v46: AntSeed CLEARED USDC per seller (GET /api/antseed-cleared, the /venues seller table) ────
 // v46.4 PRIMARY: antseedstats.com/api/v1/sellers (CC BY 4.0, chain-indexed figures) — each seller
 // row carries cleared_usdc_24h / cleared_usdc_7d / cleared_usdc_all_time, settles, requests,
@@ -3332,6 +3430,7 @@ const MCP_RUNNERS = {
   price_history: mcpToolPriceHistory,
   venue_spread: mcpToolVenueSpread,
   cleared_volume: mcpToolClearedVolume,
+  premium_streak: mcpToolPremiumStreak,
 };
 
 /** POST /mcp: one JSON-RPC 2.0 message or a batch. Tools share the same 10-min board cache the
@@ -3854,7 +3953,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/cleared', '/api/antseed-cleared', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/api/premium?venue=&days=&n=', '/premium', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/cleared', '/api/antseed-cleared', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -4427,6 +4526,23 @@ async function routeRequest(request, env, ctx) {
         }
         return html(historyPageHtml({ payload, error, origin: url.origin, fetchedAt: payload?.snapshot?.read_at ?? nowIso() }));
       }
+      // v52: the premium streak page — mobile-first, server-rendered (no script, no fetch): the
+      // one-line summary, the summary numbers, the streak table inside an overflow-x:auto box and
+      // the method note, from the stored day snapshots only. ?venue= venice|openrouter|deepinfra|
+      // surplus (default venice), ?days= (default 14, clamped 2..90), ?n= (default 50, max 200).
+      if (p === '/premium' || p === '/premium/') {
+        const parsed = parsePremiumArgs(premiumArgsFromUrl(url));
+        let payload = null;
+        let error = null;
+        if (parsed.err) {
+          error = { error: parsed.err, status: 400, extra: parsed.extra ?? null };
+        } else {
+          const out = await premiumPayload(env, premiumArgsFromUrl(url), { origin: url.origin, generatedAt: nowIso() });
+          if (out.error) error = { error: out.error, status: out.status ?? 503, extra: out.extra ?? null };
+          else payload = out.premium;
+        }
+        return html(premiumPageHtml({ payload, error, origin: url.origin, fetchedAt: payload?.generated_at ?? nowIso() }));
+      }
       // v40: the venue spread page — mobile-first, server-rendered (no script, no fetch): the
       // headline, the code-drawn inline SVG chart, the pair table, the top gaps, the AntSeed
       // ask_included pairs and the how-to-read block, from the stored day snapshots only. No stored
@@ -4657,6 +4773,12 @@ async function routeRequest(request, env, ctx) {
       // original read_at). Its board read only supplies the asks, so a board failure cannot fail it.
       if (p === '/api/antseed-cleared' || p === '/api/antseed-cleared/') {
         return await antseedClearedResponse(env, url);
+      }
+      // v52: the premium streak — how many consecutive stored days a posted-list venue has priced
+      // above the cheapest posted list price. Routed AHEAD of the /api/ catch-all: stored snapshots
+      // only (no board read, no upstream fetch, no snapshot write), guarded like /api/finding.
+      if (p === '/api/premium' || p === '/api/premium/') {
+        return await premiumResponse(env, url);
       }
       if (p.startsWith('/api/')) {
         // any request (page or API) is the first request of the UTC day: store today's snapshot once
