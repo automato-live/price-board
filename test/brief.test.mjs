@@ -9,7 +9,8 @@
 import assert from 'node:assert/strict';
 
 import {
-  moveDirection, briefChanges, dailyBrief, briefHeadline, briefText, fmtPrice, snapshotPairs,
+  moveDirection, briefChanges, briefSpotChanges, briefSpotMoves, dailyBrief, briefHeadline, briefText, fmtPrice, snapshotPairs,
+  briefNamedFinding, quietDayBriefLine, BRIEF_QUIET_TEXT_MAX, BRIEF_SPOT_MOVES_NOTE,
   checkTextAgainstBrief, snapshotGaps, briefGaps, moveWord,
   diffCoverage, suppressGaps, coverageLabel, coverageGapReason, coverageHeadline, coverageText,
   coverageGates, gateAggregate, presentBothDays, namedModels, coverageBit,
@@ -115,10 +116,11 @@ await test('moveDirection: equal prices are not a change, and a missing side is 
 
 await test('briefChanges: counts only real moves; equal, missing and one-day-only models are skipped', () => {
   const { changes, skipped } = briefChanges(PREV, CUR);
-  // gemini-4-carbon: venice input 0.45 -> 0.225 (halved), surplus input 0.004 -> 0.002 (halved)
-  // glm-5-3: antseed input 0.25 -> 0.5 (doubled)
+  // v57: posted list prices only. gemini-4-carbon: venice input 0.45 -> 0.225 (halved);
+  // glm-5-3: antseed input 0.25 -> 0.5 (doubled). The fixture's surplus row is the live SPOT ask
+  // (snapshot key x), which is not a posted list price: it is reported apart by briefSpotChanges.
   // same-model: unchanged; old-model: removed; new-model: added; every other source pair is missing
-  assert.equal(changes.length, 3, 'exactly three price moves');
+  assert.equal(changes.length, 2, 'exactly two posted-list price moves');
   const vc = changes.find((c) => c.slug === 'gemini-4-carbon' && c.source === 'venice' && c.field === 'input');
   assert.ok(vc, 'venice carbon input is a change');
   assert.equal(vc.from, 0.45);
@@ -126,8 +128,10 @@ await test('briefChanges: counts only real moves; equal, missing and one-day-onl
   assert.equal(vc.word, 'cut');
   assert.equal(vc.direction, 'halved');
   assert.equal(vc.dir, 'down');
-  const sp = changes.find((c) => c.source === 'surplus');
-  assert.ok(sp && sp.slug === 'gemini-4-carbon' && sp.spot === true, 'a surplus spot move is flagged spot');
+  assert.equal(changes.some((c) => c.source === 'surplus'), false, 'v57: the surplus spot ask is never a posted-list change');
+  const spot = briefSpotChanges(PREV, CUR);
+  assert.equal(spot.changes.length, 1, 'the surplus spot move is reported apart');
+  assert.ok(spot.changes[0].slug === 'gemini-4-carbon' && spot.changes[0].spot === true, 'a surplus spot move is flagged spot');
   const ag = changes.find((c) => c.source === 'antseed' && c.slug === 'glm-5-3');
   assert.equal(ag.word, 'raised');
   assert.equal(ag.direction, 'doubled');
@@ -183,9 +187,10 @@ await test('dailyBrief: counts, by_venue, the biggest move with its old/new pair
   assert.equal(b.unavailable, undefined, 'a comparable pair is a brief, not unavailable');
   assert.equal(b.day, '2026-12-29');
   assert.equal(b.prev_day, '2026-12-28');
-  assert.deepEqual(b.counts, { changes: 3, models: 2, cut: 2, raised: 1, halved: 2, doubled: 1 });
-  assert.deepEqual(b.by_venue, { venice: 1, openrouter: 0, antseed: 1, deepinfra: 0, surplus: 1 });
-  assert.deepEqual(b.compared_sources, ['venice', 'openrouter', 'antseed', 'surplus'], 'only the sources stored on both days (no deepinfra in this fixture)');
+  assert.deepEqual(b.counts, { changes: 2, models: 2, cut: 1, raised: 1, halved: 1, doubled: 1 }, 'v57: posted-list changes only (the surplus spot move is not counted)');
+  assert.deepEqual(b.by_venue, { venice: 1, openrouter: 0, antseed: 1, deepinfra: 0, surplus: 0 });
+  assert.deepEqual({ changes: b.spot_moves.changes, models: b.spot_moves.models, note: b.spot_moves.note }, { changes: 1, models: 1, note: BRIEF_SPOT_MOVES_NOTE }, 'the spot move is reported apart in spot_moves');
+  assert.deepEqual(b.compared_sources, ['venice', 'openrouter', 'antseed'], 'only the posted-list sources stored on both days (no deepinfra, and the fixture surplus row is a spot ask, not a posted list price)');
   assert.equal(b.diff_checked, true, 'the direction words were derived from the pairs carried here');
   // the biggest move is the largest |USD per 1M| change: antseed glm 0.25 -> 0.50 (+0.25)
   assert.ok(b.biggest, 'a biggest move');
@@ -199,7 +204,7 @@ await test('dailyBrief: counts, by_venue, the biggest move with its old/new pair
   assert.equal(b.biggest.doubled, true);
   assert.equal(b.biggest.halved, false);
   // every direction word is backed by an old -> new pair in directions_from, and the pair agrees
-  assert.equal(b.directions_from.length, 3);
+  assert.equal(b.directions_from.length, 2);
   for (const d of b.directions_from) {
     const redo = moveDirection(d.from, d.to);
     assert.equal(d.word, redo.word, `${d.slug} ${d.source} ${d.field} word matches its pair`);
@@ -242,7 +247,7 @@ await test('dailyBrief text: at most 250 characters, carries the board link, and
   assert.equal(b.text_chars, b.text.length);
   assert.ok(b.text.includes(BRIEF_BOARD_URL), 'carries the board link');
   assert.ok(b.text.includes('https://app-runway.automato.workers.dev'));
-  assert.ok(b.text.includes('3 price changes across 2 models'), 'the counts are the diff counts');
+  assert.ok(b.text.includes('2 price changes across 2 models'), 'the counts are the diff counts');
   assert.ok(b.text.includes('0.25') && b.text.includes('0.50'), 'the biggest move old and new price are in the text');
   assert.ok(b.text.includes('doubled') || b.text.includes('raised'));
   assert.equal(/\bcut\b|\bhalved\b/.test(b.text), false, 'the biggest move rose, so the text never says cut');
@@ -269,7 +274,7 @@ await test('dailyBrief text: at most 250 characters, carries the board link, and
 await test('dailyBrief: top_movers lists the day biggest moves, each with the old -> new pair its word came from', () => {
   const b = dailyBrief({ cur: CUR, prev: PREV });
   assert.equal(b.top_movers_n, b.top_movers.length);
-  assert.equal(b.top_movers.length, 3, 'all three moves, under the cap of five');
+  assert.equal(b.top_movers.length, 2, 'both posted-list moves, under the cap of five');
   assert.ok(b.top_movers.length <= BRIEF_TOP_MOVERS);
   // biggest |USD per 1M| first, and the top one is the same move as `biggest`
   assert.deepEqual(b.top_movers[0], b.biggest);
@@ -297,8 +302,9 @@ await test('dailyBrief: top_movers lists the day biggest moves, each with the ol
 
 await test('snapshotGaps: a gap needs two priced sources stored; a free offer, a free row and a missing source never make one', () => {
   // gemini: three sources stored -> a gap; glm: three stored -> a gap; one-source model -> no gap
+  // (v57: the surplus entry is the POSTED list price, snapshot key p — a spot ask (x) is not a price)
   const snap = { day: '2026-12-29', rows: [
-    { k: 'g', s: 'gemini-4-carbon', v: [0.225, 25], o: [4, 20], a: null, x: [0.002, 0.02], f: 0 },
+    { k: 'g', s: 'gemini-4-carbon', v: [0.225, 25], o: [4, 20], a: null, p: [0.002, 0.02], f: 0 },
     { k: 'l', s: 'glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.5, 0.6], x: null, f: 0 },
     { k: 'one', s: 'one-source', v: [1, 2], o: null, a: null, x: null, f: 0 },
     { k: 'free', s: 'free-row', v: [0, 0], o: [0, 0], a: null, x: null, f: 1 },
@@ -332,11 +338,11 @@ await test('snapshotGaps: a gap needs two priced sources stored; a free offer, a
 
 await test('briefGaps: the day gap count against the previous stored day, with a delta and never a fake 0', () => {
   const cur = { day: '2026-12-29', rows: [
-    { k: 'g', s: 'gemini-4-carbon', v: [0.225, 25], o: [4, 20], a: null, x: [0.002, 0.02], f: 0 },
+    { k: 'g', s: 'gemini-4-carbon', v: [0.225, 25], o: [4, 20], a: null, p: [0.002, 0.02], f: 0 },
     { k: 'l', s: 'glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.5, 0.6], x: null, f: 0 },
   ] };
   const prev = { day: '2026-12-28', rows: [
-    { k: 'g', s: 'gemini-4-carbon', v: [0.45, 25], o: [4, 20], a: null, x: [0.004, 0.02], f: 0 },
+    { k: 'g', s: 'gemini-4-carbon', v: [0.45, 25], o: [4, 20], a: null, p: [0.004, 0.02], f: 0 },
     { k: 'l', s: 'glm-5-3', v: [1.75, 5.5], o: [1.75, 5.5], a: [0.25, 0.6], x: null, f: 0 },
   ] };
   const g = briefGaps(cur, prev);
@@ -611,12 +617,17 @@ await test('worker: GET /api/daily-brief computes the brief from the two latest 
   assert.equal(body.cached, false);
   assert.equal(body.cache_seconds, BRIEF_CACHE_SECONDS);
   assert.equal(BRIEF_CACHE_SECONDS, 300);
-  // the stored pair halved gemini-4-carbon venice input 0.45 -> 0.225 and moved the surplus spot ask 0.004 -> 0.002
+  // the stored pair halved gemini-4-carbon venice input 0.45 -> 0.225 (a posted list price) and moved
+  // the surplus SPOT ask 0.004 -> 0.002 (v57: reported apart in spot_moves, never counted here)
   assert.equal(body.diff_checked, true);
-  assert.ok(body.counts.changes >= 2, `at least the two stored moves (${body.counts.changes})`);
-  assert.equal(body.counts.cut >= 2, true, 'both stored moves are cuts');
-  assert.equal(body.counts.halved >= 2, true, 'both are halved');
+  assert.equal(body.counts.changes, 1, 'one posted-list move: the venice input');
+  assert.equal(body.counts.cut, 1, 'the stored posted-list move is a cut');
+  assert.equal(body.counts.halved, 1, 'and a halving');
   assert.equal(body.counts.raised, 0, 'nothing rose in the stored pair');
+  assert.equal(body.spot_moves.changes, 1, 'the surplus spot move is reported apart');
+  assert.equal(body.spot_moves.biggest.spot, true, 'the spot move carries spot: true in spot_moves');
+  assert.equal(body.spot_moves.biggest.source, 'surplus');
+  assert.equal(body.spot_moves.note, BRIEF_SPOT_MOVES_NOTE, 'spot_moves says what a spot price is');
   assert.ok(body.biggest, 'a biggest move');
   assert.equal(body.biggest.slug, 'gemini-4-carbon');
   assert.equal(body.biggest.from, 0.45);
@@ -633,13 +644,15 @@ await test('worker: GET /api/daily-brief computes the brief from the two latest 
     assert.equal(d.word, redo.word);
     assert.equal(d.direction, redo.direction);
   }
-  assert.ok(body.by_venue.venice >= 1 && body.by_venue.surplus >= 1);
+  assert.equal(body.by_venue.venice, 1, 'the venice posted-list move');
+  assert.equal(body.by_venue.surplus, 0, 'v57: the surplus spot ask is never counted in by_venue');
+  assert.equal(body.top_movers.some((m) => m.spot === true), false, 'no spot move in top_movers');
   assert.equal(body.board_url, BRIEF_BOARD_URL);
   // the route reads the stored snapshots and nothing else: it did not snapshot today and did not
   // fetch a price list, so the two seeded days are the only inputs
   assert.deepEqual(body.snapshot_days, [dbyday, yday], 'only the two stored days, no live read and no write');
   assert.equal(db.rows.size, 2, 'the brief route wrote no snapshot of its own');
-  assert.equal(body.counts.changes, 2, 'exactly the two stored moves: venice input and the surplus spot input');
+  assert.equal(body.counts.changes, 1, 'exactly one posted-list move: the venice input');
 });
 
 await test('worker: /api/daily-brief is 5-minute cached, ?fresh=1 bypasses it, and a new stored day is never served the old brief', async () => {
@@ -1396,12 +1409,16 @@ await test('v21 spot_note: the brief defines spot next to the gap/blend note, an
   assert.equal(b.gaps.spot_note, SPOT_NOTE, 'and gaps.spot_note sits beside gaps.note (the blend/gap rule)');
   assert.ok(/a gap = blended/.test(b.gaps.note), 'the gap note is still the blend/gap rule');
   assert.notEqual(b.gaps.note, b.gaps.spot_note, 'the two notes are distinct');
-  // CUR/PREV move the surplus spot ask 0.004 -> 0.002: that move is flagged spot, and the note explains it
-  const spotMoves = b.top_movers.filter((m) => m.spot === true);
-  assert.ok(spotMoves.length >= 1, 'the fixture has a spot top mover');
-  for (const m of spotMoves) assert.equal(m.source, 'surplus', 'only a surplus move is flagged spot');
-  const nonSpot = b.top_movers.filter((m) => m.spot !== true);
-  for (const m of nonSpot) assert.notEqual(m.source, 'surplus', 'a surplus move is always flagged spot');
+  // v57: CUR/PREV move the surplus SPOT ask 0.004 -> 0.002. A spot ask is not a posted list price, so
+  // it is never a brief change: it is reported apart in spot_moves (flagged spot: true) and the note
+  // explains it, while top_movers carries posted-list moves only.
+  const spotInTop = b.top_movers.filter((m) => m.spot === true);
+  assert.equal(spotInTop.length, 0, 'v57: no spot mover in top_movers');
+  assert.equal(b.spot_moves.changes, 1, 'the fixture has one spot move, reported apart');
+  assert.equal(b.spot_moves.biggest.spot, true, 'the spot move is flagged spot in spot_moves');
+  assert.equal(b.spot_moves.biggest.source, 'surplus', 'only a surplus move is flagged spot');
+  assert.equal(b.spot_moves.note, BRIEF_SPOT_MOVES_NOTE, 'spot_moves says what a spot price is');
+  for (const m of b.top_movers) assert.notEqual(m.source, 'surplus', 'a spot ask is never a posted-list move');
   // a day with no surplus move at all still carries the definition (the note is not conditional)
   const noSpot = dailyBrief({
     cur: { day: '2026-12-29', rows: [{ k: 'x', s: 'x', v: [2, 4], o: null, a: null, x: null }] },
@@ -1422,9 +1439,10 @@ await test('v21 spot_note: /api/daily-brief, /api/changes, /api/movers and the M
   assert.equal(brief.res.status, 200);
   assert.equal(brief.body.spot_note, SPOT_NOTE, '/api/daily-brief carries spot_note');
   assert.equal(brief.body.gaps.spot_note, SPOT_NOTE, 'next to the blend/gap note inside gaps');
-  // the seeded pair moves the surplus spot ask 0.004 -> 0.002 as well as the venice input: the
-  // spot move is in top_movers and flagged spot; the venice move is not flagged
-  assert.ok(brief.body.top_movers.some((m) => m.spot === true && m.source === 'surplus'));
+  // the seeded pair moves the surplus spot ask 0.004 -> 0.002 as well as the venice input: v57 keeps
+  // the spot move apart in spot_moves (flagged spot), so top_movers carries the venice move only
+  assert.equal(brief.body.top_movers.some((m) => m.spot === true), false, 'no spot move in top_movers');
+  assert.ok(brief.body.spot_moves.biggest && brief.body.spot_moves.biggest.spot === true && brief.body.spot_moves.biggest.source === 'surplus', 'the spot move is in spot_moves, flagged spot');
   const veniceMove = brief.body.top_movers.find((m) => m.source === 'venice');
   assert.ok(veniceMove && veniceMove.spot === undefined, 'a non-spot mover carries no spot flag');
   // /api/changes: the same sentence on the response
@@ -1519,11 +1537,15 @@ await test('v21 spot_note: the brief card, the /changes page and the landing pag
   const env = { DB: db };
   // ── the card: a day whose biggest move IS a spot ask draws the definition under the move ──
   // (the seeded pair's biggest move is venice; this fixture halves the surplus spot ask only)
-  const spotBrief = dailyBrief({
+  // v57: a brief no longer counts a spot ask as a move, so the card's spot branch is exercised with
+  // the spot move the brief reports apart (spot_moves.biggest, flagged spot: true) drawn as the day's
+  // biggest — the same numbers, never invented.
+  const spotBase = dailyBrief({
     cur: { day: '2026-12-29', rows: [{ k: 'g', s: 'gemini-4-carbon', v: [1, 2], o: [4, 20], a: null, x: [0.002, 0.02], f: 0 }] },
     prev: { day: '2026-12-28', rows: [{ k: 'g', s: 'gemini-4-carbon', v: [1, 2], o: [4, 20], a: null, x: [0.004, 0.02], f: 0 }] },
   });
-  assert.equal(spotBrief.biggest.spot, true, 'fixture: the biggest move is a spot ask');
+  const spotBrief = { ...spotBase, biggest: spotBase.spot_moves.biggest, top_movers: [spotBase.spot_moves.biggest], counts: { ...spotBase.counts, changes: 1, cut: 1, halved: 1, models: 1 } };
+  assert.equal(spotBrief.biggest.spot, true, 'fixture: the biggest move is the spot ask the brief reports apart');
   const at = '2026-12-29T06:00:00Z';
   const list = cardDrawList('brief', { fetched_at: at, brief: spotBrief }, { at });
   const texts = list.items.filter((i) => i.t === 'text').map((i) => i.text);
@@ -1562,9 +1584,10 @@ await test('v21 spot_note: the brief card, the /changes page and the landing pag
     ...Array.from({ length: extra }, (_, i) => ({ k: 'old' + i, s: 'old-' + i, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
     ...Array.from({ length: fresh }, (_, i) => ({ k: 'new' + i, s: 'new-' + i, v: [1, 2], o: [1, 2], a: null, x: null, f: 0 })),
   ];
-  const lowSpot = dailyBrief({ cur: { day: '2026-12-29', rows: mk(85, 0, 15, [0.002, 0.02]) }, prev: { day: '2026-12-28', rows: mk(85, 15, 0, [0.004, 0.02]) } });
+  const lowBase = dailyBrief({ cur: { day: '2026-12-29', rows: mk(85, 0, 15, [0.002, 0.02]) }, prev: { day: '2026-12-28', rows: mk(85, 15, 0, [0.004, 0.02]) } });
+  const lowSpot = { ...lowBase, biggest: lowBase.spot_moves.biggest };
   assert.equal(lowSpot.low_coverage, true);
-  assert.equal(lowSpot.biggest.spot, true, 'fixture: the row-backed move is a spot ask');
+  assert.equal(lowSpot.biggest.spot, true, 'fixture: the row-backed move is the spot ask the brief reports apart');
   const lowText = cardDrawList('brief', { fetched_at: at, brief: lowSpot }, { at }).items.filter((i) => i.t === 'text').map((i) => i.text).join(' ');
   assert.ok(lowText.includes('LOW COVERAGE') && lowText.includes('NO DAY TOTAL'), 'the low-coverage card still draws its own panels');
   assert.ok(lowText.includes('spot = the live Surplus Intelligence best ask'), 'and the spot note under the spot move');
@@ -1597,7 +1620,8 @@ await test('v21 spot_note: the brief card, the /changes page and the landing pag
   const panel = landing.text.slice(landing.text.indexOf('id="brief"'), landing.text.indexOf('id="links"'));
   assert.ok(panel.includes('id="spot-note"'), 'the landing brief panel prints the spot note');
   assert.ok(panel.includes(escNote), 'with the shared sentence (HTML-escaped)');
-  assert.ok(panel.includes('<span class="pill warn">spot</span>'), 'and flags the spot row in the movers table');
+  assert.ok(!panel.includes('<span class="pill warn">spot</span>'), 'v57: the posted-list movers table carries no spot row');
+  assert.ok(/Surplus spot move/.test(panel) && panel.includes('not counted in the brief'), 'the panel reports the spot move apart and says it is not counted');
   // the page that has no spot move does not print the note
   const landingNoSpot = await call(w2, { DB: db2 }, '/?fresh=1');
   assert.equal(landingNoSpot.res.status, 200);

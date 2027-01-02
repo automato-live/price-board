@@ -546,6 +546,13 @@ function cardBrief(s, at, over = null) {
   }
   // right panel: the single biggest move, with the old -> new pair its word came from
   const big = b.biggest ?? null;
+  // v57: on a quiet day the right panel names the gap pick instead (the brief's quiet_day.used is true
+  // only when no posted-list price moved and /api/finding picked its quiet-day gap)
+  const nfq = b.named_finding ?? null;
+  const quietGap = (!big && b.quiet_day && b.quiet_day.used === true && nfq && nfq.pick_kind === 'quiet_day_spread'
+    && Array.isArray(nfq.venues) && nfq.venues.filter((v) => v && v.listed !== false && isN(v.input_usd) && isN(v.output_usd)).length >= 2)
+    ? { ...nfq, venues: nfq.venues.filter((v) => v && v.listed !== false && isN(v.input_usd) && isN(v.output_usd)) }
+    : null;
   const bigSpot = big && big.spot === true;
   const bigNote = bigSpot ? spotNoteLines(490) : [];
   body.push(PANEL(612, 196, 532, bigSpot ? 324 : 300));
@@ -572,6 +579,21 @@ function cardBrief(s, at, over = null) {
       body.push(T(640, 420, diffLine, 21, { weight: 600, color: C.txt, maxW: 476 }));
       body.push(T(640, 456, `"${word}" is read from this pair`, 17, { color: C.dim2, maxW: 476 }));
     }
+  } else if (quietGap) {
+    // v57: a quiet day (no posted-list price moved) draws the named gap /api/finding picked, with the
+    // same posted-list venue prices the brief headline names — never a spot ask, never a seller ask
+    const sorted = quietGap.venues.slice().sort((x, y) => Number(x.input_usd) - Number(y.input_usd));
+    const cheap = sorted[0];
+    const next = sorted.find((v) => Number(v.input_usd) > Number(cheap.input_usd)) ?? sorted[1];
+    const vlab = (v) => (v.venue === 'surplus' ? 'Surplus list' : String(v.label ?? v.venue ?? '—'));
+    body.push(
+      T(640, 234, 'WIDEST GAP', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),
+      T(640, 276, String(quietGap.pick?.slug ?? quietGap.model?.slug ?? '—'), 26, { weight: 600, color: C.txt, maxW: 476 }),
+      T(640, 310, `${vlab(cheap)} ${price(cheap.input_usd)} / ${price(cheap.output_usd)}`, 21, { weight: 600, color: C.accent, maxW: 476 }),
+      T(640, 346, `vs ${vlab(next)} ${price(next.input_usd)} / ${price(next.output_usd)}`, 19, { color: C.dim, maxW: 476 }),
+      T(640, 386, 'no posted-list price moved today', 17, { color: C.dim2, maxW: 490 }),
+      T(640, 412, `posted list prices only - gap ${isN(quietGap.gap_pct) ? pct1(quietGap.gap_pct) : 'n/a'}`, 15, { color: C.dim2, maxW: 490 }),
+    );
   } else {
     body.push(
       T(640, 234, 'BIGGEST MOVE', 17, { color: C.dim, spacing: 1.2, maxW: 476 }),

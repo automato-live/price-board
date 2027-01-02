@@ -19,6 +19,24 @@
 //
 // Pure functions only: no network, no D1, no env. The worker passes in the two snapshots.
 //
+// v57: POSTED-LIST-ONLY, aligned with /api/finding (worker/finding.js). The Surplus venue is its
+// POSTED list price (snapshot key p = surplus.lowest, falling back to surplus.reference) — the same
+// pair the leaderboard, /api/index and /api/finding use. The Surplus LIVE SPOT best-ask row
+// (snapshot key x, the row the brief used to compare as `surplus` and flagged spot:true) is NOT a
+// posted list price, so it is excluded from changes, by_venue, dominant, biggest, top_movers,
+// headline and text; it is reported apart in `spot_moves` {changes, models, biggest, note}. A day
+// with no posted-list move has biggest: null and top_movers: [].
+// The brief also carries `named_finding`: the SAME pick /api/finding computes from the same two
+// stored snapshots (dailyFinding() is passed in — never reimplemented here): pick_kind, pick_reason,
+// pick/model name+slug, change or null, venues with input_usd/output_usd/listed,
+// cheapest_posted_list, gap_pct (the quiet-day spread), rows_compared, card_url, model_page_url.
+// On a quiet day (no posted-list price moved AND the finding is the quiet-day gap pick) the headline
+// and text are the named gap sentence with the pick's posted-list venue prices, under 230 chars:
+//   "No posted-list price moved today. Widest gap: Kimi K3 — Surplus list from $1.50 / $7.50 per
+//    1M in/out, Venice $3.75 / $18.75, OpenRouter $0.192 / $15.90."
+// The gap's venues come from the finding's quiet-day block, which is posted-list venues only
+// (Venice, OpenRouter, DeepInfra, Surplus posted list), so a spot ask is never called a list price.
+//
 // v16: coverage alarm (promised to gohort), TWO GATES IN SERIES. The diff compares only the models
 // matched on both days, so a partial fetch can silently shrink it. Gate 1 (per-row presence, always
 // on): a model may be NAMED only when its row is present in both stored days — briefChanges compares
@@ -64,6 +82,10 @@ export const BRIEF_DEFINITIONS = {
   nameable_models: 'how many models are present in both stored days, the only ones that may be named',
   directions_from: 'the old -> new pairs the direction words in headline and text were read from',
   diff_checked: 'true: every direction word and every $ price in the text was checked against the stored diff (checkTextAgainstBrief)',
+  // v57: posted-list-only brief, the spot moves reported apart, and the named finding
+  spot_moves: 'v57: the Surplus live spot best-ask moves between the two stored days, kept apart from the posted-list brief: {changes, models, biggest, note, excluded_from}. spot is the live best ask, not a posted list price, so a spot move is never counted in changes, by_venue, dominant, biggest, top_movers, headline or text',
+  named_finding: 'v57: the same pick /api/finding computes from the same two stored snapshots (worker/finding.js dailyFinding, never reimplemented): pick_kind, pick_reason, pick {name, slug}, change or null, venues with input_usd/output_usd/listed, cheapest_posted_list, gap_pct (the quiet-day spread in %, null on a change pick), rows_compared, card_url, model_page_url',
+  quiet_day: 'v57: whether the quiet-day named-gap sentence built this brief\'s headline and text (used: true) and why, or why not (reason); on a quiet day (no posted-list price moved between the two stored days and /api/finding picked its quiet-day gap) the headline names the gap pick and its posted-list venue prices',
 };
 
 const numOrNull = (v) => {
@@ -117,7 +139,13 @@ export function moveDirection(from, to) {
   return { direction: doubled ? 'doubled' : 'raised', word: 'raised', halved: false, doubled, from: a, to: b, delta, pct };
 }
 
-/** The five price pairs one snapshot row carries, in the same order diffSnapshots compares them. */
+/**
+ * The price pairs one snapshot row carries, in the same order diffSnapshots compares them.
+ * v57: `surplus` is the Surplus POSTED LIST price (snapshot key p: surplus.lowest, falling back to
+ * surplus.reference) — the pair the leaderboard, /api/index and /api/finding use. The Surplus LIVE
+ * SPOT best ask (snapshot key x) is returned apart as `surplus_spot`: it is not a posted list price
+ * and never enters briefChanges, the counts, the headline or the text (see briefSpotChanges).
+ */
 export function snapshotPairs(row) {
   const out = {};
   const pair = (arr) => {
@@ -131,8 +159,25 @@ export function snapshotPairs(row) {
   out.openrouter = pair(row?.o);
   out.antseed = pair(row?.a);
   out.deepinfra = pair(row?.d);
-  out.surplus = pair(row?.x);
+  out.surplus = pair(row?.p); // v57: Surplus posted list price (never the spot ask)
+  out.surplus_spot = pair(row?.x); // v57: Surplus live spot best ask — reported apart, never a list price
   return out;
+}
+
+/** v57: what a row flagged `spot: true` is, in one sentence (the spot_moves.note). */
+export const BRIEF_SPOT_MOVES_NOTE = 'spot is the live best ask, not a posted list price';
+/** v57: the spot_moves block always says what it is excluded from, beside the note. */
+export const BRIEF_SPOT_MOVES_EXCLUDED_FROM = ['changes', 'by_venue', 'dominant', 'biggest', 'top_movers', 'headline', 'text'];
+
+/** v57: the order every move list is sorted in — biggest |USD per 1M| first, ties by |%|, then
+ *  slug/source/field (stable, so the same pair always lists the same way). */
+function sortMoves(changes) {
+  changes.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta)
+    || Math.abs(y.pct ?? 0) - Math.abs(x.pct ?? 0)
+    || String(x.slug).localeCompare(String(y.slug))
+    || String(x.source).localeCompare(String(y.source))
+    || String(x.field).localeCompare(String(y.field)));
+  return changes;
 }
 
 /**
@@ -174,18 +219,76 @@ export function briefChanges(prev, cur) {
           direction: d.direction,
           halved: d.halved,
           doubled: d.doubled,
-          spot: source === 'surplus' ? true : undefined,
         });
       }
     }
   }
   // biggest first: |USD change| per 1M tokens, ties by |%|, then slug/source/field (stable order)
-  changes.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta)
-    || Math.abs(y.pct ?? 0) - Math.abs(x.pct ?? 0)
-    || String(x.slug).localeCompare(String(y.slug))
-    || String(x.source).localeCompare(String(y.source))
-    || String(x.field).localeCompare(String(y.field)));
-  return { changes, skipped };
+  return { changes: sortMoves(changes), skipped };
+}
+
+/**
+ * v57: the Surplus LIVE SPOT best-ask moves between the two stored days, kept APART from the brief.
+ * A spot row (snapshot key x) is the live best ask Surplus Intelligence reports for that model —
+ * it varies per offer and is NOT a posted list price, so it never counts as a price change in the
+ * brief. Same both-days rule as briefChanges: only a row present on both stored days, only a source
+ * present on both days, equal prices and a missing side are skipped, never counted. Each entry is
+ * flagged spot: true. Returns { changes, skipped } (changes sorted biggest first).
+ */
+export function briefSpotChanges(prev, cur) {
+  const changes = [];
+  let skipped = 0;
+  if (!prev || !cur) return { changes, skipped };
+  const prevByKey = new Map();
+  for (const r of prev.rows ?? []) if (r && r.k) prevByKey.set(r.k, r);
+  for (const r of cur.rows ?? []) {
+    if (!r || !r.k) continue;
+    const p = prevByKey.get(r.k);
+    if (!p) continue;
+    const before = snapshotPairs(p).surplus_spot;
+    const after = snapshotPairs(r).surplus_spot;
+    if (!before || !after) { skipped++; continue; }
+    for (const field of ['input', 'output']) {
+      const d = moveDirection(before[field], after[field]);
+      if (!d) continue;
+      changes.push({
+        slug: r.s ?? r.k,
+        source: 'surplus',
+        field,
+        from: d.from,
+        to: d.to,
+        delta: d.delta,
+        pct: d.pct,
+        dir: d.to > d.from ? 'up' : 'down',
+        word: d.word,
+        direction: d.direction,
+        halved: d.halved,
+        doubled: d.doubled,
+        spot: true,
+      });
+    }
+  }
+  return { changes: sortMoves(changes), skipped };
+}
+
+/**
+ * v57: the `spot_moves` block of the brief — the Surplus live spot best-ask moves reported apart
+ * from the posted-list counts: { changes, models, biggest, note, excluded_from }. Never part of
+ * `counts`, `by_venue`, `dominant`, `biggest`, `top_movers`, `headline` or `text`. A day with no
+ * spot move is { changes: 0, models: 0, biggest: null } (counts of zero are true zeros here: the
+ * spot pair was compared on both days and did not move).
+ */
+export function briefSpotMoves(prev, cur) {
+  const { changes, skipped } = briefSpotChanges(prev, cur);
+  const biggest = changes.length ? briefMove(changes[0]) : null;
+  return {
+    changes: changes.length,
+    models: new Set(changes.map((c) => c.slug)).size,
+    biggest,
+    note: BRIEF_SPOT_MOVES_NOTE,
+    excluded_from: BRIEF_SPOT_MOVES_EXCLUDED_FROM,
+    skipped,
+  };
 }
 
 // ── v15: the gap count, from the stored snapshot rows only ──
@@ -285,7 +388,7 @@ export function briefGaps(cur, prev) {
  * Returns { unavailable: true, reason } when the two snapshots cannot be compared at all (no earlier
  * day stored, no readable rows): never a brief of zeros.
  */
-export function dailyBrief({ cur = null, prev = null } = {}) {
+export function dailyBrief({ cur = null, prev = null, finding = null, origin = '' } = {}) {
   if (!cur || !cur.day) return { unavailable: true, diff_checked: false, reason: 'no stored snapshot for the latest day' };
   if (!prev || !prev.day) {
     return {
@@ -296,7 +399,15 @@ export function dailyBrief({ cur = null, prev = null } = {}) {
       prev_day: null,
     };
   }
+  // v57: posted-list changes only — briefChanges compares each venue's POSTED list price (Surplus
+  // is its posted list, snapshot key p). The Surplus live spot best ask (key x) is kept apart in
+  // `spotMoves` below and never enters the counts, the dominant venue, the biggest move, the top
+  // movers, the headline or the text.
   const { changes, skipped } = briefChanges(prev, cur);
+  const spotMoves = briefSpotMoves(prev, cur);
+  // v57: the SAME pick /api/finding computes, passed in from worker/finding.js (dailyFinding) —
+  // never recomputed here. null when the caller passed none (or the finding was unavailable).
+  const namedFinding = briefNamedFinding(finding, { base: origin });
   const bySource = {};
   for (const s of BRIEF_SOURCES) bySource[s] = 0;
   for (const c of changes) bySource[c.source] = (bySource[c.source] ?? 0) + 1;
@@ -358,8 +469,30 @@ export function dailyBrief({ cur = null, prev = null } = {}) {
     doubled: summary.doubled,
   }, coverage);
 
-  const headline = lowCoverage ? coverageHeadline(day, coverage, big) : briefHeadline(summary, big);
-  const text = lowCoverage ? coverageText(day, coverage, big) : briefText({ day, summary, big, example });
+  // v57: on a QUIET DAY — no posted-list price moved between the two stored days (changes === 0)
+  // AND /api/finding's pick is its quiet-day gap pick — the headline and the text are the named gap
+  // sentence with the pick's posted-list venue prices (under BRIEF_QUIET_TEXT_MAX characters). A day
+  // that did move keeps the change headline and carries the gap pick in named_finding only, so the
+  // words "no posted-list price moved" are never printed beside a day total above zero.
+  const quiet = !lowCoverage && changes.length === 0 ? quietDayBriefLine(namedFinding) : null;
+  const quietDay = {
+    used: Boolean(quiet),
+    reason: lowCoverage ? 'low_coverage: the coverage alarm gates the headline and text'
+      : changes.length > 0 ? 'posted_list_changes: posted-list prices moved between the two stored days'
+        : namedFinding && namedFinding.pick_kind === 'quiet_day_spread'
+          ? (quiet ? 'named_gap: no posted-list price moved, so the headline names the quiet-day gap pick' : 'named_gap_too_long: the pick has fewer than two priced posted-list venues to name')
+          : namedFinding ? 'no_quiet_day_pick: the finding named no quiet-day gap for this pair'
+            : 'no_named_finding: the caller passed no finding for this pair',
+    headline: quiet ? quiet.headline : null,
+    text: quiet ? quiet.text : null,
+    max_chars: BRIEF_QUIET_TEXT_MAX,
+  };
+  const headline = lowCoverage ? coverageHeadline(day, coverage, big)
+    : quiet ? quiet.headline
+      : briefHeadline(summary, big);
+  const text = lowCoverage ? coverageText(day, coverage, big)
+    : quiet ? quiet.text
+      : briefText({ day, summary, big, example });
   const perVenue = {};
   for (const s of BRIEF_SOURCES) perVenue[s] = bySource[s];
   // the day's top movers: the largest |USD per 1M| moves, each with the old -> new pair its word
@@ -388,10 +521,23 @@ export function dailyBrief({ cur = null, prev = null } = {}) {
     top_movers: topMovers,
     top_movers_n: topMovers.length,
     gaps,
+    // v57: the Surplus live spot best-ask moves, reported APART from the posted-list brief:
+    // { changes, models, biggest, note, excluded_from, skipped }. Never part of counts, by_venue,
+    // dominant, biggest, top_movers, headline or text — spot is the live best ask, not a posted list price.
+    spot_moves: spotMoves,
+    // v57: the SAME pick /api/finding computes from these two stored snapshots (dailyFinding in
+    // worker/finding.js, passed in — never reimplemented here): pick_kind, pick_reason, pick/model
+    // name+slug, change or null, venues with input_usd/output_usd/listed, cheapest_posted_list,
+    // gap_pct (the quiet-day spread, null on a change pick), rows_compared, card_url,
+    // model_page_url. null when the caller passed no finding for this pair.
+    named_finding: namedFinding,
+    // v57: whether the quiet-day named-gap sentence built the headline and text, and why (or why not)
+    quiet_day: quietDay,
     // v21 (#5240, Horizon Pulse): what "spot": true means, right next to the blend/gap rule. A
     // move, a biggest or a top_mover carrying spot: true is the live Surplus Intelligence spot best
     // ask from /api/markets (it varies per offer and is not a posted list price); a row without the
-    // flag is a posted list price from the venue's public price list.
+    // flag is a posted list price from the venue's public price list. v57: the brief itself is
+    // posted-list only, so a spot move appears only in spot_moves.
     spot_note: SPOT_NOTE,
     // v21: the fields in this payload a first-time reader cannot parse, defined once, in plain
     // words (spot included, so a reader who only looks inside `definitions` still finds it)
@@ -399,13 +545,134 @@ export function dailyBrief({ cur = null, prev = null } = {}) {
     // the direction words in `headline` and `text` come from these old -> new pairs (never typed by hand)
     diff_checked: true,
     directions_from: changes.map((c) => ({ slug: c.slug, source: c.source, field: c.field, from: c.from, to: c.to, word: c.word, direction: c.direction })),
-    named_models: namedModels(`${headline} ${text}`, changes.map((c) => c.slug)),
+    // v57: the slugs a quiet-day headline names (the gap pick) are rows present in both stored days too
+    named_models: namedModels(`${headline} ${text}`, [...changes.map((c) => c.slug), ...(namedFinding?.pick?.slug ? [namedFinding.pick.slug] : [])]),
     nameable_models: nameable.length,
     text,
     text_chars: text.length,
     board_url: BRIEF_BOARD_URL,
-    note: `computed only from the two stored snapshots (the latest stored UTC day against the previous stored day); every direction word comes from the old -> new pair beside it; equal prices, a missing source and a model absent on one day are skipped, never counted; ${COVERAGE_RULE}; ${COVERAGE_NAMING_RULE}`,
+    note: `computed only from the two stored snapshots (the latest stored UTC day against the previous stored day); posted list prices only — the Surplus live spot best ask (snapshot key x) is never counted here, it is reported apart in spot_moves; every direction word comes from the old -> new pair beside it; equal prices, a missing source and a model absent on one day are skipped, never counted; ${COVERAGE_RULE}; ${COVERAGE_NAMING_RULE}`,
   };
+}
+
+// ── v57: the named finding on the brief (the same pick /api/finding computes) ──
+
+/** v57: the brief's `named_finding` block, read straight off the /api/finding payload that
+ *  worker/finding.js computed for the SAME two stored snapshots (dailyFinding) — never a second
+ *  computation. Returns null when no finding was passed (or it was an error payload).
+ *  Fields: day, baseline_day, read_at, pick_kind, pick_reason, pick {name, slug}, model
+ *  {name, slug, model_page_url, card_url}, change (or null), venues [{venue, label, input_usd,
+ *  output_usd, listed, posted_list, kind, stale?}], cheapest_posted_list, gap_pct (the quiet-day
+ *  spread in %, null on a change pick), rows_compared, card_url (the finding card),
+ *  model_page_url, pick_venue_stale, pick_stale, quiet_day, reasons. */
+export function briefNamedFinding(finding, { base = '' } = {}) {
+  if (!finding || typeof finding !== 'object' || finding.error) return null;
+  const pickKind = finding.pick_kind ?? null;
+  const m = finding.model ?? finding.pick ?? null;
+  const quiet = pickKind === 'quiet_day_spread';
+  const b = String(base ?? '').replace(/\/+$/, '');
+  const model = m
+    ? {
+      name: m.name ?? null,
+      slug: m.slug ?? null,
+      model_page_url: m.model_page_url ?? (m.slug ? `${b}/m/${encodeURIComponent(m.slug)}` : null),
+      card_url: m.card_url ?? (m.slug ? `${b}/card/model/${encodeURIComponent(m.slug)}.png` : null),
+    }
+    : null;
+  const venues = (Array.isArray(finding.venues) ? finding.venues : []).map((v) => ({
+    venue: v?.venue ?? null,
+    label: v?.label ?? null,
+    input_usd: v?.input_usd ?? null,
+    output_usd: v?.output_usd ?? null,
+    listed: v?.listed === true,
+    ...(v?.posted_list !== undefined ? { posted_list: v.posted_list === true } : {}),
+    ...(v?.kind ? { kind: v.kind } : {}),
+    ...(v?.stale === true ? { stale: true } : {}),
+  }));
+  const cpl = finding.cheapest_posted_list ?? null;
+  return {
+    day: finding.day ?? null,
+    baseline_day: finding.baseline_day ?? null,
+    read_at: finding.read_at ?? null,
+    pick_kind: pickKind,
+    pick_reason: finding.pick_reason ?? null,
+    pick: model ? { name: model.name, slug: model.slug } : null,
+    model,
+    change: finding.change ?? null,
+    venues,
+    cheapest_posted_list: cpl,
+    gap_pct: quiet ? (finding.spread_pct ?? null) : null,
+    rows_compared: finding.rows_compared ?? null,
+    card_url: finding.card_url ?? (b ? `${b}/card/finding.png` : null),
+    model_page_url: model?.model_page_url ?? null,
+    pick_venue_stale: finding.pick_venue_stale === true,
+    pick_stale: finding.pick_stale ?? null,
+    quiet_day: quiet ? (finding.quiet_day ?? null) : null,
+    reasons: Array.isArray(finding.reasons) ? finding.reasons : [],
+    note: 'the same pick /api/finding computes from the same two stored snapshots (worker/finding.js dailyFinding): pick_kind, pick_reason, pick, change, venues, cheapest_posted_list, gap_pct (the quiet-day spread, null on a change pick), rows_compared, card_url (the finding card), model_page_url. Posted-list venues only: AntSeed is one seller\'s ask and the Surplus live spot ask is never used',
+  };
+}
+
+/** v57: the longest the quiet-day headline and text may be. */
+export const BRIEF_QUIET_TEXT_MAX = 230;
+
+/** "Surplus list from" for the Surplus posted list (surplus.lowest, the cheapest provider behind it);
+ *  the plain venue name for the rest. */
+function quietVenueText(v) {
+  if (v?.venue === 'surplus') return 'Surplus list from';
+  return v?.label ?? VENUE_LABEL[v?.venue] ?? v?.venue ?? null;
+}
+
+/**
+ * v57: the quiet-day named gap sentence, built from the brief's named_finding (the quiet-day spread
+ * pick /api/finding computed). Its venues are the finding's both-day POSTED-LIST venues (Venice,
+ * OpenRouter, DeepInfra, Surplus posted list) — never the Surplus spot ask and never AntSeed's
+ * seller ask — so a spot price is never called a posted list price. Venues are listed cheapest
+ * input first and as many as fit under BRIEF_QUIET_TEXT_MAX characters are named (at least the
+ * cheapest two, which are the gap itself). Returns { headline, text, venues_named, chars } or null
+ * when the finding is not a quiet-day pick or names fewer than two priced posted-list venues.
+ *   headline: "No posted-list price moved today. Widest gap: Kimi K3 — Surplus list from $1.50 /
+ *              $7.50 per 1M in/out, Venice $3.75 / $18.75, OpenRouter $0.192 / $15.90."
+ *   text:     the headline plus the board link when it still fits under the limit.
+ */
+export function quietDayBriefLine(namedFinding, { link = BRIEF_BOARD_URL } = {}) {
+  const nf = namedFinding;
+  if (!nf || nf.pick_kind !== 'quiet_day_spread') return null;
+  const name = nf.pick?.name ?? nf.model?.name ?? nf.pick?.slug ?? nf.model?.slug ?? null;
+  if (!name) return null;
+  const priced = (nf.venues ?? []).filter((v) => v && v.listed !== false
+    && numOrNull(v.input_usd) !== null && numOrNull(v.output_usd) !== null);
+  if (priced.length < 2) return null;
+  const sorted = priced.slice().sort((a, b) => numOrNull(a.input_usd) - numOrNull(b.input_usd)
+    || String(a.venue).localeCompare(String(b.venue)));
+  const bit = (v) => `${quietVenueText(v)} $${fmtPrice(v.input_usd)} / $${fmtPrice(v.output_usd)}`;
+  const lead = 'No posted-list price moved today.';
+  const head = `Widest gap: ${name} — `;
+  const build = (k) => {
+    const bits = sorted.slice(0, k).map(bit);
+    return `${lead} ${head}${bits[0]} per 1M in/out${bits.length > 1 ? `, ${bits.slice(1).join(', ')}` : ''}.`;
+  };
+  let headline = null;
+  let named = 0;
+  // prefer the longest venue list whose sentence AND the board link still fit under the limit, so
+  // the ready-to-post text carries the link; failing that, the longest sentence that fits alone.
+  for (let k = sorted.length; k >= 2 && !headline; k--) {
+    const s = build(k);
+    if (s.length <= BRIEF_QUIET_TEXT_MAX && (!link || (s + ' ' + link).length <= BRIEF_QUIET_TEXT_MAX)) { headline = s; named = k; }
+  }
+  for (let k = sorted.length; k >= 2 && !headline; k--) {
+    const s = build(k);
+    if (s.length <= BRIEF_QUIET_TEXT_MAX) { headline = s; named = k; }
+  }
+  if (!headline) {
+    // the model name itself is long: the shortest true form, the gap's two sides by input price
+    const short = `${lead} Widest gap: ${name} — ${quietVenueText(sorted[0])} $${fmtPrice(sorted[0].input_usd)} in vs ${quietVenueText(sorted[1])} $${fmtPrice(sorted[1].input_usd)} in.`;
+    if (short.length <= BRIEF_QUIET_TEXT_MAX) { headline = short; named = 2; }
+  }
+  if (!headline) return null;
+  const withLink = link ? `${headline} ${link}` : headline;
+  const text = withLink.length <= BRIEF_QUIET_TEXT_MAX ? withLink : headline;
+  return { headline, text, venues_named: named, chars: headline.length, text_chars: text.length, max_chars: BRIEF_QUIET_TEXT_MAX };
 }
 
 /** Which of a day's changed model slugs a piece of text names (longest first, so a slug that is a
@@ -726,6 +993,16 @@ export function checkTextAgainstBrief(brief, text) {
   // every price printed must be one the brief carries as an old or new price
   const prices = new Set();
   for (const d of brief.directions_from ?? []) { prices.add(fmtPrice(d.from)); prices.add(fmtPrice(d.to)); }
+  // v57: on a quiet day the headline and text print the named_finding's posted-list venue prices
+  // (the quiet-day gap pick): those are the prices the finding carries, so they are allowed here
+  // — and only those: a spot ask is never in the finding's quiet-day venues.
+  const nf = brief.named_finding ?? null;
+  if (nf && nf.pick_kind === 'quiet_day_spread') {
+    for (const v of nf.venues ?? []) {
+      if (v && v.listed !== false) { prices.add(fmtPrice(v.input_usd)); prices.add(fmtPrice(v.output_usd)); }
+    }
+    if (nf.cheapest_posted_list) { prices.add(fmtPrice(nf.cheapest_posted_list.input_usd)); prices.add(fmtPrice(nf.cheapest_posted_list.output_usd)); }
+  }
   for (const m of s.matchAll(/\$?(\d+(?:\.\d+)?)/g)) {
     const p = m[1];
     if (Number(p) < 0.0001) continue; // a count, not a price

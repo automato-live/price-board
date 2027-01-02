@@ -2105,7 +2105,16 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
       },
     };
   }
-  const computed = dailyBrief({ cur: pair.cur, prev: pair.prev });
+  // v57: the finding is computed ONCE from the same two stored snapshots and handed to the brief,
+  // so /api/daily-brief's named_finding (and its quiet-day headline) is the SAME pick /api/finding
+  // computes — never a second implementation. The same payload also supplies the v49 pick_stale
+  // caption suffix below.
+  const base0 = String(origin ?? '').replace(/\/+$/, '') || BRIEF_BOARD_URL;
+  let briefFinding = null;
+  try {
+    briefFinding = dailyFinding([pair.prev, pair.cur].filter(Boolean), { origin: base0 });
+  } catch { briefFinding = null; }
+  const computed = dailyBrief({ cur: pair.cur, prev: pair.prev, finding: briefFinding, origin: base0 });
   if (computed.unavailable) {
     return {
       status: 503,
@@ -2125,10 +2134,10 @@ async function briefFor(env, { fresh = false, origin = null } = {}) {
   // v49: the auto-post caption must say when the pick's cheapest venue price is carried from an
   // older read. The finding is computed from the same two stored snapshots; with a fresh pick
   // venue (or no pick) the caption text is unchanged.
+  // v57: the same finding payload computed once above (briefFinding) — never computed twice
   let pickStale = null;
   try {
-    const finding = dailyFinding([pair.prev, pair.cur].filter(Boolean), { origin: base });
-    if (finding && finding.pick_venue_stale === true && finding.pick_stale) pickStale = finding.pick_stale;
+    if (briefFinding && briefFinding.pick_venue_stale === true && briefFinding.pick_stale) pickStale = briefFinding.pick_stale;
   } catch { pickStale = null; }
   const captionText = pickStale
     ? `${computed.text} (Venue price as of ${pickStale.read_date ?? 'an earlier read'})`

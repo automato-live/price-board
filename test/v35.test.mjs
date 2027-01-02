@@ -642,9 +642,9 @@ await test('worker: MCP lists cost_to_run (9 tools) and tools/call cost_to_run a
 });
 
 await test('docs wiring: /api-docs, /llms.txt, /mcp and the finding / leaderboard pages name /api/cost, /cost, /card/cost and cost_to_run; the version is 35', async () => {
-  assert.equal(PKG.version, '56.0.0');
-  assert.equal(BOARD_VERSION, '56.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
+  assert.equal(PKG.version, '57.0.0');
+  assert.equal(BOARD_VERSION, '57.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '57.0.0');
   assert.ok(JSON.stringify(mcpServerCard(ORIGIN)).includes('cost_to_run'), 'the /.well-known/mcp.json server card lists cost_to_run');
   const docs = await get('/api-docs', {}, env);
   assert.equal(docs.status, 200);
