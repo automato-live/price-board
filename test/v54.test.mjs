@@ -21,7 +21,7 @@
 //      with valid_entries and no upstream call, with a non-JSON body answers 400 bad_request;
 //      GET /api/registry/status lists every entry with its manifest and last_publish (name,
 //      version, published_at, ok); never the private key or the token;
-//   6. docs wiring: version 59.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
+//   6. docs wiring: version 60.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
 //      card / registry/server.json; llms.txt, /api-docs and the /mcp page name both entries and
 //      the entry body; npm test runs this file.
 //
@@ -171,10 +171,10 @@ await test('entries: "price-board" (existing) and "inference-prices" (new name c
   assert.equal(REGISTRY_NAMESPACE, 'dev.workers.automato.app-runway');
   assert.equal(REGISTRY_SERVER_NAME, 'dev.workers.automato.app-runway/price-board');
   assert.equal(REGISTRY_INFERENCE_PRICES_NAME, 'dev.workers.automato.app-runway/inference-prices');
-  assert.deepEqual(REGISTRY_ENTRY_NAMES, ['price-board', 'inference-prices']);
+  assert.deepEqual(REGISTRY_ENTRY_NAMES, ['price-board', 'inference-prices', 'venice-prices', 'antseed-prices', 'llm-prices']);
   assert.equal(REGISTRY_DEFAULT_ENTRY, 'price-board');
   assert.equal(REGISTRY_INFERENCE_PRICES_TITLE, 'Inference Prices');
-  assert.equal(REGISTRY_ENTRIES.length, 2);
+  assert.equal(REGISTRY_ENTRIES.length, 5);
   // the second entry's name is what the registry's name search can match: it contains "inference" and "prices"
   assert.ok(REGISTRY_INFERENCE_PRICES_NAME.includes('inference-prices'));
   assert.ok(REGISTRY_INFERENCE_PRICES_NAME.startsWith(REGISTRY_NAMESPACE + '/'));
@@ -201,15 +201,15 @@ await test('entries: "price-board" (existing) and "inference-prices" (new name c
 });
 
 await test('manifest(version, entry): per-entry body, default price-board, unknown entry throws, registryServerJson == registry/server.json', () => {
-  const a = manifest('59.0.0', 'price-board');
-  const b = manifest('59.0.0', 'inference-prices');
+  const a = manifest('60.0.0', 'price-board');
+  const b = manifest('60.0.0', 'inference-prices');
   assert.equal(a.name, REGISTRY_SERVER_NAME);
   assert.equal(a.title, 'Inference Price Board');
   assert.equal(a.description, REGISTRY_DESCRIPTION);
   assert.equal(b.name, REGISTRY_INFERENCE_PRICES_NAME);
   assert.equal(b.title, 'Inference Prices');
   assert.equal(b.description, REGISTRY_INFERENCE_PRICES_DESCRIPTION);
-  assert.equal(b.version, '59.0.0');
+  assert.equal(b.version, '60.0.0');
   assert.equal(b.$schema, REGISTRY_SCHEMA);
   assert.equal(b.websiteUrl, ORIGIN);
   assert.deepEqual(b.repository, { url: 'https://github.com/automato-live/price-board', source: 'github' });
@@ -217,26 +217,26 @@ await test('manifest(version, entry): per-entry body, default price-board, unkno
   assert.equal('entries' in b, false, 'the published body carries no entries list');
   assert.equal('entry' in b, false);
   // default entry
-  assert.deepEqual(manifest('59.0.0'), a);
+  assert.deepEqual(manifest('60.0.0'), a);
   assert.deepEqual(manifest(), manifest(BOARD_VERSION));
   assert.deepEqual(REGISTRY_SERVER_JSON, a);
   // a full registry name is accepted as the entry argument too
-  assert.deepEqual(manifest('59.0.0', REGISTRY_INFERENCE_PRICES_NAME), b);
-  assert.throws(() => manifest('59.0.0', 'nope'), /unknown registry entry/);
+  assert.deepEqual(manifest('60.0.0', REGISTRY_INFERENCE_PRICES_NAME), b);
+  assert.throws(() => manifest('60.0.0', 'nope'), /unknown registry entry/);
   // registryEntries: both, in publish order, each with its manifest
-  const all = registryEntries('59.0.0');
-  assert.deepEqual(all.map((e) => e.entry), ['price-board', 'inference-prices']);
+  const all = registryEntries('60.0.0');
+  assert.deepEqual(all.map((e) => e.entry), REGISTRY_ENTRY_NAMES);
   assert.deepEqual(all[1].manifest, b);
   // registry/server.json carries the entries and the default entry's manifest at the top level
-  assert.deepEqual(SERVER_JSON, registryServerJson('59.0.0'));
+  assert.deepEqual(SERVER_JSON, registryServerJson('60.0.0'));
   assert.deepEqual(SERVER_JSON, registryServerJson());
-  assert.deepEqual(SERVER_JSON.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
+  assert.deepEqual(SERVER_JSON.entries.map((e) => e.entry), REGISTRY_ENTRY_NAMES);
   assert.deepEqual(SERVER_JSON.entries[1], {
     entry: 'inference-prices', name: REGISTRY_INFERENCE_PRICES_NAME, title: 'Inference Prices', description: REGISTRY_INFERENCE_PRICES_DESCRIPTION,
   });
   const { entries, ...top } = SERVER_JSON;
-  assert.deepEqual(top, manifest('59.0.0'), 'the top level is the default entry manifest');
-  assert.equal(SERVER_JSON.version, '59.0.0');
+  assert.deepEqual(top, manifest('60.0.0'), 'the top level is the default entry manifest');
+  assert.equal(SERVER_JSON.version, '60.0.0');
   assert.equal(SERVER_JSON.version, BOARD_VERSION);
 });
 
@@ -244,7 +244,7 @@ await test('manifest(version, entry): per-entry body, default price-board, unkno
 await test('normalizeEntryArg: nothing / "" / "all" / "*" -> every entry; a name or list -> those entries in registry order; unknown -> unknown_entry', () => {
   for (const v of [null, undefined, '', '  ', 'all', 'ALL', '*', [], ['all']]) {
     if (Array.isArray(v) && v.length === 1 && v[0] === 'all') continue; // a list of names, "all" inside a list is not a name
-    assert.deepEqual(normalizeEntryArg(v), { entries: ['price-board', 'inference-prices'], error: null }, `value ${JSON.stringify(v)} means all`);
+    assert.deepEqual(normalizeEntryArg(v), { entries: REGISTRY_ENTRY_NAMES, error: null }, `value ${JSON.stringify(v)} means all`);
   }
   assert.deepEqual(normalizeEntryArg('price-board'), { entries: ['price-board'], error: null });
   assert.deepEqual(normalizeEntryArg('inference-prices'), { entries: ['inference-prices'], error: null });
@@ -264,28 +264,28 @@ await test('publish(): default publishes EVERY entry in sequence — 6 calls (au
   const stub = registryStub();
   const out = await publish({ DB: db }, { fetchImpl: stub, now: () => new Date('2027-01-02T07:00:00.000Z') });
   assert.equal(out.ok, true);
-  assert.equal(out.version, '59.0.0');
-  assert.equal(out.published, 2);
+  assert.equal(out.version, '60.0.0');
+  assert.equal(out.published, REGISTRY_ENTRIES.length);
   assert.equal(out.failed, 0);
   assert.equal(out.name, null, 'no single name at the top level for a multi-entry run');
   assert.equal(out.auth, null);
   assert.equal(out.validate, null);
   assert.equal(out.publish, null);
-  assert.deepEqual(out.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
-  assert.equal(stub.calls.length, 6, 'auth, validate, publish for each of the two entries');
-  assert.deepEqual(stub.calls.map((c) => c.path), [
-    '/v0.1/auth/http', '/v0.1/validate', '/v0.1/publish',
-    '/v0.1/auth/http', '/v0.1/validate', '/v0.1/publish',
-  ]);
+  assert.deepEqual(out.entries.map((e) => e.entry), REGISTRY_ENTRY_NAMES);
+  assert.equal(stub.calls.length, 3 * REGISTRY_ENTRIES.length, 'auth, validate, publish for each entry');
+  assert.deepEqual(stub.calls.map((c) => c.path), REGISTRY_ENTRIES.flatMap(() => ['/v0.1/auth/http', '/v0.1/validate', '/v0.1/publish']));
   assert.equal(stub.calls[1].body.name, REGISTRY_SERVER_NAME);
   assert.equal(stub.calls[2].body.name, REGISTRY_SERVER_NAME);
   assert.equal(stub.calls[4].body.name, REGISTRY_INFERENCE_PRICES_NAME);
   assert.equal(stub.calls[5].body.name, REGISTRY_INFERENCE_PRICES_NAME);
   assert.equal(stub.calls[4].body.title, 'Inference Prices');
   assert.equal(stub.calls[4].body.description, REGISTRY_INFERENCE_PRICES_DESCRIPTION);
-  assert.equal(stub.calls[4].body.version, '59.0.0');
-  for (const c of [0, 3]) assert.equal(stub.calls[c].headers.authorization, undefined, 'auth/http carries no bearer');
-  for (const c of [1, 2, 4, 5]) assert.equal(stub.calls[c].headers.authorization, 'Bearer tok-registry-secret-123456');
+  assert.equal(stub.calls[4].body.version, '60.0.0');
+  for (let i = 0; i < REGISTRY_ENTRIES.length; i++) {
+    assert.equal(stub.calls[i * 3].headers.authorization, undefined, 'auth/http carries no bearer');
+    assert.equal(stub.calls[i * 3 + 1].headers.authorization, 'Bearer tok-registry-secret-123456');
+    assert.equal(stub.calls[i * 3 + 2].headers.authorization, 'Bearer tok-registry-secret-123456');
+  }
   // each entry's result
   const [a, b] = out.entries;
   assert.equal(a.ok, true);
@@ -297,15 +297,15 @@ await test('publish(): default publishes EVERY entry in sequence — 6 calls (au
   assert.equal(b.publish.server_id, REGISTRY_INFERENCE_PRICES_NAME);
   assert.equal(b.published_at, '2027-01-02T07:00:00.123Z');
   // two rows in mcp_registry_publish, one per entry attempt
-  assert.equal(state.publishes.length, 2);
-  assert.deepEqual(state.publishes.map((p) => p.ok), [1, 1]);
+  assert.equal(state.publishes.length, REGISTRY_ENTRIES.length);
+  assert.deepEqual(state.publishes.map((p) => p.ok), REGISTRY_ENTRIES.map(() => 1));
   assert.equal(JSON.parse(state.publishes[0].steps).entry, 'price-board');
   assert.equal(JSON.parse(state.publishes[1].steps).entry, 'inference-prices');
   // per-entry last result in mcp_registry_entries
-  assert.equal(state.entryUpserts, 2);
+  assert.equal(state.entryUpserts, REGISTRY_ENTRIES.length);
   assert.equal(state.entries['price-board'].ok, 1);
   assert.equal(state.entries['price-board'].name, REGISTRY_SERVER_NAME);
-  assert.equal(state.entries['price-board'].version, '59.0.0');
+  assert.equal(state.entries['price-board'].version, '60.0.0');
   assert.equal(state.entries['price-board'].published_at, '2027-01-02T07:00:00.123Z');
   assert.equal(state.entries['price-board'].server_id, REGISTRY_SERVER_NAME);
   assert.equal(state.entries['inference-prices'].ok, 1);
@@ -347,8 +347,8 @@ await test('publish({entry}): one named entry publishes just it (3 calls, 1 row)
   assert.equal(full.name, REGISTRY_INFERENCE_PRICES_NAME);
   // "all" is the default
   const all = await publish({ DB: db }, { fetchImpl: registryStub(), entry: 'all' });
-  assert.equal(all.entries.length, 2);
-  assert.equal(all.published, 2);
+  assert.equal(all.entries.length, REGISTRY_ENTRIES.length);
+  assert.equal(all.published, REGISTRY_ENTRIES.length);
 });
 
 await test('publish(): a failure on one entry does not stop the next; top-level ok false, first failing class, each entry has its own result', async () => {
@@ -356,10 +356,10 @@ await test('publish(): a failure on one entry does not stop the next; top-level 
   const stub = registryStub({ failName: REGISTRY_SERVER_NAME });
   const out = await publish({ DB: db }, { fetchImpl: stub, now: () => new Date('2027-01-02T07:20:00.000Z') });
   assert.equal(out.ok, false, 'top-level ok is false when any entry failed');
-  assert.equal(out.published, 1);
+  assert.equal(out.published, REGISTRY_ENTRIES.length - 1);
   assert.equal(out.failed, 1);
   assert.equal(out.error_class, 'publish');
-  assert.equal(stub.calls.length, 6, 'the second entry still ran');
+  assert.equal(stub.calls.length, 3 * REGISTRY_ENTRIES.length, 'every entry still ran');
   const [a, b] = out.entries;
   assert.equal(a.ok, false);
   assert.equal(a.entry, 'price-board');
@@ -382,15 +382,15 @@ await test('publish(): a failure on one entry does not stop the next; top-level 
 await test('publish(): an unknown entry is class-only (no upstream call, no row); a publish with no DB is storage/503; a broken entries table never breaks a publish', async () => {
   const { db, state } = fakeRegistryDB();
   const stub = registryStub();
-  const out = await publish({ DB: db }, { fetchImpl: stub, entry: 'venice' });
+  const out = await publish({ DB: db }, { fetchImpl: stub, entry: 'no-such-entry' });
   assert.equal(out.ok, false);
   assert.equal(out.error_class, 'unknown_entry');
-  assert.deepEqual(out.valid_entries, ['price-board', 'inference-prices']);
+  assert.deepEqual(out.valid_entries, REGISTRY_ENTRY_NAMES);
   assert.deepEqual(out.entries, []);
   assert.equal(stub.calls.length, 0, 'no upstream call for an unknown entry');
   assert.equal(state.publishes.length, 0);
   assert.equal(registryPublishHttpStatus(out), 400);
-  assert.ok(!JSON.stringify(out).includes('venice'), 'the unknown input is never echoed back');
+  assert.ok(!JSON.stringify(out).includes('no-such-entry'), 'the unknown input is never echoed back');
 
   const noDb = await publish({}, { fetchImpl: stub });
   assert.equal(noDb.ok, false);
@@ -451,9 +451,9 @@ await test('worker: POST /api/registry/publish body — {"entry":"inference-pric
   const all = await call(worker, env, '/api/registry/publish', 'POST');
   assert.equal(all.res.status, 200);
   assert.equal(all.body.ok, true);
-  assert.equal(all.body.published, 2);
-  assert.deepEqual(all.body.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
-  assert.equal(stub.calls.length, 6);
+  assert.equal(all.body.published, REGISTRY_ENTRIES.length);
+  assert.deepEqual(all.body.entries.map((e) => e.entry), REGISTRY_ENTRY_NAMES);
+  assert.equal(stub.calls.length, 3 * REGISTRY_ENTRIES.length);
   assert.equal(state.entries['price-board'].ok, 1);
   assert.equal(state.entries['inference-prices'].ok, 1);
   // the alias route takes the body too
@@ -470,7 +470,7 @@ await test('worker: POST /api/registry/publish body — {"entry":"inference-pric
   assert.equal(bad.res.status, 400);
   assert.equal(bad.body.ok, false);
   assert.equal(bad.body.error_class, 'unknown_entry');
-  assert.deepEqual(bad.body.valid_entries, ['price-board', 'inference-prices']);
+  assert.deepEqual(bad.body.valid_entries, REGISTRY_ENTRY_NAMES);
   assert.equal(stub.calls.length, 0, 'no upstream call for an unknown entry');
   assert.equal(state.publishes.length, rowsBefore, 'no publish row for an unknown entry');
   assert.ok(!bad.text.includes('llm-pricing'), 'the unknown input is never echoed');
@@ -481,7 +481,7 @@ await test('worker: POST /api/registry/publish body — {"entry":"inference-pric
   assert.equal(junk.res.status, 400);
   assert.equal(junk.body.ok, false);
   assert.equal(junk.body.error_class, 'bad_request');
-  assert.deepEqual(junk.body.valid_entries, ['price-board', 'inference-prices']);
+  assert.deepEqual(junk.body.valid_entries, REGISTRY_ENTRY_NAMES);
   assert.equal(stub.calls.length, 0);
   // a JSON body that is not an object is bad_request as well
   const arr = await call(worker, env, '/api/registry/publish', 'POST', '["inference-prices"]');
@@ -492,8 +492,8 @@ await test('worker: POST /api/registry/publish body — {"entry":"inference-pric
   globalThis.fetch = stub;
   const empty = await call(worker, env, '/api/registry/publish', 'POST', {});
   assert.equal(empty.res.status, 200);
-  assert.equal(empty.body.published, 2);
-  assert.equal(stub.calls.length, 6);
+  assert.equal(empty.body.published, REGISTRY_ENTRIES.length);
+  assert.equal(stub.calls.length, 3 * REGISTRY_ENTRIES.length);
 });
 
 await test('worker: GET /api/registry/status lists every entry with its manifest and last publish result (name, version, published_at, ok); never the private key or the token', async () => {
@@ -504,14 +504,14 @@ await test('worker: GET /api/registry/status lists every entry with its manifest
   const r0 = await call(worker, env, '/api/registry/status');
   assert.equal(r0.res.status, 200);
   assert.equal(r0.body.ok, true);
-  assert.equal(r0.body.version, '59.0.0');
+  assert.equal(r0.body.version, '60.0.0');
   assert.equal(r0.body.namespace, 'dev.workers.automato.app-runway');
   assert.equal(r0.body.default_entry, 'price-board');
-  assert.deepEqual(r0.body.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
+  assert.deepEqual(r0.body.entries.map((e) => e.entry), REGISTRY_ENTRY_NAMES);
   assert.equal(r0.body.entries_published, 0);
   for (const e of r0.body.entries) {
     assert.equal(e.last_publish, null);
-    assert.deepEqual(e.manifest, manifest('59.0.0', e.entry));
+    assert.deepEqual(e.manifest, manifest('60.0.0', e.entry));
   }
   assert.equal(r0.body.entries[1].name, REGISTRY_INFERENCE_PRICES_NAME);
   assert.equal(r0.body.entries[1].title, 'Inference Prices');
@@ -523,11 +523,11 @@ await test('worker: GET /api/registry/status lists every entry with its manifest
   assert.equal(pub.body.ok, true);
   // after: each entry carries its last publish result
   const r1 = await call(worker, env, '/api/registry/status');
-  assert.equal(r1.body.entries_published, 2);
+  assert.equal(r1.body.entries_published, REGISTRY_ENTRIES.length);
   for (const e of r1.body.entries) {
     assert.equal(e.last_publish.ok, true, `${e.entry} ok`);
     assert.equal(e.last_publish.name, e.name);
-    assert.equal(e.last_publish.version, '59.0.0');
+    assert.equal(e.last_publish.version, '60.0.0');
     assert.equal(e.last_publish.published_at, '2027-01-02T07:00:00.123Z');
     assert.equal(e.last_publish.server_id, e.name);
     assert.equal(e.last_publish.error_class, null);
@@ -535,7 +535,7 @@ await test('worker: GET /api/registry/status lists every entry with its manifest
   }
   // last_publish at the top level is still the last attempt row
   assert.equal(r1.body.last_publish.ok, true);
-  assert.deepEqual(r1.body.manifest, manifest('59.0.0'));
+  assert.deepEqual(r1.body.manifest, manifest('60.0.0'));
   // a later single-entry failure updates only that entry's last result
   globalThis.fetch = registryStub({ failName: REGISTRY_INFERENCE_PRICES_NAME });
   const fail = await call(worker, env, '/api/registry/publish', 'POST', { entry: 'inference-prices' });
@@ -546,7 +546,7 @@ await test('worker: GET /api/registry/status lists every entry with its manifest
   assert.equal(byEntry['inference-prices'].last_publish.ok, false);
   assert.equal(byEntry['inference-prices'].last_publish.error_class, 'publish');
   assert.equal(byEntry['inference-prices'].last_publish.published_at, null);
-  assert.equal(r2.body.entries_published, 1);
+  assert.equal(r2.body.entries_published, REGISTRY_ENTRIES.length - 1);
   // never the private key or the token
   const blob = JSON.stringify(r2.body);
   assert.ok(!blob.includes(state.key.pkcs8_b64), 'never the private key');
@@ -556,7 +556,7 @@ await test('worker: GET /api/registry/status lists every entry with its manifest
   state.failEntries = true;
   const r3 = await call(worker, env, '/api/registry/status');
   assert.equal(r3.res.status, 200);
-  assert.equal(r3.body.entries.length, 2);
+  assert.equal(r3.body.entries.length, REGISTRY_ENTRIES.length);
   assert.equal(r3.body.entries[0].last_publish, null);
   assert.equal(r3.body.ok, true);
 });
@@ -572,14 +572,14 @@ await test('worker: the route and registry code carry the v54 entry plumbing (bo
 });
 
 // ── 5. docs wiring ──
-await test('docs wiring: version 59.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry/server.json; llms.txt, /api-docs and the /mcp page name both entries and the entry body', () => {
-  assert.equal(PKG.version, '59.0.0');
-  assert.equal(BOARD_VERSION, '59.0.0');
-  assert.equal(PREMIUM_VERSION, '59.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '59.0.0');
-  assert.equal(SERVER_JSON.version, '59.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
-  assert.ok(PKG.description.startsWith('v59'), 'package.json describes v54');
+await test('docs wiring: version 60.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry/server.json; llms.txt, /api-docs and the /mcp page name both entries and the entry body', () => {
+  assert.equal(PKG.version, '60.0.0');
+  assert.equal(BOARD_VERSION, '60.0.0');
+  assert.equal(PREMIUM_VERSION, '60.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '60.0.0');
+  assert.equal(SERVER_JSON.version, '60.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '60.0.0');
+  assert.ok(PKG.description.startsWith('v60'), 'package.json describes v60');
   assert.ok(PKG.scripts.test.includes('test/v54.test.mjs'), 'npm test runs test/v54.test.mjs');
   const llms = llmsTxt({ origin: ORIGIN, fetchedAt: '2027-01-02T08:00:00.000Z' });
   assert.ok(llms.includes('v54'), 'llms.txt carries the v54 bullet');
@@ -600,12 +600,12 @@ await test('docs wiring: version 59.0.0 in package.json / BOARD_VERSION / PREMIU
   const desc = mcpDescription(ORIGIN);
   assert.equal(desc.registry.name, REGISTRY_SERVER_NAME);
   assert.equal(desc.registry.namespace, REGISTRY_NAMESPACE);
-  assert.deepEqual(desc.registry.entries.map((e) => e.name), [REGISTRY_SERVER_NAME, REGISTRY_INFERENCE_PRICES_NAME]);
-  assert.deepEqual(desc.registry.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
+  assert.deepEqual(desc.registry.entries.map((e) => e.name), REGISTRY_ENTRIES.map((e) => e.name));
+  assert.deepEqual(desc.registry.entries.map((e) => e.entry), REGISTRY_ENTRY_NAMES);
   assert.equal(desc.registry.entries[1].title, 'Inference Prices');
   assert.equal(desc.registry.publish_entry, `${ORIGIN}/api/registry/publish`);
   assert.equal(desc.registry.status, `${ORIGIN}/api/registry/status`);
-  assert.equal(desc.registry.manifest_version, '59.0.0');
+  assert.equal(desc.registry.manifest_version, '60.0.0');
   assert.ok(MCP_SRC.includes('Inference Prices'));
 });
 

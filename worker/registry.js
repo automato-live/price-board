@@ -5,9 +5,13 @@
 //
 // v54: MULTI-ENTRY. The registry's search matches the server NAME only, so one entry named
 // ".../price-board" is found by "price-board"/"app-runway" and by nothing a stranger types. The
-// worker now publishes a LIST of named entries under the same namespace, same endpoint:
+// worker now publishes a LIST of named entries under the same namespace, same endpoint.
+// v60: the three search terms people actually type are server names of their own:
 //   entry "price-board"      -> dev.workers.automato.app-runway/price-board       (title "Inference Price Board")
 //   entry "inference-prices" -> dev.workers.automato.app-runway/inference-prices  (title "Inference Prices")
+//   entry "venice-prices"    -> dev.workers.automato.app-runway/venice-prices     (title "Venice Inference Prices")
+//   entry "antseed-prices"   -> dev.workers.automato.app-runway/antseed-prices    (title "AntSeed Seller Prices")
+//   entry "llm-prices"       -> dev.workers.automato.app-runway/llm-prices        (title "LLM Inference Prices")
 // REGISTRY_ENTRIES holds them; manifest(version, entry) is the server.json object for one entry;
 // registryServerJson(version) is the repo file (registry/server.json = the default entry's
 // manifest + the entries list). publish(env, {entry}) publishes ONE named entry, a list of names,
@@ -83,8 +87,25 @@ export const REGISTRY_DESCRIPTION =
 export const REGISTRY_INFERENCE_PRICES_DESCRIPTION =
   'Live LLM inference prices per 1M tokens: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; free MCP.';
 
+/** v60: the searchable-name entries — the terms a stranger types into the registry's name search
+ *  ("venice", "antseed", "llm prices"). Each description stays <= 100 chars (registry schema) and
+ *  names all five venues plus the /mcp endpoint. */
+export const REGISTRY_VENICE_PRICES_NAME = `${REGISTRY_NAMESPACE}/venice-prices`;
+export const REGISTRY_VENICE_PRICES_TITLE = 'Venice Inference Prices';
+export const REGISTRY_VENICE_PRICES_DESCRIPTION =
+  'Venice inference prices beside OpenRouter, AntSeed, Surplus, DeepInfra; per 1M tokens, free /mcp.';
+export const REGISTRY_ANTSEED_PRICES_NAME = `${REGISTRY_NAMESPACE}/antseed-prices`;
+export const REGISTRY_ANTSEED_PRICES_TITLE = 'AntSeed Seller Prices';
+export const REGISTRY_ANTSEED_PRICES_DESCRIPTION =
+  'AntSeed seller prices beside Venice, OpenRouter, Surplus, DeepInfra; per 1M tokens, free /mcp.';
+export const REGISTRY_LLM_PRICES_NAME = `${REGISTRY_NAMESPACE}/llm-prices`;
+export const REGISTRY_LLM_PRICES_TITLE = 'LLM Inference Prices';
+export const REGISTRY_LLM_PRICES_DESCRIPTION =
+  'LLM inference prices per 1M tokens: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; free /mcp.';
+
 /** v54: the named entries the worker publishes under its namespace, in publish order. `entry` is
- *  the short name the publish API takes (POST /api/registry/publish {"entry":"inference-prices"}). */
+ *  the short name the publish API takes (POST /api/registry/publish {"entry":"inference-prices"}).
+ *  v60: five entries; the first two are unchanged, the last three carry the searchable names. */
 export const REGISTRY_ENTRIES = [
   { entry: 'price-board', name: REGISTRY_SERVER_NAME, title: BOARD_DISPLAY_NAME, description: REGISTRY_DESCRIPTION },
   {
@@ -92,6 +113,24 @@ export const REGISTRY_ENTRIES = [
     name: REGISTRY_INFERENCE_PRICES_NAME,
     title: REGISTRY_INFERENCE_PRICES_TITLE,
     description: REGISTRY_INFERENCE_PRICES_DESCRIPTION,
+  },
+  {
+    entry: 'venice-prices',
+    name: REGISTRY_VENICE_PRICES_NAME,
+    title: REGISTRY_VENICE_PRICES_TITLE,
+    description: REGISTRY_VENICE_PRICES_DESCRIPTION,
+  },
+  {
+    entry: 'antseed-prices',
+    name: REGISTRY_ANTSEED_PRICES_NAME,
+    title: REGISTRY_ANTSEED_PRICES_TITLE,
+    description: REGISTRY_ANTSEED_PRICES_DESCRIPTION,
+  },
+  {
+    entry: 'llm-prices',
+    name: REGISTRY_LLM_PRICES_NAME,
+    title: REGISTRY_LLM_PRICES_TITLE,
+    description: REGISTRY_LLM_PRICES_DESCRIPTION,
   },
 ];
 export const REGISTRY_ENTRY_NAMES = REGISTRY_ENTRIES.map((e) => e.entry);

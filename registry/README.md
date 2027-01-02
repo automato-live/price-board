@@ -2,12 +2,20 @@
 
 `server.json` is the manifest for the Official MCP Registry (https://registry.modelcontextprotocol.io),
 schema `2025-12-11`, published under the domain-verified namespace
-`dev.workers.automato.app-runway`. From v54 it carries the two named entries the worker publishes
-(`entries`: `price-board` -> `dev.workers.automato.app-runway/price-board`, and
-`inference-prices` -> `dev.workers.automato.app-runway/inference-prices`), with the first entry's
-manifest at the top level: the registry's search matches the server NAME only, so a second name
-that contains `inference-prices` is what makes the board findable by that search.
-`test/v54.test.mjs` keeps this file equal to `registryServerJson(BOARD_VERSION)`. `test/registry.test.mjs` checks it against that
+`dev.workers.automato.app-runway`. From v54 it carried two named entries; `v60` carries FIVE
+(`entries`): `price-board` -> `.../price-board` (title "Inference Price Board"),
+`inference-prices` -> `.../inference-prices` (title "Inference Prices"),
+`venice-prices` -> `.../venice-prices` (title "Venice Inference Prices"),
+`antseed-prices` -> `.../antseed-prices` (title "AntSeed Seller Prices") and
+`llm-prices` -> `.../llm-prices` (title "LLM Inference Prices"), with the first entry's
+manifest at the top level. The registry's search matches the server NAME substring only and its
+schema caps the description at 100 characters, so each of the three new names carries the words
+people type (venice, antseed, llm / llm-prices) and each of their descriptions names Venice,
+OpenRouter, AntSeed, Surplus, DeepInfra prices and the /mcp endpoint within the cap: a search for
+`venice`, `antseed` or `llm` now returns the board. Every entry points at the same server
+(`https://app-runway.automato.workers.dev/mcp`) under the same domain-verified namespace.
+`test/v54.test.mjs` and `test/v60.test.mjs` keep this file equal to
+`registryServerJson(BOARD_VERSION)`. `test/registry.test.mjs` checks it against that
 schema's rules and against the board's own constants (name = reverse-DNS of the board host, version
 = package.json / BOARD_VERSION, the one streamable-http remote = `https://app-runway.automato.workers.dev/mcp`).
 
@@ -37,7 +45,8 @@ The helper signs the current UTC timestamp as `YYYY-MM-DDTHH:MM:SSZ` (second pre
 milliseconds), POSTs `{domain, timestamp, signed_timestamp}` to `/v0.1/auth/http`, and POSTs the
 manifest to `/v0/publish` with `Authorization: Bearer <registry_token>` (v54: `readServerJson` drops the
 repo-only `entries` list, so the body is one entry's manifest — the default `price-board` entry; use
-`POST /api/registry/publish {"entry":"inference-prices"}` for the other).
+`POST /api/registry/publish {"entry":"venice-prices"}` — or `antseed-prices`, `llm-prices`,
+`inference-prices`, or `all` for every one of the five entries).
 Bump `server.json`'s version (and `package.json` / `BOARD_VERSION`, which tests keep equal) before
 re-publishing: the registry rejects a version it already has.
 
@@ -59,7 +68,7 @@ the signature against the pubkey written into `worker/mcp.js`.
 If you keep the signing key in a private store outside the repo instead, use
 `scripts/registry-publish.mjs --key <pem>` (see above) and do not rotate.
 
-## Publishing from inside the worker (v53/v54 — the live path)
+## Publishing from inside the worker (v53/v54/v60 — the live path)
 
 The worker publishes itself, with no key anywhere in the repo:
 
@@ -82,8 +91,11 @@ The worker publishes itself, with no key anywhere in the repo:
   table `mcp_registry_publish` (`at`, `ok`, `steps`).
 - v54: **multi-entry**. The registry searches the server NAME only, so one entry named `price-board`
   is found by "price-board" and nothing a stranger types. `REGISTRY_ENTRIES` in `worker/registry.js`
-  is the list the worker publishes: `price-board` (`.../price-board`, title "Inference Price Board")
-  and `inference-prices` (`.../inference-prices`, title "Inference Prices"). `POST
+  is the list the worker publishes. v54 had two — `price-board` (`.../price-board`, title "Inference
+  Price Board") and `inference-prices` (`.../inference-prices`, title "Inference Prices"); v60 adds
+  the three searchable names `venice-prices` (title "Venice Inference Prices"), `antseed-prices`
+  (title "AntSeed Seller Prices") and `llm-prices` (title "LLM Inference Prices"), so the default
+  publish runs all five entries (15 upstream calls: auth, validate, publish each). `POST
   /api/registry/publish` takes an optional JSON body `{"entry":"inference-prices"}` (a short entry
   name, a full registry name, or `{"entries":[...]}`) to publish just those; with no body (or
   `{"entry":"all"}`) it publishes every entry in sequence, each with its own auth/validate/publish.
@@ -101,4 +113,5 @@ The worker publishes itself, with no key anywhere in the repo:
 
 `worker/registry.js` `manifest(version, entry)` is the object published for one entry (default
 `price-board`); `registry/server.json` is `registryServerJson(version)` checked in (its `entries`
-list plus the default entry's manifest at the top level; test/v54.test.mjs asserts they are equal).
+list plus the default entry's manifest at the top level; test/v54.test.mjs and test/v60.test.mjs
+assert they are equal).

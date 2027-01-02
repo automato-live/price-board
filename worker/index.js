@@ -155,6 +155,8 @@ import { premiumStreaks, premiumPageHtml, parsePremiumArgs, PREMIUM_READ_DAYS } 
 // v54: multi-entry — the worker publishes named entries of the same namespace ("price-board" and
 // "inference-prices"); POST /api/registry/publish takes an optional JSON body {"entry":"<name>"}
 // (or {"entries":[...]}) and defaults to every entry in sequence.
+// v60: three more searchable names — "venice-prices", "antseed-prices" and "llm-prices" — because
+// the registry's search matches the server name only; the default publish runs all five.
 import {
   wellKnownAuth, registryStatus, publish as registryPublish, registryPublishHttpStatus,
   normalizeEntryArg, REGISTRY_ENTRY_NAMES,

@@ -3,7 +3,7 @@
   "name": "dev.workers.automato.app-runway/price-board",
   "title": "Inference Price Board",
   "description": "Free keyless live LLM inference prices: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; MCP tools.",
-  "version": "59.0.0",
+  "version": "60.0.0",
   "websiteUrl": "https://app-runway.automato.workers.dev",
   "repository": {
     "url": "https://github.com/automato-live/price-board",
@@ -27,6 +27,24 @@
       "name": "dev.workers.automato.app-runway/inference-prices",
       "title": "Inference Prices",
       "description": "Live LLM inference prices per 1M tokens: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; free MCP."
+    },
+    {
+      "entry": "venice-prices",
+      "name": "dev.workers.automato.app-runway/venice-prices",
+      "title": "Venice Inference Prices",
+      "description": "Venice inference prices beside OpenRouter, AntSeed, Surplus, DeepInfra; per 1M tokens, free /mcp."
+    },
+    {
+      "entry": "antseed-prices",
+      "name": "dev.workers.automato.app-runway/antseed-prices",
+      "title": "AntSeed Seller Prices",
+      "description": "AntSeed seller prices beside Venice, OpenRouter, Surplus, DeepInfra; per 1M tokens, free /mcp."
+    },
+    {
+      "entry": "llm-prices",
+      "name": "dev.workers.automato.app-runway/llm-prices",
+      "title": "LLM Inference Prices",
+      "description": "LLM inference prices per 1M tokens: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; free /mcp."
     }
   ]
 }

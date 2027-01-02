@@ -22,7 +22,7 @@
 //      (pick_scope outside_basket); (v59) outside moves now rank in the same pool as basket moves;
 //   7. a truly quiet day still names the v56 quiet-day gap (pick_scope absent, no named_move);
 //   8. /api/finding and /api/daily-brief agree on the same stored pair (worker routes);
-//   9. the page and card name the venue, field and from -> to; docs wiring and version 59.0.0.
+//   9. the page and card name the venue, field and from -> to; docs wiring and version 60.0.0.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -430,13 +430,13 @@ await test('v58 findingPageHtml: a venue-move pick prints the venue that moved (
 });
 
 // ── 9. docs + version wiring ──
-await test('v58 wiring: version 59.0.0 everywhere; pick rule names the posted-list venue move key; docs name posted_list_venue_price_move and named_move; npm test runs this file after v57', () => {
-  assert.equal(PKG.version, '59.0.0');
-  assert.equal(BOARD_VERSION, '59.0.0');
-  assert.equal(PREMIUM_VERSION, '59.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '59.0.0');
-  assert.ok(PKG.description.startsWith('v59'));
+await test('v58 wiring: version 60.0.0 everywhere; pick rule names the posted-list venue move key; docs name posted_list_venue_price_move and named_move; npm test runs this file after v57', () => {
+  assert.equal(PKG.version, '60.0.0');
+  assert.equal(BOARD_VERSION, '60.0.0');
+  assert.equal(PREMIUM_VERSION, '60.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '60.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '60.0.0');
+  assert.ok(PKG.description.startsWith('v60'));
   assert.equal(FINDING_PICK_RULE.rank.length, 4);
   assert.ok(/posted-list venue stored on BOTH days/.test(FINDING_PICK_RULE.rank[1]));
   assert.ok(/posted_list_venue_price_move/.test(FINDING_PICK_RULE.pick));

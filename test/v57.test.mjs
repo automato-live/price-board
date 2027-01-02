@@ -22,7 +22,7 @@
 //      price moved" beside a day total above zero).
 //   5. worker: GET /api/daily-brief keeps every v56 field (backwards compatible), adds spot_moves,
 //      named_finding and quiet_day, and its named_finding matches GET /api/finding.
-//   6. docs wiring: version 59.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
+//   6. docs wiring: version 60.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server
 //      card / registry/server.json; llms.txt and /api-docs name spot_moves, named_finding and the
 //      quiet-day headline; npm test runs this file.
 
@@ -469,12 +469,12 @@ await test('v57 brief card: a quiet day draws the named gap pick and its posted-
 });
 
 // ── 6. docs + version wiring ──
-await test('v57 wiring: version 59.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt and /api-docs name spot_moves, named_finding and the quiet-day headline; npm test runs this file', () => {
-  assert.equal(PKG.version, '59.0.0');
-  assert.equal(BOARD_VERSION, '59.0.0');
-  assert.equal(PREMIUM_VERSION, '59.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '59.0.0');
+await test('v57 wiring: version 60.0.0 in package.json / BOARD_VERSION / PREMIUM_VERSION / the server card / registry manifest; llms.txt and /api-docs name spot_moves, named_finding and the quiet-day headline; npm test runs this file', () => {
+  assert.equal(PKG.version, '60.0.0');
+  assert.equal(BOARD_VERSION, '60.0.0');
+  assert.equal(PREMIUM_VERSION, '60.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '60.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '60.0.0');
   const llms = llmsTxt(ORIGIN);
   assert.ok(/spot_moves/.test(llms), 'llms.txt names spot_moves');
   assert.ok(/named_finding/.test(llms), 'llms.txt names named_finding');

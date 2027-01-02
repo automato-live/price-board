@@ -251,14 +251,14 @@ await test('worker (v49) /api/daily-brief: with a fresh pick venue the auto-post
 });
 
 // ── 4. docs / version wiring ──
-await test('docs wiring (v49): version 59.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt and the MCP daily_finding description name pick_venue_stale, pick_stale, pick_venue_price_carried and the pick-stale line; npm test runs this file', async () => {
-  assert.equal(PKG.version, '59.0.0');
-  assert.equal(BOARD_VERSION, '59.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
-  assert.ok(PKG.description.startsWith('v59'), 'package.json describes v56');
+await test('docs wiring (v49): version 60.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt and the MCP daily_finding description name pick_venue_stale, pick_stale, pick_venue_price_carried and the pick-stale line; npm test runs this file', async () => {
+  assert.equal(PKG.version, '60.0.0');
+  assert.equal(BOARD_VERSION, '60.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '60.0.0');
+  assert.ok(PKG.description.startsWith('v60'), 'package.json describes v56');
   assert.ok(PKG.scripts.test.includes('test/v49.test.mjs'), 'npm test runs test/v49.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '59.0.0');
+  assert.equal(manifest.version, '60.0.0');
   const tool = MCP_TOOLS.find((t) => t.name === 'daily_finding');
   for (const needle of ['pick_venue_stale', 'pick_stale', 'pick_venue_price_carried', 'read_date']) {
     assert.ok(tool.description.includes(needle), `the daily_finding description names ${needle}`);

@@ -17,7 +17,7 @@ export const MCP_SERVER_INFO = { name: 'inference-price-board', version: '1.0.0'
 
 /** v29: the board's own version, reported in the v1 MCP server card (/mcp/server-card). Kept in
  *  step with package.json's version — test/v29.test.mjs asserts the two match. */
-export const BOARD_VERSION = '59.0.0';
+export const BOARD_VERSION = '60.0.0';
 
 /** Official MCP Registry domain-verification key (GET /.well-known/mcp-registry-auth): the raw
  *  32-byte Ed25519 public key (base64); the matching private key signs a timestamp for server.json. */
@@ -544,6 +544,9 @@ export function mcpDescription(origin = '') {
       entries: [
         { entry: 'price-board', name: 'dev.workers.automato.app-runway/price-board', title: 'Inference Price Board' },
         { entry: 'inference-prices', name: 'dev.workers.automato.app-runway/inference-prices', title: 'Inference Prices' },
+        { entry: 'venice-prices', name: 'dev.workers.automato.app-runway/venice-prices', title: 'Venice Inference Prices' },
+        { entry: 'antseed-prices', name: 'dev.workers.automato.app-runway/antseed-prices', title: 'AntSeed Seller Prices' },
+        { entry: 'llm-prices', name: 'dev.workers.automato.app-runway/llm-prices', title: 'LLM Inference Prices' },
       ],
       publish_entry: `${base}/api/registry/publish`,
       auth_marker: `${base}/.well-known/mcp-registry-auth`,
@@ -1106,7 +1109,7 @@ footer{margin-top:26px;font-size:12px;color:var(--dim);border-top:1px solid var(
   <h2>Endpoint</h2>
   <pre>${esc(endpoint)}</pre>
   <p class="tiny muted">No API key, no sign-up, nothing to install on the server side. CORS <span class="mono">*</span>. Answers are cached 10 minutes (<span class="mono">?fresh=1</span> bypasses it). Every price is USD per 1M tokens; blended = 0.75 x input + 0.25 x output; a failed source read is null (unavailable), never 0.</p>
-  <p class="tiny muted">v53/v54: listed in the Official MCP Registry (<a href="https://registry.modelcontextprotocol.io">registry.modelcontextprotocol.io</a>) under the domain-verified namespace <span class="mono">dev.workers.automato.app-runway</span> as two named entries: <span class="mono">dev.workers.automato.app-runway/price-board</span> (title "Inference Price Board") and <span class="mono">dev.workers.automato.app-runway/inference-prices</span> (title "Inference Prices") — the registry searches the server name only, so the second name is the one a search for inference prices can find. The verification marker is <a href="/.well-known/mcp-registry-auth" class="mono">/.well-known/mcp-registry-auth</a>; every entry, its manifest and its last publish result are at <a href="/api/registry/status" class="mono">/api/registry/status</a>.</p>
+  <p class="tiny muted">v53/v54/v60: listed in the Official MCP Registry (<a href="https://registry.modelcontextprotocol.io">registry.modelcontextprotocol.io</a>) under the domain-verified namespace <span class="mono">dev.workers.automato.app-runway</span> as five named entries: <span class="mono">dev.workers.automato.app-runway/price-board</span> (title "Inference Price Board"), <span class="mono">dev.workers.automato.app-runway/inference-prices</span> (title "Inference Prices"), <span class="mono">dev.workers.automato.app-runway/venice-prices</span> (title "Venice Inference Prices"), <span class="mono">dev.workers.automato.app-runway/antseed-prices</span> (title "AntSeed Seller Prices") and <span class="mono">dev.workers.automato.app-runway/llm-prices</span> (title "LLM Inference Prices") — the registry searches the server name only, so each name carries the words people type (price-board, inference prices, venice, antseed, llm prices). The verification marker is <a href="/.well-known/mcp-registry-auth" class="mono">/.well-known/mcp-registry-auth</a>; every entry, its manifest and its last publish result are at <a href="/api/registry/status" class="mono">/api/registry/status</a>.</p>
 </div>
 <div class="panel">
   <h2>Claude Desktop / Claude Code</h2>

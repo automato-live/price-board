@@ -495,14 +495,14 @@ await test('MCP: daily_finding returns the same coverage.per_venue and coverage.
   assert.equal(p.coverage.per_venue.deepinfra.read_date, '2026-12-31');
 });
 
-await test('docs wiring (v48): version 59.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name per_venue, venues_stale, priced_but_stale and stale_venue_carried_rows; npm test runs this file', async () => {
-  assert.equal(PKG.version, '59.0.0');
-  assert.equal(BOARD_VERSION, '59.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
-  assert.ok(PKG.description.startsWith('v59'), 'package.json describes v56');
+await test('docs wiring (v48): version 60.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name per_venue, venues_stale, priced_but_stale and stale_venue_carried_rows; npm test runs this file', async () => {
+  assert.equal(PKG.version, '60.0.0');
+  assert.equal(BOARD_VERSION, '60.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '60.0.0');
+  assert.ok(PKG.description.startsWith('v60'), 'package.json describes v56');
   assert.ok(PKG.scripts.test.includes('test/v48.test.mjs'), 'npm test runs test/v48.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '59.0.0');
+  assert.equal(manifest.version, '60.0.0');
   const docs = await get('/api-docs', {}, envFresh);
   assert.equal(docs.status, 200);
   for (const s of ['coverage.per_venue', 'venues_stale', 'priced_but_stale', 'stale_venue_carried_rows', 'age_days', 'last_fresh_day', 'venue_reads', 'read_source']) {

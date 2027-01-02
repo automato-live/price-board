@@ -18,7 +18,7 @@
 //      fallback and reports posted_list_move_pool.models 0;
 //   6. worker: /api/finding and /api/daily-brief named_finding are the same pick (the brief's
 //      biggest move is the finding's pick), and /card/finding.svg titles gemini-3-8-flash;
-//   7. version 59.0.0 wiring, docs name v59 / posted_list_move_pool, npm test runs this file.
+//   7. version 60.0.0 wiring, docs name v59 / posted_list_move_pool, npm test runs this file.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -342,13 +342,13 @@ await test('v59 worker: /api/finding and /api/daily-brief name the same biggest 
 });
 
 // ── 7. docs + version wiring ──
-await test('v59 wiring: version 59.0.0 everywhere; pick rule and docs name the all-models posted-list move pool; npm test runs this file after v58', () => {
-  assert.equal(PKG.version, '59.0.0');
-  assert.equal(BOARD_VERSION, '59.0.0');
-  assert.equal(PREMIUM_VERSION, '59.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '59.0.0');
-  assert.ok(PKG.description.startsWith('v59'));
+await test('v59 wiring: version 60.0.0 everywhere; pick rule and docs name the all-models posted-list move pool; npm test runs this file after v58', () => {
+  assert.equal(PKG.version, '60.0.0');
+  assert.equal(BOARD_VERSION, '60.0.0');
+  assert.equal(PREMIUM_VERSION, '60.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '60.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '60.0.0');
+  assert.ok(PKG.description.startsWith('v60'));
   assert.ok(/posted_list_move_pool/.test(PKG.description));
   // the rules in words
   assert.equal(FINDING_PICK_RULE.rank.length, 4);
