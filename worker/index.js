@@ -140,6 +140,11 @@ import { historySeries, historyPageHtml, parseHistoryArgs, HISTORY_DAYS_DEFAULT,
 import { spreadStats, spreadPageHtml, parseSpreadArgs } from './spread.js';
 // v52: the premium streak — how many consecutive stored days a posted-list venue has priced above
 // the cheapest posted list price. /api/premium, /premium, MCP premium_streak. Stored snapshots only.
+// v55: carried (stale) venue reads inside the streak — window.venue_days (venueReadInfo per stored
+// day), per-row streak_days_fresh / carried_days_in_streak / unrecorded_days_in_streak /
+// streak_basis, summary venue_carried_days_in_window / venue_stale_days_in_window /
+// venue_unrecorded_days_in_window / rows_with_carried_in_streak and stale_note; a carried price
+// still counts as that stored day's price, so a stale read does not reset the streak.
 import { premiumStreaks, premiumPageHtml, parsePremiumArgs, PREMIUM_READ_DAYS } from './premium.js';
 // v44: publish the board's /mcp to the Official MCP Registry from inside the worker — lazy WebCrypto
 // Ed25519 keypair in D1 (table mcp_registry_key; a v44 key in registry_key is migrated on first

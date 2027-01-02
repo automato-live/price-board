@@ -1,6 +1,24 @@
 // worker/premium.js — v52: the PREMIUM STREAK — how many consecutive stored days a venue has
 // priced ABOVE the cheapest posted list price.
 //
+// v55: carried (stale) venue reads inside the streak. Asked on Farcaster: does a stale read reset
+// the streak, or count as that day's price? It counts: the streak counts stored snapshot days, and
+// a carried price still counts as that stored day's price. venueReadInfo(snap, venue, day) from
+// worker/venue-reads.js is read for EVERY stored day in the window:
+//   window.venue_days        one entry per stored day {day, read_at, read_date, fresh, stale,
+//                            carried, carried_from_day, last_fresh_day, read_source}
+//   row.streak_days_fresh    consecutive stored days ending on the latest stored day where the
+//                            venue is above the cheapest AND that day's read is fresh === true
+//   row.carried_days_in_streak / unrecorded_days_in_streak  days inside the current streak whose
+//                            read was carried / had no usable read recorded (fresh null, never
+//                            assumed fresh)
+//   row.streak_basis         'fresh' when streak_days_fresh === streak_days; 'includes_carried'
+//                            when carried_days_in_streak > 0; 'includes_unrecorded' when only
+//                            unrecorded days are in it; else 'unknown'
+//   summary                  venue_carried_days_in_window, venue_stale_days_in_window,
+//                            venue_unrecorded_days_in_window, rows_with_carried_in_streak
+//   stale_note               PREMIUM_STALE_NOTE. Every v52 field keeps its meaning.
+//
 // Computed ONLY from the stored daily snapshots (D1 table `snapshots`, the same rows GET
 // /api/prices?snapshot=<day> serves and /api/history reads) — no fresh upstream read, no snapshot
 // write. The window is the last `days` STORED day snapshots (default 14, clamped 2..90); the stored
@@ -42,8 +60,9 @@ import {
   priceMicro, leaderboardSnapshotBlock,
 } from './leaderboard.js';
 import { POPULAR_BASKET } from './basket-index.js';
+import { venueReadInfo } from './venue-reads.js';
 
-export const PREMIUM_VERSION = '54.0.0';
+export const PREMIUM_VERSION = '55.0.0';
 /** The posted-list venues compared: Venice, OpenRouter, DeepInfra and Surplus's reference list. */
 export const PREMIUM_VENUES = LEADERBOARD_POSTED_LIST_VENUES;
 export const PREMIUM_VENUE_LABELS = LEADERBOARD_VENUE_LABELS;
@@ -68,6 +87,10 @@ export const PREMIUM_EXCLUDED_NOTE =
 
 export const PREMIUM_ABOVE_RULE =
   'a stored day is "above" for the venue when the venue has a posted-list price that day and venue_blended > cheapest_blended x 1.001 (0.1% tolerance: within 0.1% of the cheapest counts as the cheapest, not above it); streak_days counts consecutive STORED days ending on the latest stored day on which the venue is above — a stored day where the venue is not priced, or where it is the cheapest, ends the streak; a calendar day with no stored snapshot is never invented and never breaks a streak';
+
+/** v55: how a carried (stale) or unrecorded venue read inside a streak is reported. */
+export const PREMIUM_STALE_NOTE =
+  'v55: the streak counts stored snapshot days, and a carried price still counts as that stored day\'s price, so a stale read does not reset the streak. streak_days_fresh is the consecutive stored days ending on the latest stored day on which the venue was above the cheapest on a FRESH read only (read on that snapshot day, neither stale nor carried). carried_days_in_streak counts the days of the current streak whose venue price was carried (read on an earlier day or flagged carried), and unrecorded_days_in_streak counts the days of the current streak with no usable read recorded (fresh null — never assumed fresh). streak_basis is "fresh" when every day of the streak was a fresh read (streak_days_fresh = streak_days), "includes_carried" when any day of it was carried, "includes_unrecorded" when its only non-fresh days were unrecorded, else "unknown"; a row with no current streak (streak_days 0) has an empty streak and is reported as "fresh". window.venue_days lists every stored day in the window with its venue read metadata {day, read_at, read_date, fresh, stale, carried, carried_from_day, last_fresh_day, read_source}.';
 
 export const PREMIUM_NOTE =
   'the premium streak: how many consecutive stored days a venue has priced above the cheapest posted list price, from the board\'s stored daily snapshots only (no fresh upstream read). Posted list prices for Venice, OpenRouter, DeepInfra and Surplus\'s reference list; Surplus live spot asks, AntSeed seller asks and free rows are excluded. The blend is 0.75 x input + 0.25 x output. Rows are the models priced on a posted-list venue on the latest stored day, sorted by streak desc then latest premium % desc. A missing price is null, never 0.';
@@ -217,6 +240,31 @@ export function premiumStreaks(snapshots, args = {}, { origin = '', generatedAt 
   const latest = windowSnaps[windowSnaps.length - 1];
   const latestDay = latest.day;
 
+  // v55: what each stored day in the window records about the venue's read — read_at, read_date,
+  // fresh, stale, carried, carried_from_day, last_fresh_day, read_source (venueReadInfo: a venue
+  // with no usable read recorded has fresh null, never assumed fresh).
+  const venueDays = [];
+  const dayRead = new Map(); // stored day -> venue_days entry
+  for (const snap of windowSnaps) {
+    const info = venueReadInfo(snap, venue, snap.day);
+    const entry = {
+      day: snap.day,
+      read_at: info.read_at,
+      read_date: info.read_date,
+      fresh: info.fresh,
+      stale: info.stale,
+      carried: info.carried,
+      carried_from_day: info.carried_from_day,
+      last_fresh_day: info.last_fresh_day,
+      read_source: info.read_source,
+    };
+    venueDays.push(entry);
+    dayRead.set(snap.day, entry);
+  }
+  const carriedDaysInWindow = venueDays.filter((d) => d.carried === true).length;
+  const staleDaysInWindow = venueDays.filter((d) => d.stale === true).length;
+  const unrecordedDaysInWindow = venueDays.filter((d) => d.fresh === null).length;
+
   // per stored day: model key -> { slug, prices { venue: {input, output, blend} } }
   const perModel = new Map(); // key -> Map(day -> { slug, prices })
   const slugOf = new Map();
@@ -275,6 +323,40 @@ export function premiumStreaks(snapshots, args = {}, { origin = '', generatedAt 
       streakStart = day;
     }
 
+    // v55: the same walk on FRESH reads only — consecutive stored days ending on the latest
+    // stored day where the venue is above the cheapest AND that day's venue read was fresh
+    // (fresh === true; a carried, stale or unrecorded read is not fresh, never assumed fresh)
+    let streakFresh = 0;
+    for (let i = windowSnaps.length - 1; i >= 0; i--) {
+      const day = windowSnaps[i].day;
+      const entry = dayMap.get(day);
+      if (!entry) break;
+      const vp = entry.prices[venue];
+      if (!vp) break;
+      const cheap = cheapestPosted(entry.prices);
+      if (!cheap) break;
+      if (!isAboveCheapest(vp.blend, cheap.blend)) break;
+      const rd = dayRead.get(day);
+      if (!rd || rd.fresh !== true) break;
+      streakFresh += 1;
+    }
+
+    // v55: how many of the days INSIDE the current streak came from a carried read or had no
+    // usable read recorded (fresh null)
+    let carriedInStreak = 0;
+    let unrecordedInStreak = 0;
+    for (let i = windowSnaps.length - 1; i >= windowSnaps.length - streak; i--) {
+      const rd = dayRead.get(windowSnaps[i].day);
+      if (!rd) continue;
+      if (rd.carried === true) carriedInStreak += 1;
+      if (rd.fresh === null) unrecordedInStreak += 1;
+    }
+    const streakBasis = streakFresh === streak
+      ? 'fresh'
+      : (carriedInStreak > 0
+        ? 'includes_carried'
+        : (unrecordedInStreak > 0 ? 'includes_unrecorded' : 'unknown'));
+
     let daysPriced = 0;
     for (const snap of windowSnaps) {
       const e = dayMap.get(snap.day);
@@ -301,6 +383,10 @@ export function premiumStreaks(snapshots, args = {}, { origin = '', generatedAt 
       days_priced_in_window: daysPriced,
       above_cheapest_latest: aboveLatest,
       is_cheapest_latest: cheapestLatest,
+      streak_days_fresh: streakFresh,
+      carried_days_in_streak: carriedInStreak,
+      unrecorded_days_in_streak: unrecordedInStreak,
+      streak_basis: streakBasis,
     });
   }
 
@@ -318,6 +404,7 @@ export function premiumStreaks(snapshots, args = {}, { origin = '', generatedAt 
     : { slug: null, name: null, streak_days: 0, streak_start_day: null };
   const streaks2 = rows.filter((r) => r.streak_days >= 2).length;
   const streaks3 = rows.filter((r) => r.streak_days >= 3).length;
+  const rowsWithCarriedInStreak = rows.filter((r) => r.carried_days_in_streak > 0).length;
 
   const returned = rows.slice(0, a.n);
   const q = `venue=${encodeURIComponent(venue)}&days=${a.days}&n=${a.n}`;
@@ -341,6 +428,7 @@ export function premiumStreaks(snapshots, args = {}, { origin = '', generatedAt 
       to_day: latestDay,
       stored_days: storedDays.length,
       days: storedDays.slice(),
+      venue_days: venueDays,
     },
     summary: {
       models_compared_latest_day: modelsCompared,
@@ -353,6 +441,10 @@ export function premiumStreaks(snapshots, args = {}, { origin = '', generatedAt 
       streaks_ge_2: streaks2,
       streaks_ge_3: streaks3,
       latest_day: latestDay,
+      venue_carried_days_in_window: carriedDaysInWindow,
+      venue_stale_days_in_window: staleDaysInWindow,
+      venue_unrecorded_days_in_window: unrecordedDaysInWindow,
+      rows_with_carried_in_streak: rowsWithCarriedInStreak,
     },
     rows: returned,
     rows_total: modelsCompared,
@@ -361,6 +453,7 @@ export function premiumStreaks(snapshots, args = {}, { origin = '', generatedAt 
     blend_note: PREMIUM_BLEND_NOTE,
     excluded_note: PREMIUM_EXCLUDED_NOTE,
     above_rule: PREMIUM_ABOVE_RULE,
+    stale_note: PREMIUM_STALE_NOTE,
     pricing_rule: {
       kind: 'posted_list',
       venues: PREMIUM_VENUES.slice(),
@@ -405,6 +498,16 @@ const PREMIUM_CSS = `<style>
 .pr-pick{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}
 .pr-pick a{font-size:12px;padding:3px 9px;border:1px solid var(--line);border-radius:999px;color:var(--dim)}
 .pr-pick a.on{color:var(--txt);border-color:var(--line2);font-weight:600}
+.pr-days{display:flex;flex-wrap:wrap;gap:5px;margin:10px 0 0}
+.pr-day{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border-radius:8px;padding:2px 6px;white-space:nowrap}
+.pr-day.pr-day-carried{border-color:#ffb86b}
+.pr-day.pr-day-unrecorded{border-style:dashed}
+.pr-tag{font-family:var(--mono);font-size:10px;margin-left:4px;padding:0 4px;border-radius:6px;vertical-align:1px}
+.pr-tag-carried{color:#ffb86b;border:1px solid #ffb86b}
+.pr-tag-stale{color:#ffb86b;border:1px dashed #ffb86b}
+.pr-tag-unrecorded{color:var(--dim);border:1px dashed var(--line2)}
+.pr-basis{font-size:10.5px;color:var(--dim);font-family:var(--mono);white-space:normal;max-width:150px}
+.pr-basis-carried{color:#ffb86b}
 </style>`;
 
 /** GET /premium — mobile-first, server-rendered (no script, no fetch): the one-line summary, the
@@ -444,9 +547,26 @@ export function premiumPageHtml({ payload = null, error = null, origin = '', fet
           ? `<span class="pr-cheap">${esc(pct(r.latest_premium_pct))} (cheapest)</span>`
           : `<span class="pr-above">${esc(pct(r.latest_premium_pct))}</span>`;
       const cheap = r.cheapest_venue_latest ? esc(PREMIUM_VENUE_LABELS[r.cheapest_venue_latest] ?? r.cheapest_venue_latest) : '—';
+      // v55: a per-row basis note — were the days of this streak fresh reads, or did it lean on
+      // carried / unrecorded reads? (a row with no current streak has an empty streak: no note)
+      const streakDays = Number.isFinite(r.streak_days) ? r.streak_days : 0;
+      const basis = typeof r.streak_basis === 'string' ? r.streak_basis : 'unknown';
+      const freshDays = Number.isFinite(r.streak_days_fresh) ? r.streak_days_fresh : null;
+      const carriedDays = Number.isFinite(r.carried_days_in_streak) ? r.carried_days_in_streak : 0;
+      const unrecDays = Number.isFinite(r.unrecorded_days_in_streak) ? r.unrecorded_days_in_streak : 0;
+      const basisBits = [];
+      if (streakDays > 0) {
+        basisBits.push(`basis: ${basis}`);
+        if (carriedDays > 0) basisBits.push(`${carriedDays} carried day${carriedDays === 1 ? '' : 's'} in streak`);
+        if (unrecDays > 0) basisBits.push(`${unrecDays} unrecorded day${unrecDays === 1 ? '' : 's'} in streak`);
+        if (freshDays !== null && freshDays !== streakDays) basisBits.push(`fresh streak ${freshDays}`);
+      }
+      const basisNote = basisBits.length
+        ? `<div class="pr-basis${carriedDays > 0 ? ' pr-basis-carried' : ''}" data-streak-basis="${esc(basis)}">${esc(basisBits.join(' · '))}</div>`
+        : '';
       return `<tr>
 <td class="pr-name"><a href="/m/${encodeURIComponent(r.slug)}">${esc(r.name ?? r.slug)}</a><div class="pr-slug">${esc(r.slug)}</div></td>
-<td class="num">${esc(String(r.streak_days ?? 0))}</td>
+<td class="num">${esc(String(r.streak_days ?? 0))}${basisNote}</td>
 <td class="nowrap"><span class="pr-since">${esc(r.streak_start_day ?? '—')}</span></td>
 <td class="num">${prem}</td>
 <td class="nowrap">${cheap}</td>
@@ -455,6 +575,22 @@ export function premiumPageHtml({ payload = null, error = null, origin = '', fet
     const more = p.rows_total > rows.length
       ? `<p class="tiny muted">Showing the top ${rows.length} of ${p.rows_total} models compared on ${esc(p.window?.to_day ?? '')} (the JSON takes <span class="mono">n=</span> up to ${PREMIUM_N_MAX}).</p>`
       : '';
+    // v55: the venue's read state for each stored day in the window — a carried day is tagged
+    // "carried" next to its day (a stale-flagged day "stale", a day with no recorded read "no read")
+    const vDays = Array.isArray(p.window?.venue_days) ? p.window.venue_days : [];
+    const dayChips = vDays.map((d) => {
+      const tags = [];
+      if (d.carried === true) tags.push('<span class="pr-tag pr-tag-carried">carried</span>');
+      if (d.stale === true) tags.push('<span class="pr-tag pr-tag-stale">stale</span>');
+      if (d.fresh === null) tags.push('<span class="pr-tag pr-tag-unrecorded">no read</span>');
+      const cls = d.carried === true ? ' pr-day-carried' : (d.fresh === null ? ' pr-day-unrecorded' : '');
+      const title = d.read_at ? ` title="read ${esc(String(d.read_at))}"` : '';
+      return `<span class="pr-day${cls}" data-day="${esc(String(d.day ?? ''))}"${title}>${esc(String(d.day ?? ''))}${tags.join('')}</span>`;
+    }).join('');
+    const daysStrip = vDays.length
+      ? `<div class="pr-days" id="premium-venue-days"><span class="tiny muted">${esc(venueLabel)} read, stored day by stored day:</span> ${dayChips}</div>`
+      : '';
+    const carriedInWindow = Number.isFinite(s.venue_carried_days_in_window) ? s.venue_carried_days_in_window : 0;
     const picks = PREMIUM_VENUES.map((v) => `<a href="/premium?venue=${encodeURIComponent(v)}${p.days && p.days !== PREMIUM_DAYS_DEFAULT ? `&amp;days=${encodeURIComponent(String(p.days))}` : ''}"${v === p.venue ? ' class="on"' : ''}>${esc(labelOf(v))}</a>`).join('');
     const apiHref = `${base}/api/premium?venue=${encodeURIComponent(p.venue)}&days=${encodeURIComponent(String(p.days))}`;
 
@@ -467,7 +603,9 @@ export function premiumPageHtml({ payload = null, error = null, origin = '', fet
     <div><b>${esc(String(above))}</b><span>${esc(venueLabel)} is above the cheapest</span></div>
     <div><b>${esc(String(s.streaks_ge_2 ?? 0))}</b><span>streaks of 2+ stored days</span></div>
     <div><b>${esc(String(s.streaks_ge_3 ?? 0))}</b><span>streaks of 3+ stored days</span></div>
+    <div><b>${esc(String(carriedInWindow))}</b><span>carried ${esc(venueLabel)} read day${carriedInWindow === 1 ? '' : 's'} in window</span></div>
   </div>
+  ${daysStrip}
   <p class="tiny muted" style="margin:8px 0 0">Window: ${esc(String(p.window?.stored_days ?? 0))} stored days, ${esc(p.window?.from_day ?? '—')} to ${esc(p.window?.to_day ?? '—')} · latest snapshot read ${esc(when(p.read_at))} UTC · generated ${esc(when(p.generated_at ?? fetchedAt))} UTC · JSON <a href="${esc(apiHref)}" class="mono" id="premium-api-link">/api/premium</a> · MCP tool <span class="mono">premium_streak</span> on <a href="/mcp">/mcp</a></p>
   <div class="pr-pick" id="premium-pick">venue: ${picks}</div>
 </section>
@@ -484,6 +622,7 @@ ${tableRows || '<tr><td colspan="5" class="tiny muted">No model is priced on a p
   </div>
   ${more}
   <p class="tiny muted">A model's streak counts the stored days in a row, ending on the latest stored day, on which ${esc(venueLabel)} priced above the cheapest posted list by more than 0.1%. A stored day where ${esc(venueLabel)} is not priced, or where it is the cheapest (within 0.1%), ends the streak. A model not priced on ${esc(venueLabel)} today is shown with "not priced", never 0.</p>
+  <p class="tiny muted" id="premium-basis-note">The basis note under a streak says whether its days were fresh reads: <span class="mono">fresh</span> (every day of the streak was read on that snapshot day), <span class="mono">includes_carried</span> (a day's price was carried from an earlier read), <span class="mono">includes_unrecorded</span> (a day had no usable read recorded — never assumed fresh) or <span class="mono">unknown</span> (a day was flagged stale without being carried). A carried price still counts as that stored day's price, so it does not reset the streak.</p>
 </section>
 
 <section class="panel" id="premium-method">
@@ -492,6 +631,7 @@ ${tableRows || '<tr><td colspan="5" class="tiny muted">No model is priced on a p
     <li><b>Blend.</b> ${esc(PREMIUM_BLEND_NOTE)}.</li>
     <li><b>What is excluded.</b> ${esc(PREMIUM_EXCLUDED_NOTE)}.</li>
     <li><b>Above the cheapest.</b> ${esc(PREMIUM_ABOVE_RULE)}.</li>
+    <li id="premium-stale-note"><b>Carried (stale) reads.</b> ${esc(p.stale_note ?? PREMIUM_STALE_NOTE)}</li>
     <li><b>Stored days only.</b> The window is the last ${esc(String(p.days))} stored day snapshots (default ${PREMIUM_DAYS_DEFAULT}); a calendar day with no stored snapshot is never invented and never breaks a streak. The same rows <a href="/api/prices?snapshot=${esc(p.window?.to_day ?? '')}" class="mono">/api/prices?snapshot=${esc(p.window?.to_day ?? '')}</a> serves. No fresh upstream read. A missing price is null, never 0.</li>
   </ul>
   <p class="tiny muted">Links: <a href="/api/premium">/api/premium</a> (JSON, keyless) · <a href="/api-docs">/api-docs</a> · <a href="/">the price board</a> · <a href="/leaderboard">the venue leaderboard</a> · <a href="/history">price history</a> · <a href="/mcp">the MCP server</a></p>

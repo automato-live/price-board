@@ -19,7 +19,7 @@
 //       candidates_compared / skipped_wording, runners[].rows_compared beside moves_count;
 //   (4) /finding prints id="rows-compared", the changed-of-compared column and id="sole-source"
 //       (plus id="change-rows-compared" on a picked day);
-//   (5) version / docs / llms.txt / MCP note move to 54.0.0; npm test runs this file.
+//   (5) version / docs / llms.txt / MCP note move to 55.0.0; npm test runs this file.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -417,12 +417,12 @@ await test('MCP: daily_finding returns the same rows_compared and coverage.sole_
 });
 
 // ── 6. version / docs / llms.txt wiring ──
-await test('wiring (v51): version 54.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP description name rows_compared, sole_source and exposure; npm test runs this file', async () => {
-  assert.equal(BOARD_VERSION, '54.0.0');
-  assert.equal(PKG.version, '54.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '54.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '54.0.0');
-  assert.ok(PKG.description.startsWith('v54'), 'package.json describes v51');
+await test('wiring (v51): version 55.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP description name rows_compared, sole_source and exposure; npm test runs this file', async () => {
+  assert.equal(BOARD_VERSION, '55.0.0');
+  assert.equal(PKG.version, '55.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '55.0.0');
+  assert.ok(PKG.description.startsWith('v55'), 'package.json describes v51');
   assert.ok(PKG.description.includes('sole_source') && PKG.description.includes('rows_compared'));
   assert.ok(PKG.scripts.test.includes('test/v51.test.mjs'), 'npm test runs this file');
   const llms = llmsTxt({ origin: ORIGIN, fetchedAt: '2027-01-02T00:00:00.000Z', counts: { matched: 3, venice_text_priced: 3 } });

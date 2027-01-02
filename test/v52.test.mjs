@@ -8,7 +8,7 @@
 //   2. the pricing rule: blend = 0.75 x input + 0.25 x output on unrounded prices; Surplus's
 //      posted list (p) is a venue; the Surplus live spot ask (x), the AntSeed ask (a) and free
 //      rows (f = 1) are excluded; a missing price is null, never 0;
-//   3. the payload: version 54.0.0, venue, days, window, summary, rows sorted streak desc then
+//   3. the payload: version 55.0.0, venue, days, window, summary, rows sorted streak desc then
 //      latest_premium_pct desc, n clamp (default 50, max 200), blend_note, excluded_note;
 //   4. the route: GET /api/premium 200 + CORS *, ?venue=, 400 for a bad venue / days / n, 503 with
 //      no snapshot, a rejected D1 read -> a cached copy stale or 503, a HANGING read -> HTTP 200
@@ -17,7 +17,7 @@
 //      summary, the model links /m/<slug>, the method note, links to /api/premium, /api-docs, /;
 //   6. MCP: tools/list lists premium_streak (13 tools), tools/call answers the payload, a bad venue
 //      is a tool error;
-//   7. docs wiring: version 54.0.0 in package.json / BOARD_VERSION / registry manifest; llms.txt,
+//   7. docs wiring: version 55.0.0 in package.json / BOARD_VERSION / registry manifest; llms.txt,
 //      /api-docs and the endpoint list name /api/premium and /premium.
 
 import assert from 'node:assert/strict';
@@ -183,7 +183,7 @@ await test('premiumModelName + premiumRowOrder: the basket name when the slug is
 await test('premiumStreaks: streaks count consecutive STORED days ending on the latest stored day; a cheapest day ends the streak; the window is the stored days as they are', () => {
   const out = premiumStreaks(SNAPS, {}, { origin: 'https://app-price-board.example', generatedAt: '2027-01-02T06:00:00.000Z' });
   assert.equal(out.error, undefined);
-  assert.equal(out.version, '54.0.0');
+  assert.equal(out.version, '55.0.0');
   assert.equal(out.venue, 'venice');
   assert.equal(out.venue_label, 'Venice');
   assert.equal(out.days, 14);
@@ -497,7 +497,7 @@ await test('worker: GET /api/premium answers the v52 payload from the stored sna
   assert.equal(r.status, 200);
   assert.ok(r.ct.includes('application/json'));
   assert.equal(r.cors, '*');
-  assert.equal(r.body.version, '54.0.0');
+  assert.equal(r.body.version, '55.0.0');
   assert.equal(r.body.venue, 'venice');
   assert.equal(r.body.days, 14);
   assert.equal(r.body.window.to_day, '2027-01-02');
@@ -652,7 +652,7 @@ await test('MCP: tools/list lists premium_streak (13 tools) with venue enum, day
 
   const call = await mcpPost({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'premium_streak', arguments: { venue: 'venice', n: 3 } } });
   const payload = JSON.parse(call.json.result.content[0].text);
-  assert.equal(payload.version, '54.0.0');
+  assert.equal(payload.version, '55.0.0');
   assert.equal(payload.venue, 'venice');
   assert.equal(payload.rows.length, 3);
   assert.equal(payload.rows_total, 7);
@@ -676,12 +676,12 @@ await test('MCP: tools/list lists premium_streak (13 tools) with venue enum, day
 });
 
 // ── 7. docs wiring ──
-await test('docs wiring: version 54.0.0 in package.json / BOARD_VERSION / the registry manifest / the server card; llms.txt, /api-docs and the endpoint list name /api/premium and /premium', () => {
-  assert.equal(PKG.version, '54.0.0');
-  assert.equal(BOARD_VERSION, '54.0.0');
-  assert.equal(PREMIUM_VERSION, '54.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '54.0.0');
-  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '54.0.0');
+await test('docs wiring: version 55.0.0 in package.json / BOARD_VERSION / the registry manifest / the server card; llms.txt, /api-docs and the endpoint list name /api/premium and /premium', () => {
+  assert.equal(PKG.version, '55.0.0');
+  assert.equal(BOARD_VERSION, '55.0.0');
+  assert.equal(PREMIUM_VERSION, '55.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '55.0.0');
+  assert.equal(mcpServerCardV1('https://app-runway.automato.workers.dev').version, '55.0.0');
   const llms = llmsTxt({ origin: 'https://app-runway.automato.workers.dev', fetchedAt: '2027-01-02T06:00:00.000Z' });
   assert.ok(llms.includes('/api/premium'), 'llms.txt names /api/premium');
   assert.ok(llms.includes('/premium'), 'llms.txt names /premium');
