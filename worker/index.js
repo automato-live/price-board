@@ -147,7 +147,13 @@ import { premiumStreaks, premiumPageHtml, parsePremiumArgs, PREMIUM_READ_DAYS } 
 // 503 on a failed D1 read), GET /api/registry/status (the listing, never the private key) and
 // POST /api/registry/publish (one in-flight run at a time): signs the current UTC timestamp, POSTs
 // /v0.1/auth/http, /v0.1/validate and /v0.1/publish for the manifest in worker/registry.js.
-import { wellKnownAuth, registryStatus, publish as registryPublish, registryPublishHttpStatus } from './registry.js';
+// v54: multi-entry — the worker publishes named entries of the same namespace ("price-board" and
+// "inference-prices"); POST /api/registry/publish takes an optional JSON body {"entry":"<name>"}
+// (or {"entries":[...]}) and defaults to every entry in sequence.
+import {
+  wellKnownAuth, registryStatus, publish as registryPublish, registryPublishHttpStatus,
+  normalizeEntryArg, REGISTRY_ENTRY_NAMES,
+} from './registry.js';
 // v46: cleared volume next to AntSeed asks — /api/cleared, MCP cleared_volume and the Cleared lines
 // on /venues, /prices and /finding, from antseedstats.com /api/v1/models (CC BY 4.0).
 import { parseAntSeedModels, clearedPayload, clearedSentence, findingClearedLine, parseClearedN, CLEARED_MODELS_URL, CLEARED_MAX_MODELS } from './cleared.js';
@@ -4151,8 +4157,14 @@ async function routeRequest(request, env, ctx) {
       // v53: publish the board's /mcp to the Official MCP Registry from inside the worker.
       // POST /api/registry/publish (also /registry/publish): ensureKey (Ed25519 in D1), sign the
       // current UTC timestamp (RFC3339, no milliseconds), POST /v0.1/auth/http, /v0.1/validate and
-      // /v0.1/publish with the manifest. Answers {ok, version, name, auth, validate, publish, at}
-      // — never the private key, never the token, class-only errors. One run in flight at a time.
+      // /v0.1/publish with the manifest. v54: optional JSON body {"entry":"inference-prices"} (a
+      // short entry name, a full registry name, or {"entries":[...]}) publishes those entries;
+      // no body (or {"entry":"all"}) publishes every entry in REGISTRY_ENTRIES in sequence. An
+      // unknown entry is 400 {ok:false, error_class:'unknown_entry', valid_entries} with no upstream
+      // call; a non-JSON body is 400 {ok:false, error_class:'bad_request'}. Answers {ok, version,
+      // name, published, failed, entries:[{entry, name, ok, version, auth, validate, publish,
+      // published_at, error_class, at}], auth, validate, publish, at} — never the private key,
+      // never the token, class-only errors. One run in flight at a time.
       if (p === '/api/registry/publish' || p === '/api/registry/publish/' || p === '/registry/publish' || p === '/registry/publish/') {
         if (request.method === 'OPTIONS') {
           return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, accept' } });
@@ -4162,18 +4174,38 @@ async function routeRequest(request, env, ctx) {
             status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'POST, OPTIONS', 'access-control-allow-origin': '*' },
           });
         }
+        const regHeaders = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' };
+        let entryArg = null;
+        try {
+          const raw = await request.text();
+          if (raw && raw.trim()) {
+            let parsed;
+            try { parsed = JSON.parse(raw); } catch { parsed = undefined; }
+            if (parsed === undefined || parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              const bad = { ok: false, error_class: 'bad_request', valid_entries: REGISTRY_ENTRY_NAMES.slice(), entries: [], at: new Date().toISOString() };
+              return new Response(JSON.stringify(bad, null, 1), { status: 400, headers: regHeaders });
+            }
+            if (parsed.entry !== undefined) entryArg = parsed.entry;
+            else if (parsed.entries !== undefined) entryArg = parsed.entries;
+          }
+        } catch { /* unreadable body: publish every entry */ }
+        const sel = normalizeEntryArg(entryArg);
+        if (sel.error) {
+          const bad = { ok: false, error_class: 'unknown_entry', valid_entries: REGISTRY_ENTRY_NAMES.slice(), entries: [], at: new Date().toISOString() };
+          return new Response(JSON.stringify(bad, null, 1), { status: 400, headers: regHeaders });
+        }
         let out;
         try {
           if (!registryPublishInFlight) {
-            registryPublishInFlight = registryPublish(env).finally(() => { registryPublishInFlight = null; });
+            registryPublishInFlight = registryPublish(env, { entry: entryArg }).finally(() => { registryPublishInFlight = null; });
           }
           out = await registryPublishInFlight;
         } catch {
-          out = { ok: false, error_class: 'publish_failed', at: new Date().toISOString() };
+          out = { ok: false, error_class: 'publish_failed', entries: [], at: new Date().toISOString() };
         }
         return new Response(JSON.stringify(out, null, 1), {
           status: registryPublishHttpStatus(out),
-          headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' },
+          headers: regHeaders,
         });
       }
       if (p === '/.well-known/mcp.json' || p === '/.well-known/mcp/server-card.json' || p === '/.well-known/mcp' || p === '/.well-known/mcp/') {

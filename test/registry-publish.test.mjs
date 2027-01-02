@@ -251,7 +251,10 @@ await test('run --publish: auth exchange first, then publish with that token, bo
     crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), RAW_PUB]), format: 'der', type: 'spki' }),
     Buffer.from(sent.signed_timestamp, 'hex')), true);
   assert.equal(fetchImpl.calls[1].headers.authorization, 'Bearer tok_xyz');
-  assert.equal(fetchImpl.calls[1].body, fs.readFileSync(path.join(root, 'registry', 'server.json'), 'utf8'));
+  // v54: registry/server.json carries the entries list; the posted body is the manifest without it
+  const posted = JSON.parse(fetchImpl.calls[1].body);
+  assert.equal('entries' in posted, false, 'the repo-only entries list is not posted');
+  assert.deepEqual(posted, (({ entries, ...rest }) => rest)(JSON.parse(fs.readFileSync(path.join(root, 'registry', 'server.json'), 'utf8'))));
   assert.equal(r.manifest.name, 'dev.workers.automato.app-runway/price-board');
   assert.equal(r.manifest.version, PKG.version);
   // --validate adds a preflight between auth and publish

@@ -1,7 +1,20 @@
-// worker/registry.js — v53: publish the board's /mcp to the OFFICIAL MCP REGISTRY
+// worker/registry.js — v53/v54: publish the board's /mcp to the OFFICIAL MCP REGISTRY
 // (registry.modelcontextprotocol.io) from inside the worker, under the domain-verified namespace
-// dev.workers.automato.app-runway/price-board (the registry hosts workers.dev namespaces; the auth
-// domain is the board host, app-runway.automato.workers.dev).
+// dev.workers.automato.app-runway (the registry hosts workers.dev namespaces; the auth domain is
+// the board host, app-runway.automato.workers.dev).
+//
+// v54: MULTI-ENTRY. The registry's search matches the server NAME only, so one entry named
+// ".../price-board" is found by "price-board"/"app-runway" and by nothing a stranger types. The
+// worker now publishes a LIST of named entries under the same namespace, same endpoint:
+//   entry "price-board"      -> dev.workers.automato.app-runway/price-board       (title "Inference Price Board")
+//   entry "inference-prices" -> dev.workers.automato.app-runway/inference-prices  (title "Inference Prices")
+// REGISTRY_ENTRIES holds them; manifest(version, entry) is the server.json object for one entry;
+// registryServerJson(version) is the repo file (registry/server.json = the default entry's
+// manifest + the entries list). publish(env, {entry}) publishes ONE named entry, a list of names,
+// or (default, no entry) every entry in sequence, one run in flight at a time; each entry's
+// outcome is recorded in D1 table mcp_registry_entries (the last result per entry) as well as in
+// mcp_registry_publish (the last 10 attempts). /api/registry/status lists every entry with its
+// last publish result (name, version, published_at, ok).
 //
 // The registry's HTTP domain auth only accepts an Ed25519 signature over an RFC3339 timestamp
 // within ±15 seconds of the request, so the worker signs and POSTs at call time:
@@ -48,31 +61,90 @@ export const REGISTRY_PUBLISH_PATHS = [REGISTRY_PUBLISH_PATH];
 export const REGISTRY_MARKER_PATH = '/.well-known/mcp-registry-auth';
 export const REGISTRY_RATE_LIMIT_MS = 60000;
 export const REGISTRY_REPO_URL = 'https://github.com/automato-live/price-board';
-export const REGISTRY_SERVER_NAME = 'dev.workers.automato.app-runway/price-board';
+/** The domain-verified namespace the registry hands this worker (reverse-DNS of the host). */
+export const REGISTRY_NAMESPACE = 'dev.workers.automato.app-runway';
+/** v53: the first entry (kept as the default entry and default manifest). */
+export const REGISTRY_SERVER_NAME = `${REGISTRY_NAMESPACE}/price-board`;
+/** v54: the second entry — the name a stranger's search for "inference prices" can hit. */
+export const REGISTRY_INFERENCE_PRICES_NAME = `${REGISTRY_NAMESPACE}/inference-prices`;
+export const REGISTRY_INFERENCE_PRICES_TITLE = 'Inference Prices';
 export const REGISTRY_SCHEMA = 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json';
 export const REGISTRY_TIMEOUT_MS = 20000;
 export const REGISTRY_PUBLISH_KEEP = 10;
 export const REGISTRY_MAX_ISSUES = 20;
 export const REGISTRY_ISSUE_MAX_CHARS = 200;
 
-/** Honest, static, <= 100 characters (test/v53.test.mjs asserts the length). */
+/** Honest, static, <= 100 characters (the registry's schema caps description at 100; test/v54
+ *  asserts the length of every entry's description). */
 export const REGISTRY_DESCRIPTION =
   'Free keyless live LLM inference prices: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; MCP tools.';
+/** v54: the second entry's description — 99 characters, carries the search terms (live, LLM,
+ *  inference prices, per 1M tokens, every venue name, free, MCP). */
+export const REGISTRY_INFERENCE_PRICES_DESCRIPTION =
+  'Live LLM inference prices per 1M tokens: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; free MCP.';
 
-/** D1 tables: the worker's registry keypair (one row, id = 1) and the last publish attempts. */
+/** v54: the named entries the worker publishes under its namespace, in publish order. `entry` is
+ *  the short name the publish API takes (POST /api/registry/publish {"entry":"inference-prices"}). */
+export const REGISTRY_ENTRIES = [
+  { entry: 'price-board', name: REGISTRY_SERVER_NAME, title: BOARD_DISPLAY_NAME, description: REGISTRY_DESCRIPTION },
+  {
+    entry: 'inference-prices',
+    name: REGISTRY_INFERENCE_PRICES_NAME,
+    title: REGISTRY_INFERENCE_PRICES_TITLE,
+    description: REGISTRY_INFERENCE_PRICES_DESCRIPTION,
+  },
+];
+export const REGISTRY_ENTRY_NAMES = REGISTRY_ENTRIES.map((e) => e.entry);
+export const REGISTRY_DEFAULT_ENTRY = 'price-board';
+
+/** The definition of one named entry, or null. Accepts the short name ("inference-prices") or the
+ *  full registry name ("dev.workers.automato.app-runway/inference-prices"). */
+export function registryEntry(name) {
+  if (typeof name !== 'string') return null;
+  const s = name.trim();
+  if (!s) return null;
+  return REGISTRY_ENTRIES.find((e) => e.entry === s || e.name === s) ?? null;
+}
+
+/** v54: what the publish route and publish() accept as the `entry` argument: nothing / "" / "all"
+ *  / "*" -> every entry; a name or a list of names -> those entries in registry order; anything
+ *  unrecognised -> { error: 'unknown_entry' } (class-only: the input is never echoed back). */
+export function normalizeEntryArg(entry) {
+  const all = REGISTRY_ENTRY_NAMES.slice();
+  if (entry == null) return { entries: all, error: null };
+  if (typeof entry === 'string' && ['', 'all', '*'].includes(entry.trim().toLowerCase())) return { entries: all, error: null };
+  const list = Array.isArray(entry) ? entry : [entry];
+  if (!list.length) return { entries: all, error: null };
+  const picked = new Set();
+  for (const x of list) {
+    const def = registryEntry(x);
+    if (!def) return { entries: [], error: 'unknown_entry' };
+    picked.add(def.entry);
+  }
+  // keep registry order, never the caller's
+  return { entries: all.filter((n) => picked.has(n)), error: null };
+}
+
+/** D1 tables: the worker's registry keypair (one row, id = 1), the last publish attempts, and
+ *  (v54) the last publish result per named entry. */
 export const REGISTRY_KEY_DDL =
   'CREATE TABLE IF NOT EXISTS mcp_registry_key (id INTEGER PRIMARY KEY CHECK(id=1), pkcs8_b64 TEXT NOT NULL, pub_b64 TEXT NOT NULL, created_at TEXT NOT NULL)';
 export const REGISTRY_PUBLISH_DDL =
   'CREATE TABLE IF NOT EXISTS mcp_registry_publish (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, ok INTEGER NOT NULL, steps TEXT NOT NULL)';
+export const REGISTRY_ENTRY_STATE_DDL =
+  'CREATE TABLE IF NOT EXISTS mcp_registry_entries (entry TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, ok INTEGER NOT NULL, at TEXT NOT NULL, published_at TEXT, server_id TEXT, error_class TEXT)';
 
-/** The exact object POSTed to /v0.1/validate and /v0.1/publish — kept equal to
- *  registry/server.json by test/v53.test.mjs. version follows BOARD_VERSION. */
-export function manifest(version = BOARD_VERSION) {
+/** The exact object POSTed to /v0.1/validate and /v0.1/publish for ONE entry — kept equal to
+ *  registry/server.json (minus its `entries` list) for the default entry by test/v54.test.mjs.
+ *  version follows BOARD_VERSION; entry defaults to the first entry ("price-board"). */
+export function manifest(version = BOARD_VERSION, entry = REGISTRY_DEFAULT_ENTRY) {
+  const def = registryEntry(entry);
+  if (!def) throw new TypeError(`manifest: unknown registry entry "${String(entry).slice(0, 40)}"`);
   return {
     $schema: REGISTRY_SCHEMA,
-    name: REGISTRY_SERVER_NAME,
-    title: BOARD_DISPLAY_NAME,
-    description: REGISTRY_DESCRIPTION,
+    name: def.name,
+    title: def.title,
+    description: def.description,
     version: String(version ?? BOARD_VERSION),
     websiteUrl: BOARD_CANONICAL_ORIGIN,
     repository: { url: REGISTRY_REPO_URL, source: 'github' },
@@ -80,8 +152,29 @@ export function manifest(version = BOARD_VERSION) {
   };
 }
 
-/** The manifest at the board's current version (kept as a constant for older imports). */
+/** The manifest at the board's current version (the default entry; kept for older imports). */
 export const REGISTRY_SERVER_JSON = manifest(BOARD_VERSION);
+
+/** v54: every entry with its manifest at `version` (the order they are published in). */
+export function registryEntries(version = BOARD_VERSION) {
+  return REGISTRY_ENTRIES.map((e) => ({
+    entry: e.entry,
+    name: e.name,
+    title: e.title,
+    description: e.description,
+    manifest: manifest(version, e.entry),
+  }));
+}
+
+/** v54: the repo file registry/server.json — the default entry's manifest at the top level (so
+ *  every existing reader of server.json keeps working) plus the full `entries` list. What gets
+ *  POSTed to the registry is manifest(version, entry) (no `entries` key). */
+export function registryServerJson(version = BOARD_VERSION) {
+  return {
+    ...manifest(version, REGISTRY_DEFAULT_ENTRY),
+    entries: REGISTRY_ENTRIES.map((e) => ({ entry: e.entry, name: e.name, title: e.title, description: e.description })),
+  };
+}
 
 const ENC = new TextEncoder();
 
@@ -294,6 +387,20 @@ function serverIdOf(json) {
   return null;
 }
 
+/** v54: the registry's publishedAt for a publish response, if it sent one (ISO 8601 string), else
+ *  the local attempt time. Only a string that looks like a date is accepted — never raw text. */
+export function publishedAtOf(json, fallback = null) {
+  const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+  const cands = [
+    json?.server?.publishedAt, json?.publishedAt, json?.published_at,
+    json?.server?.meta?.publishedAt, json?.server?.meta?.['io.modelcontextprotocol.registry/official']?.publishedAt,
+    json?.meta?.['io.modelcontextprotocol.registry/official']?.publishedAt, json?.meta?.publishedAt,
+    json?.server?.meta?.['io.modelcontextprotocol.registry/official']?.updatedAt,
+  ];
+  for (const v of cands) if (typeof v === 'string' && ISO.test(v)) return v;
+  return fallback;
+}
+
 /** Records one publish attempt in mcp_registry_publish and keeps only the last 10 rows. */
 async function recordPublish(env, at, ok, steps) {
   if (!env?.DB) return;
@@ -318,16 +425,147 @@ export async function lastPublish(env) {
   }
 }
 
-/** Signs the current timestamp and publishes the board's manifest to the Official MCP Registry:
- *  /v0.1/auth/http -> registry_token, /v0.1/validate, /v0.1/publish. Never throws, never returns
- *  the private key or the token, class-only errors. */
-export async function publish(env, { fetchImpl = null, now = () => new Date() } = {}) {
+/** v54: records ONE entry's last publish result (upsert by entry name) in mcp_registry_entries. */
+async function recordEntryState(env, eo) {
+  if (!env?.DB) return;
+  try {
+    await env.DB.prepare(REGISTRY_ENTRY_STATE_DDL).run();
+    await env.DB.prepare(
+      'INSERT INTO mcp_registry_entries (entry, name, version, ok, at, published_at, server_id, error_class) VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
+      + 'ON CONFLICT(entry) DO UPDATE SET name = excluded.name, version = excluded.version, ok = excluded.ok, at = excluded.at, published_at = excluded.published_at, server_id = excluded.server_id, error_class = excluded.error_class',
+    ).bind(eo.entry, eo.name, eo.version, eo.ok ? 1 : 0, eo.at, eo.published_at ?? null, eo.publish?.server_id ?? null, eo.error_class ?? null).run();
+  } catch { /* the publish result is already decided; the per-entry record is best effort */ }
+}
+
+/** v54: the last publish result per entry from mcp_registry_entries, keyed by entry name. Guarded:
+ *  never throws (a missing table or a broken D1 is an empty object). */
+export async function entryStates(env) {
+  const out = {};
+  try {
+    if (!env?.DB) return out;
+    for (const def of REGISTRY_ENTRIES) {
+      const row = await env.DB.prepare('SELECT entry, name, version, ok, at, published_at, server_id, error_class FROM mcp_registry_entries WHERE entry = ?').bind(def.entry).first();
+      if (row) {
+        out[def.entry] = {
+          entry: row.entry ?? def.entry,
+          name: row.name ?? def.name,
+          version: row.version ?? null,
+          ok: row.ok === 1 || row.ok === true,
+          at: row.at ?? null,
+          published_at: row.published_at ?? null,
+          server_id: row.server_id ?? null,
+          error_class: row.error_class ?? null,
+        };
+      }
+    }
+  } catch { /* guarded */ }
+  return out;
+}
+
+/** v54: one entry's publish attempt: fresh timestamp signature, /v0.1/auth/http -> token,
+ *  /v0.1/validate, /v0.1/publish of manifest(version, entry). Never throws; class-only errors. */
+async function publishEntry({ env, key, fetchFn, at, version, def }) {
+  const eo = {
+    entry: def.entry, name: def.name, ok: false, version,
+    auth: null, validate: null, publish: null, published_at: null, at,
+  };
+  const finish = async (ok) => {
+    eo.ok = ok;
+    await recordPublish(env, at, ok ? 1 : 0, eo);
+    await recordEntryState(env, eo);
+    return eo;
+  };
+  let timestamp;
+  let signed_timestamp;
+  try {
+    timestamp = formatRegistryTimestamp(at);
+    signed_timestamp = await signTimestamp(key.pkcs8_b64, timestamp);
+  } catch {
+    eo.error_class = 'sign';
+    return finish(false);
+  }
+  const body = manifest(version, def.entry);
+
+  // 1) auth/http -> registry_token
+  let token = null;
+  try {
+    const auth = await postJson(fetchFn, `${REGISTRY_BASE}${REGISTRY_AUTH_PATH}`, { domain: REGISTRY_DOMAIN, timestamp, signed_timestamp }, {});
+    eo.auth = { status: auth.status };
+    if (!auth.ok) {
+      eo.auth.error_class = errorClass(auth.status);
+      eo.error_class = 'auth';
+      return finish(false);
+    }
+    token = extractRegistryToken(auth.json);
+    if (!token) {
+      eo.auth.error_class = 'no_token';
+      eo.error_class = 'auth';
+      return finish(false);
+    }
+    eo.auth.ok = true;
+  } catch (e) {
+    eo.auth = { status: 0, error_class: errorClass(e) };
+    eo.error_class = 'auth';
+    return finish(false);
+  }
+
+  // 2) validate (a preflight: a 404/405 means the registry has no validate step here, not a failure)
+  try {
+    const v = await postJson(fetchFn, `${REGISTRY_BASE}${REGISTRY_VALIDATE_PATH}`, body, { authorization: `Bearer ${token}` });
+    const issues = cleanIssues(v.json);
+    const valid = v.ok ? v.json?.valid !== false : null;
+    eo.validate = { status: v.status, valid, issues };
+    if (v.ok && v.json?.valid === false) {
+      eo.error_class = 'validate';
+      eo.publish = { skipped: true, reason: 'validate_failed' };
+      return finish(false);
+    }
+  } catch (e) {
+    eo.validate = { status: 0, valid: null, issues: [], error_class: errorClass(e) };
+  }
+
+  // 3) publish the manifest
+  try {
+    const p = await postJson(fetchFn, `${REGISTRY_BASE}${REGISTRY_PUBLISH_PATH}`, body, { authorization: `Bearer ${token}` });
+    if (p.ok) {
+      eo.publish = { status: p.status, server_id: serverIdOf(p.json) };
+      eo.published_at = publishedAtOf(p.json, at);
+      return finish(true);
+    }
+    eo.publish = { status: p.status, error_class: errorClass(p.status) };
+    eo.error_class = 'publish';
+  } catch (e) {
+    eo.publish = { status: 0, error_class: errorClass(e) };
+    eo.error_class = 'publish';
+  }
+  return finish(false);
+}
+
+/** v54: signs the current timestamp and publishes ONE named entry, a list of entries, or (no
+ *  `entry`) every entry in REGISTRY_ENTRIES in sequence: each one runs /v0.1/auth/http ->
+ *  registry_token, /v0.1/validate, /v0.1/publish with its own manifest. Never throws, never
+ *  returns the private key or the token, class-only errors. A failure on one entry does not stop
+ *  the next (each has its own result under `entries`); top-level ok is true only when every
+ *  requested entry published. For a single-entry run the entry's fields are mirrored at the top
+ *  level (name, auth, validate, publish, error_class) so v53-shaped callers keep working. */
+export async function publish(env, { fetchImpl = null, now = () => new Date(), entry = null } = {}) {
   const fetchFn = fetchImpl ?? globalThis.fetch;
   const nowDate = now instanceof Date ? now : now();
   const at = new Date(nowDate instanceof Date ? nowDate.getTime() : Date.now()).toISOString();
   const version = BOARD_VERSION;
-  const name = REGISTRY_SERVER_NAME;
-  const out = { ok: false, version, name, auth: null, validate: null, publish: null, at };
+  const sel = normalizeEntryArg(entry);
+  if (sel.error) {
+    return {
+      ok: false, version, error_class: 'unknown_entry', valid_entries: REGISTRY_ENTRY_NAMES.slice(),
+      entries: [], published: 0, failed: 0, name: null, auth: null, validate: null, publish: null, at,
+    };
+  }
+  const names = sel.entries;
+  const multi = names.length > 1;
+  const out = {
+    ok: false, version, name: multi ? null : names[0], published: 0, failed: 0,
+    entries: [], auth: null, validate: null, publish: null, at,
+  };
 
   if (!env?.DB) {
     out.error_class = 'storage';
@@ -338,95 +576,63 @@ export async function publish(env, { fetchImpl = null, now = () => new Date() } 
     key = await ensureKey(env);
   } catch {
     out.error_class = 'storage';
-    await recordPublish(env, at, 0, out);
-    return out;
-  }
-  const timestamp = formatRegistryTimestamp(at);
-  let signed_timestamp;
-  try {
-    signed_timestamp = await signTimestamp(key.pkcs8_b64, timestamp);
-  } catch {
-    out.error_class = 'sign';
-    await recordPublish(env, at, 0, out);
-    return out;
-  }
-  const body = manifest(version);
-
-  // 1) auth/http -> registry_token
-  let token = null;
-  try {
-    const auth = await postJson(fetchFn, `${REGISTRY_BASE}${REGISTRY_AUTH_PATH}`, { domain: REGISTRY_DOMAIN, timestamp, signed_timestamp }, {});
-    out.auth = { status: auth.status };
-    if (!auth.ok) {
-      out.auth.error_class = errorClass(auth.status);
-      out.error_class = 'auth';
-      await recordPublish(env, at, 0, out);
-      return out;
-    }
-    token = extractRegistryToken(auth.json);
-    if (!token) {
-      out.auth.error_class = 'no_token';
-      out.error_class = 'auth';
-      await recordPublish(env, at, 0, out);
-      return out;
-    }
-    out.auth.ok = true;
-  } catch (e) {
-    out.auth = { status: 0, error_class: errorClass(e) };
-    out.error_class = 'auth';
-    await recordPublish(env, at, 0, out);
+    await recordPublish(env, at, 0, { ...out, entry: 'all', name: REGISTRY_ENTRY_NAMES.join(',') });
     return out;
   }
 
-  // 2) validate (a preflight: a 404/405 means the registry has no validate step here, not a failure)
-  try {
-    const v = await postJson(fetchFn, `${REGISTRY_BASE}${REGISTRY_VALIDATE_PATH}`, body, { authorization: `Bearer ${token}` });
-    const issues = cleanIssues(v.json);
-    const valid = v.ok ? v.json?.valid !== false : null;
-    out.validate = { status: v.status, valid, issues };
-    if (v.ok && v.json?.valid === false) {
-      out.error_class = 'validate';
-      out.publish = { skipped: true, reason: 'validate_failed' };
-      await recordPublish(env, at, 0, out);
-      return out;
-    }
-  } catch (e) {
-    out.validate = { status: 0, valid: null, issues: [], error_class: errorClass(e) };
+  for (const n of names) {
+    const def = registryEntry(n);
+    const eo = await publishEntry({ env, key, fetchFn, at, version, def });
+    out.entries.push(eo);
   }
-
-  // 3) publish the manifest
-  try {
-    const p = await postJson(fetchFn, `${REGISTRY_BASE}${REGISTRY_PUBLISH_PATH}`, body, { authorization: `Bearer ${token}` });
-    if (p.ok) {
-      out.ok = true;
-      out.publish = { status: p.status, server_id: serverIdOf(p.json) };
-    } else {
-      out.publish = { status: p.status, error_class: errorClass(p.status) };
-      out.error_class = 'publish';
-    }
-  } catch (e) {
-    out.publish = { status: 0, error_class: errorClass(e) };
-    out.error_class = 'publish';
+  out.published = out.entries.filter((e) => e.ok).length;
+  out.failed = out.entries.length - out.published;
+  out.ok = out.failed === 0 && out.entries.length > 0;
+  if (!multi && out.entries.length === 1) {
+    const eo = out.entries[0];
+    out.name = eo.name;
+    out.auth = eo.auth;
+    out.validate = eo.validate;
+    out.publish = eo.publish;
+    out.published_at = eo.published_at ?? null;
+    if (eo.error_class) out.error_class = eo.error_class;
+  } else {
+    const firstFail = out.entries.find((e) => !e.ok);
+    if (firstFail) out.error_class = firstFail.error_class ?? 'publish';
   }
-  await recordPublish(env, at, out.ok ? 1 : 0, out);
   return out;
 }
 
-/** HTTP status for a publish() result: 200 published, 503 storage unavailable, else 502. */
+/** HTTP status for a publish() result: 200 published, 400 bad/unknown entry, 503 storage
+ *  unavailable, else 502. */
 export function registryPublishHttpStatus(out) {
   if (out?.ok) return 200;
   if (out?.error_class === 'storage') return 503;
+  if (out?.error_class === 'unknown_entry' || out?.error_class === 'bad_request') return 400;
   return 502;
 }
 
 /** GET /api/registry/status: everything about the listing EXCEPT the private key — the namespace,
- *  the auth domain and marker URL, the public key the marker serves, the manifest, and the last
- *  publish attempt. Never throws. */
+ *  every entry (v54) with its manifest and its LAST PUBLISH RESULT (name, version, published_at,
+ *  ok, at, server_id, error_class), the auth domain and marker URL, the public key the marker
+ *  serves, the default entry's manifest and the last publish attempt. Never throws. */
 export async function registryStatus(env) {
+  const states = await entryStates(env);
+  const entries = registryEntries(BOARD_VERSION).map((e) => ({
+    entry: e.entry,
+    name: e.name,
+    title: e.title,
+    description: e.description,
+    manifest: e.manifest,
+    last_publish: states[e.entry] ?? null,
+  }));
   const out = {
     ok: true,
     version: BOARD_VERSION,
-    namespace: REGISTRY_SERVER_NAME,
+    namespace: REGISTRY_NAMESPACE,
+    default_entry: REGISTRY_DEFAULT_ENTRY,
+    entries,
+    entries_published: entries.filter((e) => e.last_publish?.ok === true).length,
     auth_domain: REGISTRY_DOMAIN,
     auth_url: `${BOARD_CANONICAL_ORIGIN}${REGISTRY_MARKER_PATH}`,
     public_key_b64: MCP_REGISTRY_HTTP_PUBKEY,

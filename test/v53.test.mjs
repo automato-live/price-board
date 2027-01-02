@@ -7,12 +7,12 @@
 //   3. wellKnownAuth / GET /.well-known/mcp-registry-auth: handled FIRST in fetch, text/plain
 //      "v=MCPv1; k=ed25519; p=<pub>\n", Cache-Control public, max-age=300, 503 class-only on a
 //      failed D1 read;
-//   4. manifest(version) == registry/server.json, name/url/description rules, version 53.0.0;
+//   4. manifest(version) == registry/server.json, name/url/description rules, version 54.0.0;
 //   5. publish(): /v0.1/auth/http -> token, /v0.1/validate, /v0.1/publish; ok row and failing row
 //      in mcp_registry_publish (class-only errors, last 10 kept), no key or token in any output;
 //   6. routes: GET /api/registry/status (never the private key), POST /api/registry/publish
 //      (one run in flight at a time), 405/204/OPTIONS;
-//   7. docs wiring: version 53.0.0 everywhere, llms.txt + /api-docs + the /mcp page name the
+//   7. docs wiring: version 54.0.0 everywhere, llms.txt + /api-docs + the /mcp page name the
 //      registry listing and /.well-known/mcp-registry-auth; npm test runs this file.
 //
 // Storage and fetch are mocked; no network and no real D1.
@@ -119,12 +119,14 @@ function mockFetch(handlers) {
 }
 
 const freshWorker = async (tag) => (await import(`../worker/index.js?t=v53-${tag}`)).default;
-const call = async (worker, env, pathName, method = 'GET') => {
-  const res = await worker.fetch(new Request(ORIGIN + pathName, { method }), env, { waitUntil: (p) => p });
+const call = async (worker, env, pathName, method = 'GET', body = undefined) => {
+  const init = { method };
+  if (body !== undefined) { init.body = typeof body === 'string' ? body : JSON.stringify(body); init.headers = { 'content-type': 'application/json' }; }
+  const res = await worker.fetch(new Request(ORIGIN + pathName, init), env, { waitUntil: (p) => p });
   const text = await res.text();
-  let body = null;
-  try { body = JSON.parse(text); } catch { /* text */ }
-  return { res, text, body };
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch { /* text */ }
+  return { res, text, body: parsed };
 };
 
 const spkiFromRaw = (rawB64) => crypto.createPublicKey({
@@ -135,10 +137,14 @@ const spkiFromRaw = (rawB64) => crypto.createPublicKey({
 const verifyHex = (pubB64, msg, sigHex) => crypto.verify(null, Buffer.from(msg, 'utf8'), spkiFromRaw(pubB64), Buffer.from(sigHex, 'hex'));
 
 // ── 1. manifest and version ──
-await test('manifest: equals registry/server.json, version 53.0.0, name/namespace/remote, description <= 100 chars', () => {
-  assert.deepEqual(manifest('53.0.0'), SERVER_JSON, 'manifest(53.0.0) is the checked-in registry/server.json');
-  assert.deepEqual(REGISTRY_SERVER_JSON, SERVER_JSON);
-  assert.equal(SERVER_JSON.version, '53.0.0');
+await test('manifest: equals registry/server.json, version 54.0.0, name/namespace/remote, description <= 100 chars', () => {
+  // v54: registry/server.json is the default entry's manifest plus the entries list; what is published is the manifest alone
+  const DEFAULT_MANIFEST = (({ entries, ...rest }) => rest)(SERVER_JSON);
+  assert.deepEqual(manifest('54.0.0'), DEFAULT_MANIFEST, 'manifest(54.0.0) is the checked-in registry/server.json minus its v54 entries list');
+  assert.equal(Array.isArray(SERVER_JSON.entries), true);
+  assert.deepEqual(SERVER_JSON.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
+  assert.deepEqual(REGISTRY_SERVER_JSON, DEFAULT_MANIFEST);
+  assert.equal(SERVER_JSON.version, '54.0.0');
   assert.equal(SERVER_JSON.version, PKG.version);
   assert.equal(SERVER_JSON.version, BOARD_VERSION);
   assert.equal(SERVER_JSON.$schema, REGISTRY_SCHEMA);
@@ -276,15 +282,15 @@ await test('formatRegistryTimestamp: RFC3339 UTC, second precision, no fractiona
 const okHandlers = () => [
   [/\/v0\.1\/auth\/http$/, { status: 200, body: { registry_token: 'tok-registry-secret-123456' } }],
   [/\/v0\.1\/validate$/, { status: 200, body: { valid: true, issues: [] } }],
-  [/\/v0\.1\/publish$/, { status: 200, body: { server: { id: 'dev.workers.automato.app-runway/price-board', version: '53.0.0' } } }],
+  [/\/v0\.1\/publish$/, { status: 200, body: { server: { id: 'dev.workers.automato.app-runway/price-board', version: '54.0.0' } } }],
 ];
 
 await test('publish(): signs the timestamp sent, auth -> validate -> publish, stores an ok row, no key or token in the output', async () => {
   const { db, state } = fakeRegistryDB();
   const mf = mockFetch(okHandlers());
-  const out = await publish({ DB: db }, { fetchImpl: mf, now: () => new Date('2027-01-02T05:06:07.891Z') });
+  const out = await publish({ DB: db }, { fetchImpl: mf, entry: 'price-board', now: () => new Date('2027-01-02T05:06:07.891Z') });
   assert.equal(out.ok, true);
-  assert.equal(out.version, '53.0.0');
+  assert.equal(out.version, '54.0.0');
   assert.equal(out.name, REGISTRY_SERVER_NAME);
   assert.deepEqual(out.auth, { status: 200, ok: true });
   assert.deepEqual(out.validate, { status: 200, valid: true, issues: [] });
@@ -302,8 +308,8 @@ await test('publish(): signs the timestamp sent, auth -> validate -> publish, st
   assert.match(a.signed_timestamp, /^[0-9a-f]{128}$/);
   assert.equal(verifyHex(state.key.pub_b64, a.timestamp, a.signed_timestamp), true);
   // validate and publish carry the manifest and the bearer token
-  assert.deepEqual(mf.calls[1].body, SERVER_JSON);
-  assert.deepEqual(mf.calls[2].body, SERVER_JSON);
+  assert.deepEqual(mf.calls[1].body, manifest('54.0.0'));
+  assert.deepEqual(mf.calls[2].body, manifest('54.0.0'));
   assert.equal(mf.calls[1].headers.authorization, 'Bearer tok-registry-secret-123456');
   assert.equal(mf.calls[2].headers.authorization, 'Bearer tok-registry-secret-123456');
   // the row: ok = 1, steps JSON, never the token or the private key
@@ -324,7 +330,7 @@ await test('publish(): signs the timestamp sent, auth -> validate -> publish, st
 await test('publish(): a failing auth stores ok=0 with a class-only error and no upstream text', async () => {
   const { db, state } = fakeRegistryDB();
   const mf = mockFetch([[/\/v0\.1\/auth\/http$/, { status: 401, body: { error: 'signature invalid: raw upstream sentence' } }]]);
-  const out = await publish({ DB: db }, { fetchImpl: mf, now: () => new Date('2027-01-02T06:00:00Z') });
+  const out = await publish({ DB: db }, { fetchImpl: mf, entry: 'price-board', now: () => new Date('2027-01-02T06:00:00Z') });
   assert.equal(out.ok, false);
   assert.equal(out.error_class, 'auth');
   assert.equal(out.auth.status, 401);
@@ -343,14 +349,14 @@ await test('publish(): a failing auth stores ok=0 with a class-only error and no
 await test('publish(): a tokenless auth 200, a thrown timeout and a failing publish are class-only; storage is 503', async () => {
   const { db, state } = fakeRegistryDB();
   const noToken = mockFetch([[/\/v0\.1\/auth\/http$/, { status: 200, body: { ok: true } }]]);
-  const a = await publish({ DB: db }, { fetchImpl: noToken });
+  const a = await publish({ DB: db }, { fetchImpl: noToken, entry: 'price-board' });
   assert.equal(a.ok, false);
   assert.equal(a.auth.error_class, 'no_token');
   assert.equal(a.error_class, 'auth');
 
   const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' });
   const timedOut = mockFetch([[/\/v0\.1\/auth\/http$/, { throw: timeoutErr }]]);
-  const b = await publish({ DB: db }, { fetchImpl: timedOut });
+  const b = await publish({ DB: db }, { fetchImpl: timedOut, entry: 'price-board' });
   assert.equal(b.ok, false);
   assert.equal(b.auth.status, 0);
   assert.equal(b.auth.error_class, 'timeout');
@@ -361,7 +367,7 @@ await test('publish(): a tokenless auth 200, a thrown timeout and a failing publ
     [/\/v0\.1\/validate$/, { status: 200, body: { valid: true, issues: [] } }],
     [/\/v0\.1\/publish$/, { status: 409, body: { error: 'version already exists: raw text' } }],
   ]);
-  const c = await publish({ DB: db }, { fetchImpl: pubFail });
+  const c = await publish({ DB: db }, { fetchImpl: pubFail, entry: 'price-board' });
   assert.equal(c.ok, false);
   assert.equal(c.error_class, 'publish');
   assert.equal(c.publish.status, 409);
@@ -385,7 +391,7 @@ await test('publish(): validate valid:false stops before publish, its issues are
     [/\/v0\.1\/validate$/, { status: 200, body: { valid: false, issues: [{ path: ['remotes', 0], message: long }, 'short issue'] } }],
     [/\/v0\.1\/publish$/, { status: 200, body: {} }],
   ]);
-  const out = await publish({ DB: db }, { fetchImpl: mf });
+  const out = await publish({ DB: db }, { fetchImpl: mf, entry: 'price-board' });
   assert.equal(out.ok, false);
   assert.equal(out.error_class, 'validate');
   assert.equal(out.validate.valid, false);
@@ -401,7 +407,7 @@ await test('publish(): validate valid:false stops before publish, its issues are
 await test('publish(): keeps at most the last 10 rows in mcp_registry_publish', async () => {
   const { db, state } = fakeRegistryDB();
   for (let i = 0; i < 12; i++) {
-    const out = await publish({ DB: db }, { fetchImpl: mockFetch(okHandlers()), now: () => new Date(Date.UTC(2027, 0, 2, 0, 0, i)) });
+    const out = await publish({ DB: db }, { fetchImpl: mockFetch(okHandlers()), entry: 'price-board', now: () => new Date(Date.UTC(2027, 0, 2, 0, 0, i)) });
     assert.equal(out.ok, true);
   }
   assert.equal(state.publishes.length, 10);
@@ -477,15 +483,17 @@ await test('worker: GET /api/registry/status — listing metadata, never the pri
   assert.equal(r.res.status, 200);
   assert.equal(r.res.headers.get('cache-control'), 'no-store');
   assert.equal(r.body.ok, true);
-  assert.equal(r.body.version, '53.0.0');
-  assert.equal(r.body.namespace, REGISTRY_SERVER_NAME);
+  assert.equal(r.body.version, '54.0.0');
+  assert.equal(r.body.namespace, 'dev.workers.automato.app-runway');
+  assert.equal(r.body.default_entry, 'price-board');
+  assert.deepEqual(r.body.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
   assert.equal(r.body.auth_domain, REGISTRY_DOMAIN);
   assert.equal(r.body.auth_url, `${ORIGIN}/.well-known/mcp-registry-auth`);
   assert.equal(r.body.public_key_b64, state.key.pub_b64);
   assert.equal(r.body.key_source, 'd1');
   assert.equal(r.body.auth_record, `v=MCPv1; k=ed25519; p=${state.key.pub_b64}\n`);
   assert.equal(r.body.key_created_at, state.key.created_at);
-  assert.deepEqual(r.body.manifest, SERVER_JSON);
+  assert.deepEqual(r.body.manifest, manifest('54.0.0'));
   assert.equal(r.body.last_publish, null);
   const blob = JSON.stringify(r.body);
   assert.ok(!blob.includes(state.key.pkcs8_b64), 'never the private key');
@@ -496,6 +504,7 @@ await test('worker: GET /api/registry/status — listing metadata, never the pri
   globalThis.fetch = mf;
   const pub = await call(worker, env, '/api/registry/publish', 'POST');
   assert.equal(pub.res.status, 200);
+  assert.equal(pub.body.ok, true);
   assert.equal(pub.body.ok, true);
   const r2 = await call(worker, env, '/api/registry/status');
   assert.equal(r2.body.last_publish.ok, true);
@@ -527,8 +536,9 @@ await test('worker: POST /api/registry/publish publishes (200), answers 405 on G
     return new Response('not stubbed', { status: 404 });
   };
   globalThis.fetch = slow;
-  const p1 = call(worker, env, '/api/registry/publish', 'POST');
-  const p2 = call(worker, env, '/api/registry/publish', 'POST');
+  const ONE = JSON.stringify({ entry: 'price-board' });
+  const p1 = call(worker, env, '/api/registry/publish', 'POST', ONE);
+  const p2 = call(worker, env, '/api/registry/publish', 'POST', ONE);
   await new Promise((r) => setTimeout(r, 20));
   release();
   const [a, b] = await Promise.all([p1, p2]);
@@ -541,13 +551,13 @@ await test('worker: POST /api/registry/publish publishes (200), answers 405 on G
   assert.equal(a.body.publish.server_id, REGISTRY_SERVER_NAME);
   // the /registry/publish alias answers the same way, a fresh run after the first finished
   globalThis.fetch = mockFetch(okHandlers());
-  const alias = await call(worker, env, '/registry/publish', 'POST');
+  const alias = await call(worker, env, '/registry/publish', 'POST', ONE);
   assert.equal(alias.res.status, 200);
   assert.equal(alias.body.ok, true);
   assert.equal(state.publishes.length, 2);
   // a failing publish answers 502 with the structured body
   globalThis.fetch = mockFetch([[/\/v0\.1\/auth\/http$/, { status: 401, body: { error: 'nope' } }]]);
-  const bad = await call(worker, env, '/api/registry/publish', 'POST');
+  const bad = await call(worker, env, '/api/registry/publish', 'POST', ONE);
   assert.equal(bad.res.status, 502);
   assert.equal(bad.body.ok, false);
   assert.equal(bad.body.error_class, 'auth');
@@ -562,12 +572,12 @@ await test('worker: status and publish are wired in the endpoint list and the 40
 });
 
 // ── 7. docs wiring ──
-await test('docs wiring: version 53.0.0 in package.json / BOARD_VERSION / server card / registry manifest; llms.txt, /api-docs and the /mcp page name the registry listing and the marker', () => {
-  assert.equal(PKG.version, '53.0.0');
-  assert.equal(BOARD_VERSION, '53.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '53.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '53.0.0');
-  assert.ok(PKG.description.startsWith('v53'), 'package.json describes v53');
+await test('docs wiring: version 54.0.0 in package.json / BOARD_VERSION / server card / registry manifest; llms.txt, /api-docs and the /mcp page name the registry listing and the marker', () => {
+  assert.equal(PKG.version, '54.0.0');
+  assert.equal(BOARD_VERSION, '54.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '54.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '54.0.0');
+  assert.ok(PKG.description.startsWith('v54'), 'package.json describes v54');
   assert.ok(PKG.scripts.test.includes('test/v53.test.mjs'), 'npm test runs test/v53.test.mjs');
   const llms = llmsTxt({ origin: ORIGIN, fetchedAt: '2027-01-02T06:00:00.000Z' });
   assert.ok(llms.includes('OFFICIAL MCP REGISTRY'), 'llms.txt names the Official MCP Registry listing');
@@ -589,7 +599,7 @@ await test('docs wiring: version 53.0.0 in package.json / BOARD_VERSION / server
   assert.equal(desc.registry.name, REGISTRY_SERVER_NAME);
   assert.equal(desc.registry.auth_marker, `${ORIGIN}/.well-known/mcp-registry-auth`);
   assert.equal(desc.registry.status, `${ORIGIN}/api/registry/status`);
-  assert.equal(desc.registry.manifest_version, '53.0.0');
+  assert.equal(desc.registry.manifest_version, '54.0.0');
   assert.ok(MCP_SRC.includes('registry: {'), 'the MCP description carries the registry block');
 });
 

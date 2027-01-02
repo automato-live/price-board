@@ -178,8 +178,15 @@ export async function publishServer({
 export function readServerJson(manifestPath) {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const file = manifestPath || path.join(here, '..', 'registry', 'server.json');
-  const raw = fs.readFileSync(file, 'utf8');
-  JSON.parse(raw); // must be valid JSON before we send it
+  let raw = fs.readFileSync(file, 'utf8');
+  const doc = JSON.parse(raw); // must be valid JSON before we send it
+  // v54: registry/server.json carries the entries list; what is POSTed to the registry is ONE
+  // entry's manifest, so the repo-only entries key is dropped here (the worker publishes each
+  // entry from worker/registry.js manifest(version, entry)).
+  if (doc && typeof doc === 'object' && 'entries' in doc) {
+    delete doc.entries;
+    raw = JSON.stringify(doc, null, 2) + '\n';
+  }
   return { file, raw };
 }
 

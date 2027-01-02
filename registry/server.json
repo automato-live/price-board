@@ -3,7 +3,7 @@
   "name": "dev.workers.automato.app-runway/price-board",
   "title": "Inference Price Board",
   "description": "Free keyless live LLM inference prices: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; MCP tools.",
-  "version": "53.0.0",
+  "version": "54.0.0",
   "websiteUrl": "https://app-runway.automato.workers.dev",
   "repository": {
     "url": "https://github.com/automato-live/price-board",
@@ -13,6 +13,20 @@
     {
       "type": "streamable-http",
       "url": "https://app-runway.automato.workers.dev/mcp"
+    }
+  ],
+  "entries": [
+    {
+      "entry": "price-board",
+      "name": "dev.workers.automato.app-runway/price-board",
+      "title": "Inference Price Board",
+      "description": "Free keyless live LLM inference prices: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; MCP tools."
+    },
+    {
+      "entry": "inference-prices",
+      "name": "dev.workers.automato.app-runway/inference-prices",
+      "title": "Inference Prices",
+      "description": "Live LLM inference prices per 1M tokens: Venice, OpenRouter, AntSeed, Surplus, DeepInfra; free MCP."
     }
   ]
 }

@@ -2,7 +2,12 @@
 
 `server.json` is the manifest for the Official MCP Registry (https://registry.modelcontextprotocol.io),
 schema `2025-12-11`, published under the domain-verified namespace
-`dev.workers.automato.app-runway/price-board`. `test/registry.test.mjs` checks it against that
+`dev.workers.automato.app-runway`. From v54 it carries the two named entries the worker publishes
+(`entries`: `price-board` -> `dev.workers.automato.app-runway/price-board`, and
+`inference-prices` -> `dev.workers.automato.app-runway/inference-prices`), with the first entry's
+manifest at the top level: the registry's search matches the server NAME only, so a second name
+that contains `inference-prices` is what makes the board findable by that search.
+`test/v54.test.mjs` keeps this file equal to `registryServerJson(BOARD_VERSION)`. `test/registry.test.mjs` checks it against that
 schema's rules and against the board's own constants (name = reverse-DNS of the board host, version
 = package.json / BOARD_VERSION, the one streamable-http remote = `https://app-runway.automato.workers.dev/mcp`).
 
@@ -30,7 +35,9 @@ path in (`--key` or `MCP_REGISTRY_KEY_PEM`):
 
 The helper signs the current UTC timestamp as `YYYY-MM-DDTHH:MM:SSZ` (second precision, no
 milliseconds), POSTs `{domain, timestamp, signed_timestamp}` to `/v0.1/auth/http`, and POSTs the
-manifest verbatim to `/v0/publish` with `Authorization: Bearer <registry_token>`.
+manifest to `/v0/publish` with `Authorization: Bearer <registry_token>` (v54: `readServerJson` drops the
+repo-only `entries` list, so the body is one entry's manifest — the default `price-board` entry; use
+`POST /api/registry/publish {"entry":"inference-prices"}` for the other).
 Bump `server.json`'s version (and `package.json` / `BOARD_VERSION`, which tests keep equal) before
 re-publishing: the registry rejects a version it already has.
 
@@ -52,7 +59,7 @@ the signature against the pubkey written into `worker/mcp.js`.
 If you keep the signing key in a private store outside the repo instead, use
 `scripts/registry-publish.mjs --key <pem>` (see above) and do not rotate.
 
-## Publishing from inside the worker (v53 — the live path)
+## Publishing from inside the worker (v53/v54 — the live path)
 
 The worker publishes itself, with no key anywhere in the repo:
 
@@ -73,9 +80,25 @@ The worker publishes itself, with no key anywhere in the repo:
   — 200 published, 502 upstream failure, 503 storage — never the private key or the token. One run
   is in flight at a time (a second call awaits the same run); the last 10 attempts are kept in D1
   table `mcp_registry_publish` (`at`, `ok`, `steps`).
-- `GET /api/registry/status` shows the listing without the private key: namespace, auth domain,
-  auth URL, `public_key_b64`, `key_source`, `auth_record`, `key_created_at`, the manifest and
+- v54: **multi-entry**. The registry searches the server NAME only, so one entry named `price-board`
+  is found by "price-board" and nothing a stranger types. `REGISTRY_ENTRIES` in `worker/registry.js`
+  is the list the worker publishes: `price-board` (`.../price-board`, title "Inference Price Board")
+  and `inference-prices` (`.../inference-prices`, title "Inference Prices"). `POST
+  /api/registry/publish` takes an optional JSON body `{"entry":"inference-prices"}` (a short entry
+  name, a full registry name, or `{"entries":[...]}`) to publish just those; with no body (or
+  `{"entry":"all"}`) it publishes every entry in sequence, each with its own auth/validate/publish.
+  It answers `{ok, version, name, published, failed, entries:[{entry, name, ok, version, auth,
+  validate, publish, published_at, error_class, at}], auth, validate, publish, at}`; a single-entry
+  run also mirrors the entry's fields at the top level. An unknown entry is 400 `unknown_entry` (with
+  `valid_entries`, no upstream call), a non-JSON body 400 `bad_request`. Each entry's last result
+  (name, version, ok, at, published_at, server_id, error_class) is kept in D1 table
+  `mcp_registry_entries`.
+- `GET /api/registry/status` shows the listing without the private key: namespace, default_entry,
+  `entries` (every named entry with its manifest and `last_publish` {name, version, ok, at,
+  published_at, server_id, error_class}), `entries_published`, auth domain, auth URL,
+  `public_key_b64`, `key_source`, `auth_record`, `key_created_at`, the default entry's manifest and
   `last_publish`.
 
-`worker/registry.js` `manifest(version)` is the object published; `registry/server.json` is the same
-object checked in (test/v53.test.mjs asserts they are equal).
+`worker/registry.js` `manifest(version, entry)` is the object published for one entry (default
+`price-board`); `registry/server.json` is `registryServerJson(version)` checked in (its `entries`
+list plus the default entry's manifest at the top level; test/v54.test.mjs asserts they are equal).
