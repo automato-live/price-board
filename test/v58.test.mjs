@@ -14,15 +14,15 @@
 //   1. an OUTPUT-only doubling on a basket model's non-cheapest posted-list venue is a change pick
 //      (pick_kind posted_list_venue_price_move, named_move {venue, field output, from, to, +100%});
 //   2. an input move on a non-cheapest posted-list venue is picked too;
-//   3. a cheapest-posted-list move still wins over a venue-move pick (v39 kept);
+//   3. (v59) the largest |%| posted-list move wins across the pool; a cheapest move that is the biggest keeps pick_kind both_day_venue_cheapest_move;
 //   4. AntSeed ask moves and Surplus spot moves are never a pick (nulls never 0);
 //   5. the power-of-ten guard still skips a venue that moved 10^k on BOTH sides, and does not skip
 //      an output-only 10^k move (same rule as before);
 //   6. when no basket model moved, a posted-list move on a NON-basket model is the pick
-//      (pick_scope outside_basket), ranked by the largest |USD| move like the brief;
+//      (pick_scope outside_basket); (v59) outside moves now rank in the same pool as basket moves;
 //   7. a truly quiet day still names the v56 quiet-day gap (pick_scope absent, no named_move);
 //   8. /api/finding and /api/daily-brief agree on the same stored pair (worker routes);
-//   9. the page and card name the venue, field and from -> to; docs wiring and version 58.0.0.
+//   9. the page and card name the venue, field and from -> to; docs wiring and version 59.0.0.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -150,21 +150,28 @@ await test('v58 an INPUT move on a posted-list venue that is not the cheapest on
 });
 
 // ── 3. ranking ──
-await test('v58 ranking: a cheapest-posted-list move (v39) still wins over a venue-move pick; among venue moves the largest |pct| wins; then the spread, then the basket order', () => {
+await test('v58 ranking (v59 pool): the largest |pct| posted-list move wins — gpt-4o +100% beats gpt-5 cheapest cut -50%; a cheapest move that IS the biggest keeps pick_kind both_day_venue_cheapest_move', () => {
   const prev = snap(D1, BASE);
   // gpt-4o: OpenRouter output doubled (+100%). gpt-5: Venice (the cheapest) input cut 1 -> 0.5.
   const cur = snap(D2, mapRow(mapRow(BASE, 'gpt-4o', (r) => ({ ...r, o: [2, 16] })), 'gpt-5', (r) => ({ ...r, v: [0.5, 4] })));
   const f = findingFor(prev, cur);
-  assert.equal(f.pick_kind, 'both_day_venue_cheapest_move', 'a cheapest-price move outranks a venue-move pick');
-  assert.equal(f.pick.slug, 'gpt-5');
-  assert.equal(f.pick_reason, 'posted_list_cheapest_price_moved_on_both_day_venues');
+  // v59: one pool across all models, ranked largest |%| first — +100% beats -50%
+  assert.equal(f.pick_kind, 'posted_list_venue_price_move', 'v59: the biggest posted-list move is the pick');
+  assert.equal(f.pick.slug, 'gpt-4o');
+  assert.equal(f.pick_reason, 'posted_list_venue_price_moved_on_both_day_venues');
   assert.equal(f.change_counts.basket_models_with_posted_list_move, 2, 'both changed models count');
   assert.equal(f.change_counts.basket_models_with_cheapest_posted_list_move, 1);
-  assert.ok(f.named_move, 'the cheapest-price pick carries named_move too');
-  assert.equal(f.named_move.venue, 'venice');
-  assert.equal(f.named_move.field, 'input');
-  assert.equal(f.change.moved_venue.venue, 'venice', 'v39 moved_venue is unchanged');
-  assert.ok(f.headline.includes('Venice cut gpt-5 input from $1.00 to $0.50'), f.headline);
+  assert.ok(f.named_move, 'the pick carries named_move');
+  assert.equal(f.named_move.venue, 'openrouter');
+  assert.equal(f.named_move.field, 'output');
+  assert.ok(f.headline.includes('OpenRouter raised gpt-4o output from $8.00 to $16.00'), f.headline);
+  // the cheapest move alone (no bigger move elsewhere): pick_kind stays both_day_venue_cheapest_move
+  const alone = findingFor(prev, snap(D2, mapRow(BASE, 'gpt-5', (r) => ({ ...r, v: [0.5, 4] }))));
+  assert.equal(alone.pick_kind, 'both_day_venue_cheapest_move');
+  assert.equal(alone.pick.slug, 'gpt-5');
+  assert.equal(alone.pick_reason, 'posted_list_cheapest_price_moved_on_both_day_venues');
+  assert.equal(alone.change.moved_venue.venue, 'venice', 'v39 moved_venue is unchanged');
+  assert.ok(alone.headline.includes('Venice cut gpt-5 input from $1.00 to $0.50'), alone.headline);
 
   // two venue-move candidates: the larger |pct| wins (gpt-4o +100% vs gpt-5 OpenRouter input +20%)
   const cur2 = snap(D2, mapRow(mapRow(BASE, 'gpt-4o', (r) => ({ ...r, o: [2, 16] })), 'gpt-5', (r) => ({ ...r, o: [6, 20] })));
@@ -283,7 +290,7 @@ await test('v58 the 01-02 live case: no basket model moved, but OpenRouter doubl
   assert.equal(checkTextAgainstBrief(b, b.text).ok, true);
 });
 
-await test('v58 outside the basket: the guard applies, the brief order (largest |USD| move) ranks, and a basket move always beats an outside-basket move', () => {
+await test('v58 outside the basket: the guard applies, and (v59) the biggest posted-list move wins whichever side of the basket it is on', () => {
   const prev = snap(D1, LIVE_BASE);
   // two non-basket moves: gemini-3-8-flash output +4.125 USD (+100%), other-flash input 1.2 -> 1.56 (+30%, +0.36 USD)
   const two = snap(D2, LIVE_BASE.map((r) => {
@@ -300,16 +307,25 @@ await test('v58 outside the basket: the guard applies, the brief order (largest 
   assert.notEqual(fp.pick?.slug, 'gemini-3-8-flash');
   assert.equal(fp.pick_kind, FINDING_QUIET_DAY_KIND, 'the only posted-list move is a guarded suspect: quiet day');
   assert.equal(fp.change_counts.outside_basket_skipped_by_power_of_10_guard, 1);
-  // a basket move wins over a larger outside-basket move
+  // v59: the bigger outside-basket move (+100%) now wins over the smaller basket move (+12.5%)
   const both = snap(D2, LIVE_BASE.map((r) => {
     if (r.s === 'gemini-3-8-flash') return { ...r, o: [1.65, 8.25] };
     if (r.s === 'gpt-4o-mini') return { ...r, o: [2, 9] };
     return r;
   }));
   const fb = findingFor(prev, both);
-  assert.equal(fb.pick.slug, 'gpt-4o-mini');
-  assert.equal(fb.pick_scope, 'basket');
+  assert.equal(fb.pick.slug, 'gemini-3-8-flash', 'v59: the biggest posted-list move wins, basket or not');
+  assert.equal(fb.pick_scope, 'outside_basket');
   assert.equal(fb.named_move.field, 'output');
+  // ...and the basket move still wins when it is the bigger one (+12.5% vs a +5% outside move)
+  const basketBigger = snap(D2, LIVE_BASE.map((r) => {
+    if (r.s === 'other-flash') return { ...r, o: [1.26, 5] };
+    if (r.s === 'gpt-4o-mini') return { ...r, o: [2, 9] };
+    return r;
+  }));
+  const fbb = findingFor(prev, basketBigger);
+  assert.equal(fbb.pick.slug, 'gpt-4o-mini');
+  assert.equal(fbb.pick_scope, 'basket');
   // a model present on one stored day only is never a move
   const added = snap(D2, [...LIVE_BASE, row('brand-new-model', [1, 2], [1, 2])]);
   const fa = findingFor(prev, added);
@@ -414,13 +430,13 @@ await test('v58 findingPageHtml: a venue-move pick prints the venue that moved (
 });
 
 // ── 9. docs + version wiring ──
-await test('v58 wiring: version 58.0.0 everywhere; pick rule names the posted-list venue move key; docs name posted_list_venue_price_move and named_move; npm test runs this file after v57', () => {
-  assert.equal(PKG.version, '58.0.0');
-  assert.equal(BOARD_VERSION, '58.0.0');
-  assert.equal(PREMIUM_VERSION, '58.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '58.0.0');
-  assert.ok(PKG.description.startsWith('v58'));
+await test('v58 wiring: version 59.0.0 everywhere; pick rule names the posted-list venue move key; docs name posted_list_venue_price_move and named_move; npm test runs this file after v57', () => {
+  assert.equal(PKG.version, '59.0.0');
+  assert.equal(BOARD_VERSION, '59.0.0');
+  assert.equal(PREMIUM_VERSION, '59.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '59.0.0');
+  assert.ok(PKG.description.startsWith('v59'));
   assert.equal(FINDING_PICK_RULE.rank.length, 4);
   assert.ok(/posted-list venue stored on BOTH days/.test(FINDING_PICK_RULE.rank[1]));
   assert.ok(/posted_list_venue_price_move/.test(FINDING_PICK_RULE.pick));

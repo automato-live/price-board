@@ -1,4 +1,17 @@
 // worker/finding.js — v33: the day's named finding.
+// v59 (the pick is the BIGGEST posted-list move, matching /api/daily-brief's biggest): v58 still
+//   ranked a basket model's posted-list move ahead of every non-basket model's, so on 01-02 a
+//   basket -1.1% Surplus input cut (deepseek-v4-1-flash-1214) beat gemini-3-8-flash's +100%
+//   OpenRouter output doubling (4.125 -> 8.25) that /api/daily-brief named as its biggest move.
+//   v59 puts every model (basket and non-basket alike) in ONE posted-list move pool — the same
+//   both-days rule, the same power-of-ten guard, the same stale/carried handling — ranked by the
+//   largest absolute % change first, ties by the largest absolute USD per 1M delta, then the
+//   model slug; direction (raised or cut) is not a factor. The pick is the top of that pool
+//   (pick_kind "posted_list_venue_price_move"; "both_day_venue_cheapest_move" when the picked
+//   model's cheapest posted-list price itself moved). Additive keys: posted_list_move_pool
+//   {ranking, models, basket_models, outside_basket_models, top}; rows_compared and the v56
+//   quiet-day widest-spread fallback are unchanged, and /api/daily-brief's named_finding is the
+//   same pick (it reuses dailyFinding).
 // v58 (posted-list price move beats the quiet-day fallback): the picker used to pick a model ONLY
 //   when its CHEAPEST posted-list INPUT moved (change.cheapest_posted_list_change_kind === 'moved'),
 //   so a day where a posted-list venue repriced the model's OUTPUT (or a non-cheapest venue's
@@ -133,7 +146,7 @@ export const FINDING_BOTH_DAY_RULE =
 export const FINDING_PL_MOVE_PICK_KIND = 'posted_list_venue_price_move';
 export const FINDING_PL_MOVE_PICK_REASON = 'posted_list_venue_price_moved_on_both_day_venues';
 export const FINDING_PL_MOVE_RULE =
-  'v58: a basket model whose posted-list venue (Venice, OpenRouter, DeepInfra or the Surplus posted list price — NEVER AntSeed\'s seller ask and NEVER the Surplus live spot ask) stored on BOTH stored days repriced the model\'s INPUT or OUTPUT price is a change pick, named with the venue, the field and from -> to (top-level named_move {venue, label, field, from, to, pct, direction} and change.moved_venues). Ranking: (1) cheapest posted-list input moved (v39, pick_kind "both_day_venue_cheapest_move"), (2) a posted-list venue\'s own input or output price moved (v58, pick_kind "posted_list_venue_price_move", the largest |pct| move first), (3) the largest input spread (spread_max_pct), (4) the fixed basket order. The quiet-day fallback (pick_kind "quiet_day_spread") is used ONLY when no basket model has a posted-list move at all. The power-of-ten guard still skips a candidate whose venue moved by 10^k on BOTH sides.';
+  'v59: ANY model (basket or non-basket alike) whose posted-list venue (Venice, OpenRouter, DeepInfra or the Surplus posted list price — NEVER AntSeed\'s seller ask and NEVER the Surplus live spot ask) stored on BOTH stored days repriced the model\'s INPUT or OUTPUT price is a change pick, named with the venue, the field and from -> to (top-level named_move {venue, label, field, from, to, pct, direction} and change.moved_venues). Every such model goes into ONE pool ranked by: (1) the largest absolute % change of its biggest posted-list move, (2) ties broken by the largest absolute USD per 1M delta of that move, (3) then the model slug; direction (raised or cut) is not a factor. The pick is the top of that pool (pick_kind "posted_list_venue_price_move"; "both_day_venue_cheapest_move" when the picked model\'s cheapest posted-list price itself moved, v39). The quiet-day fallback (pick_kind "quiet_day_spread") is used ONLY when no model has a posted-list move at all. The power-of-ten guard still skips a candidate whose venue moved by 10^k on BOTH sides.';
 
 /** v58: the posted-list moves a model's change carries — venues listed on BOTH stored days whose
  *  own input or output price moved, filtered to the posted-list venues (AntSeed's seller ask and
@@ -202,6 +215,40 @@ export function postedListNamedMove(change, { by = 'pct' } = {}) {
 export function postedListMoveKey(change) {
   const nm = postedListNamedMove(change);
   return nm ? Math.abs(nm.pct ?? 0) : 0;
+}
+
+/** v59: the ranking key of a posted-list move candidate — the model's biggest posted-list move
+ *  (postedListNamedMove: the largest |%| move on a posted-list venue stored on both days) scored
+ *  by its exact |%| change (|to - from| / from * 100), its exact |USD per 1M| delta, then the
+ *  model slug. Direction is never a factor: a raise and a cut of the same size rank the same.
+ *  Null when the candidate has no posted-list move. Pure. */
+export function postedListMoveRank(cand) {
+  const nm = postedListNamedMove(cand?.change);
+  if (!nm) return null;
+  const from = Number(nm.from);
+  const to = Number(nm.to);
+  const finite = Number.isFinite(from) && Number.isFinite(to);
+  const r6 = (n) => Math.round(n * 1e6) / 1e6;
+  const pct = r6(finite && from > 0 ? (Math.abs(to - from) / from) * 100 : Math.abs(nm.pct ?? 0));
+  const delta = r6(finite ? Math.abs(to - from) : Math.abs(nm.delta ?? 0));
+  return { pct, delta, slug: String(cand?.slug ?? '') };
+}
+
+/** v59: the posted-list move ranking rule, carried in the JSON as `posted_list_move_pool.ranking`. */
+export const FINDING_PL_MOVE_RANK_RULE =
+  'posted_list_move_pool.ranking — v59: every posted-list move candidate — basket and non-basket models alike, on a posted-list venue (Venice, OpenRouter, DeepInfra, the Surplus posted list price; NEVER AntSeed\'s seller ask and NEVER the Surplus live spot ask) stored on BOTH stored days — is ranked in ONE pool: (1) largest absolute % change of its biggest posted-list move first, (2) ties broken by the largest absolute USD per 1M delta of that move, (3) then the model slug (A to Z). Direction (raised or cut) is not a factor. The same both-days rule and the same power-of-ten guard apply to every model in the pool.';
+
+/** v59: compare two posted-list move candidates for the pick: largest |%| first, then largest
+ *  |USD delta|, then model slug (A to Z), then the candidate's own order. Pure. */
+export function comparePostedListMoveCandidates(a, b) {
+  const x = postedListMoveRank(a);
+  const y = postedListMoveRank(b);
+  if (!x || !y) return (y ? 1 : 0) - (x ? 1 : 0);
+  if (x.pct !== y.pct) return y.pct - x.pct;
+  if (x.delta !== y.delta) return y.delta - x.delta;
+  const s = x.slug.localeCompare(y.slug);
+  if (s) return s;
+  return (a.order ?? 0) - (b.order ?? 0);
 }
 
 /** v51: what rows_compared counts, said in the JSON itself — the both-days priced-model intersection. */
@@ -345,12 +392,12 @@ export const FINDING_BASIS = {
 export const FINDING_PICK_RULE = {
   pool: 'the fixed popular basket (POPULAR_BASKET, the same basket as /api/index): models whose row exists in the day\'s snapshot and that are listed on at least 3 of the five venues',
   rank: [
-    '1. cheapest posted-list price moved on a venue stored on BOTH days (v39: change.cheapest_posted_list_change_kind is "moved" — the cheapest posted-list input among the venues listed on both stored days is a different number today; a model with no earlier stored day, not listed then, or whose only change is a growing tie (tie_added) does not qualify) — pick_kind "both_day_venue_cheapest_move"',
-    '2. v58: a posted-list venue stored on BOTH days (Venice, OpenRouter, DeepInfra, Surplus posted list — AntSeed\'s seller ask and the Surplus live spot ask excluded) repriced the model\'s input OR output price (change.moved_venues filtered to the posted-list venues: the same posted-list changes /api/daily-brief counts), the largest |pct| move first — pick_kind "posted_list_venue_price_move", named with venue, field and from -> to',
+    '1. v59: ONE posted-list move pool across ALL models (basket and non-basket alike) — a posted-list venue stored on BOTH days (Venice, OpenRouter, DeepInfra, Surplus posted list — AntSeed\'s seller ask and the Surplus live spot ask excluded) repriced the model\'s input OR output price (change.moved_venues filtered to the posted-list venues: the same posted-list changes /api/daily-brief counts), or the cheapest posted-list price moved on a venue stored on BOTH days (v39: change.cheapest_posted_list_change_kind is "moved"). Ranked largest absolute % change first, ties by largest absolute USD per 1M delta, then the model slug; direction (raised or cut) is not a factor. pick_kind "both_day_venue_cheapest_move" when the picked model\'s cheapest posted-list price itself moved, otherwise "posted_list_venue_price_move"',
+    '2. v58: a posted-list venue stored on BOTH days (Venice, OpenRouter, DeepInfra, Surplus posted list — AntSeed\'s seller ask and the Surplus live spot ask excluded) repriced a basket model\'s input OR output price (change.moved_venues filtered to the posted-list venues: the same posted-list changes /api/daily-brief counts) — the same pool as every other model (v59), named with venue, field and from -> to — pick_kind "posted_list_venue_price_move"',
     '3. largest input spread between the cheapest and the most expensive venue (spread_max_pct, descending)',
     '4. the fixed basket order (POPULAR_BASKET) — the deterministic tie-break',
   ],
-  pick: 'v39: a candidate whose cheapest posted-list price itself moved on a venue stored on both days is picked first (pick_kind "both_day_venue_cheapest_move"). v58: failing that, a candidate a posted-list venue stored on both days repriced on input OR output is picked (pick_kind "posted_list_venue_price_move", pick_reason "posted_list_venue_price_moved_on_both_day_venues", top-level named_move {venue, label, field, from, to, pct, direction} = the biggest posted-list move on the picked model) — so the daily finding sees every posted-list change /api/daily-brief counts. If no candidate qualifies there is no change pick and reasons[] says why (no_earlier_stored_day, no_both_day_venue_cheapest_move, tie_added_only, venues_added_unpriced, coverage_growth, unchanged, all_candidates_skipped_by_power_of_10_guard) — the board never fabricates a change out of a venue appearing, disappearing or a growing tie. v56: with no change pick the QUIET-DAY FALLBACK still names a model when one qualifies: the basket model with the widest both-day posted-list spread (pick_kind "quiet_day_spread", pick_reason "no_price_moved_widest_gap", reasons carries quiet_day_fallback, change stays null) — a named gap, never a price move; with no such model either, pick, model and headline are null',
+  pick: 'v59: the pick is the top of ONE posted-list move pool across ALL models (basket and non-basket alike): a model whose posted-list venue stored on both days repriced its input OR output — or whose cheapest posted-list price itself moved on a venue stored on both days (v39, pick_kind "both_day_venue_cheapest_move"; otherwise pick_kind "posted_list_venue_price_move", pick_reason "posted_list_venue_price_moved_on_both_day_venues", top-level named_move {venue, label, field, from, to, pct, direction} = the biggest posted-list move on the picked model). The pool is ranked by the largest absolute % change first, ties by the largest absolute USD per 1M delta, then the model slug; direction (raised or cut) is not a factor. v58: so the daily finding sees every posted-list change /api/daily-brief counts, and the biggest one is the pick. If no candidate qualifies there is no change pick and reasons[] says why (no_earlier_stored_day, no_both_day_venue_cheapest_move, tie_added_only, venues_added_unpriced, coverage_growth, unchanged, all_candidates_skipped_by_power_of_10_guard) — the board never fabricates a change out of a venue appearing, disappearing or a growing tie. v56: with no change pick the QUIET-DAY FALLBACK still names a model when one qualifies: the basket model with the widest both-day posted-list spread (pick_kind "quiet_day_spread", pick_reason "no_price_moved_widest_gap", reasons carries quiet_day_fallback, change stays null) — a named gap, never a price move; with no such model either, pick, model and headline are null',
   guard: 'before a candidate is picked it is skipped when any venue\'s input AND output both moved by an exact power of ten between the two stored days (ratio 10^k, k a non-zero integer, relative tolerance 1e-6 on each side): the suspect move is listed in skipped with reason "exact_power_of_10_both_sides" and the next candidate in the same order is used. power_of_10_scan counts every model x venue row across ALL models in the two stored days that moved the same way (listed, capped at 25). If every candidate is skipped, the top-ranked one is returned with power_of_10_guard.all_candidates_skipped true',
   runners: 'the winner and the next 5 models in the same order (runners), skipping any candidate the power-of-10 guard skipped',
   pin: 'GET /api/finding?day=<YYYY-MM-DD> pins a stored day; the previous stored day before it is the change baseline',
@@ -1481,23 +1528,26 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
   });
   const allSkipped = eligible.length === 0;
 
-  // v39: first pick a model whose cheapest posted-list price itself moved on a posted-list venue
-  // stored on BOTH stored days. v58: failing that, pick a model a posted-list venue stored on both
-  // days repriced on INPUT OR OUTPUT (the same posted-list changes /api/daily-brief counts) — a
-  // posted-list move is a change pick, named with venue, field and from -> to. Otherwise the
-  // v56 quiet-day fallback names the widest gap (or pick stays null with reasons[]).
+  // v39/v58/v59: a model a posted-list venue stored on both days repriced on INPUT OR OUTPUT (the
+  // same posted-list changes /api/daily-brief counts) — or whose cheapest posted-list price itself
+  // moved — is a change pick, named with venue, field and from -> to. v59 ranks every such model
+  // (basket and non-basket alike) in ONE pool and picks the biggest move. Otherwise the v56
+  // quiet-day fallback names the widest gap (or pick stays null with reasons[]).
   const movedEligible = eligible.filter((c) => c.change.cheapest_posted_list_change_kind === 'moved');
   const postedListMovedEligible = eligible.filter((c) => postedListNamedMove(c.change) !== null);
-  const winnerCheapest = movedEligible[0] ?? null;
-  const winnerPostedList = winnerCheapest ? null : (postedListMovedEligible[0] ?? null);
-  // v58: no basket model has a posted-list move -> look OUTSIDE the basket: /api/daily-brief counts
-  // every model's posted-list change, so a posted-list move on a non-basket model (the 01-02
-  // gemini-3-8-flash OpenRouter output doubling) must not read as a quiet day. Same both-days rule,
-  // same power-of-ten guard, posted-list venues only; ranked like the brief (largest |USD| move).
+  // v59: ONE posted-list move pool across ALL models — basket and non-basket alike — ranked by the
+  // largest |%| posted-list move first, ties by the largest |USD delta|, then the model slug (the
+  // way /api/daily-brief ranks its movers). The same both-days rule and the same power-of-ten guard
+  // apply to every model: a non-basket model's move is no longer a fallback behind a smaller basket
+  // move (the 01-02 case: a -1.1% basket cut beat gemini-3-8-flash's +100% OpenRouter doubling).
   const outsideBasket = [];
   let outsideSkipped = 0;
   let outsideMoved = 0;
+  const movePool = [];
   if (prev) {
+    for (const c of eligible) {
+      if (c.change.cheapest_posted_list_change_kind === 'moved' || postedListNamedMove(c.change) !== null) movePool.push(c);
+    }
     const basketKeys = new Set(basket.map((m) => m.key));
     let i = 0;
     for (const [k, curRow] of curByKey) {
@@ -1513,17 +1563,19 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
       cand.rowKey = k;
       cand.outside_basket = true;
       outsideBasket.push(cand);
+      movePool.push(cand);
     }
-    const dk = (c) => postedListNamedMove(c.change, { by: 'delta' });
-    outsideBasket.sort((a, b) => ((dk(b)?.delta ?? 0) - (dk(a)?.delta ?? 0))
-      || (Math.abs(dk(b)?.pct ?? 0) - Math.abs(dk(a)?.pct ?? 0))
-      || String(a.slug).localeCompare(String(b.slug)));
+    outsideBasket.sort(comparePostedListMoveCandidates);
+    movePool.sort(comparePostedListMoveCandidates);
   }
-  const winnerOutside = (!winnerCheapest && !winnerPostedList) ? (outsideBasket[0] ?? null) : null;
-  const winner = winnerCheapest ?? winnerPostedList ?? winnerOutside ?? null;
-  const winnerPickKind = winnerCheapest
-    ? 'both_day_venue_cheapest_move'
-    : (winnerPostedList || winnerOutside ? FINDING_PL_MOVE_PICK_KIND : null);
+  const winner = movePool[0] ?? null;
+  // v59: pick_kind "both_day_venue_cheapest_move" (v39) is kept for a BASKET pick whose cheapest
+  // posted-list price itself moved; a pick outside the basket is always "posted_list_venue_price_move"
+  const winnerCheapest = winner && !winner.outside_basket && winner.change.cheapest_posted_list_change_kind === 'moved' ? winner : null;
+  const winnerOutside = winner && winner.outside_basket ? winner : null;
+  const winnerPickKind = winner
+    ? (winnerCheapest ? 'both_day_venue_cheapest_move' : FINDING_PL_MOVE_PICK_KIND)
+    : null;
   const coverage = findingCoverage(prev ? prev.rows : null, cur.rows, prevDay, cur.day, { prevSnap: prev ?? null, curSnap: cur });
   const reasons = [];
   if (!winner) {
@@ -1705,6 +1757,32 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
         : `${postedListMovedEligible.length} basket model(s) changed of ${rowsCompared} models compared between ${prevDay} and ${cur.day}`,
       note: 'v51: change_counts prints the intersection size (rows_compared = coverage.models.rows_both_days, the models priced on BOTH stored days) beside every change count: basket_models_with_posted_list_move is N of rows_compared compared, picked_model_venues_changed is the picked model\'s venue rows changed of the same rows_compared, skipped_by_power_of_10_guard is the guard\'s skipped candidate moves of rows_compared. power_of_10_scan_rows_changed / power_of_10_scan_rows_compared are model x venue PAIRS (a different unit), kept apart.',
     },
+    // v59: the ONE posted-list move pool the change pick is read off — every model (basket and
+    // non-basket alike) with a posted-list move on a venue stored on both days, power-of-ten guard
+    // skipped excluded, ranked largest |%| first, ties by largest |USD delta|, then model slug.
+    // The pick is top[0]. Direction (raised or cut) is not a factor.
+    posted_list_move_pool: {
+      ranking: FINDING_PL_MOVE_RANK_RULE,
+      models: movePool.length,
+      basket_models: movePool.filter((c) => !c.outside_basket).length,
+      outside_basket_models: movePool.filter((c) => c.outside_basket).length,
+      top: movePool.slice(0, 5).map((c, i) => {
+        const nm = postedListNamedMove(c.change);
+        return {
+          rank: i + 1,
+          slug: c.slug,
+          scope: c.outside_basket ? 'outside_basket' : 'basket',
+          venue: nm?.venue ?? null,
+          label: nm?.label ?? null,
+          field: nm?.field ?? null,
+          from: nm?.from ?? null,
+          to: nm?.to ?? null,
+          pct: nm?.pct ?? null,
+          delta: nm?.delta === null || nm?.delta === undefined ? null : Math.round(nm.delta * 1e6) / 1e6,
+          direction: nm?.direction ?? null,
+        };
+      }),
+    },
     pick: null,
     pick_kind: null,
     pick_reason: null,
@@ -1746,7 +1824,7 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
       model_page_url: `${base}/m/${encodeURIComponent(fallback.slug)}`,
       note: 'the top-ranked basket candidate by the same order — NOT a pick: it is here so a reader (or /history) has a model to look at when nothing was picked today',
     } : null,
-    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap, plus venues_lost (v45: the counted coverage-loss line — venues with rows on the previous stored day and none today, split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when a lost venue was in the baseline day\'s cheapest set for a basket model; a lost venue is never a both-day venue and never a price change). v48: coverage.per_venue carries each venue\'s own read time and age (read_at, read_date, age_days, last_fresh_day, read_source, fresh_today, stale, carried, carried_from_day, with today and prev_day blocks), and coverage.venues_stale is the priced_but_stale line — venues with priced rows today whose rows are carried from an older read (read_date older than the snapshot day, or the snapshot metadata marks the read stale/carried): count, venues, labels, state "priced_but_stale", reason_code "stale_venue_carried_rows", affected_models, rows_affected, affects_cheapest_set / affects_including_asks and a reason in words. A priced_but_stale venue is NOT newly added (venues_added) and NOT lost (venues_lost): it has priced rows today, just not a fresh read of this day; its stored rows still take part in the comparison. ?day=<YYYY-MM-DD> (or ?snapshot=<YYYY-MM-DD>) pins a stored day and ?read_at=<ISO> pins the stored snapshot read at that instant (pinned). card_url / card_svg_url are the code-drawn 1200x630 card for THIS stored snapshot (/card/finding.png|svg, pinned to its day and read time). v49: when the pick\'s cheapest venue (cheapest / cheapest_including_asks, tied venues included) is in coverage.venues_stale, pick_venue_stale is true, pick_stale names it {venue, label, read_date, age_days}, reasons_detail carries the code pick_venue_price_carried, and the /finding page prints the line id="pick-stale" naming the venue and the date its price was read; a fresh pick venue has pick_venue_stale false and pick_stale null — a cheapest-venue claim never rests on a carried venue price without saying so. v56: QUIET-DAY FALLBACK — when no basket model\'s cheapest posted-list price moved on a posted-list venue stored on BOTH stored days, the payload still names one model instead of leaving model null: the basket model (guard-skipped candidates excluded) with the widest both-day posted-list spread between its cheapest and next-cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus only; AntSeed\'s seller ask and Surplus\'s live spot ask excluded, a free row is not a price), fresh venue reads first, then the widest spread_pct, then the fixed basket order. It is additive: pick_kind "quiet_day_spread", pick_reason "no_price_moved_widest_gap", model, venues (the both-day posted-list venues with in/out prices), cheapest, cheapest_posted_list, next_cheapest, next_posted_list, spread_pct, change null, reasons carries quiet_day_fallback, quiet_day carries the rule and the counts, and pick_venue_stale / pick_stale flag a carried/stale cheapest venue exactly as on a change pick. It is a named GAP, never a price change; with no qualifying model (no earlier stored day, or every both-day posted-list venue ties) pick, model and headline stay null.',
+    note: 'the day\'s named finding, computed only from the stored day snapshots (the same rows GET /api/prices?snapshot=<day> serves). v39: venues are compared ONLY between the two stored days when listed on BOTH of them (change.venues_added / venues_removed are never a price change); a growing tie at the same cheapest price is "tie_added", never "changed"; a model is picked (pick, mirrored in model) ONLY when the cheapest posted-list price itself moved on a posted-list venue stored on both days, otherwise pick is null, model is null, headline is null and reasons[] (with reasons_detail) says why — no fabricated change. The picked model comes with its price on all five venues, its cheapest posted list (Venice, OpenRouter, DeepInfra, Surplus — AntSeed excluded), its cheapest price including AntSeed\'s seller ask, the venue that moved (named only when its own price moved and it was in the cheapest set), and a code-made card URL. The Surplus live spot ask is never used; a venue that does not list the model is "not listed" (null), never $0. A candidate whose venue moved by an exact power of ten on both input and output is skipped (skipped, power_of_10_guard, power_of_10_scan). The picker: (1) cheapest posted-list price moved on a venue stored on both days, then (2) largest input spread between the cheapest and the most expensive venue, then the fixed basket order; the winner plus the next 5 in runners. coverage shows per venue the rows stored on the previous day, on today and the overlap, plus venues_lost (v45: the counted coverage-loss line — venues with rows on the previous stored day and none today, split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when a lost venue was in the baseline day\'s cheapest set for a basket model; a lost venue is never a both-day venue and never a price change). v48: coverage.per_venue carries each venue\'s own read time and age (read_at, read_date, age_days, last_fresh_day, read_source, fresh_today, stale, carried, carried_from_day, with today and prev_day blocks), and coverage.venues_stale is the priced_but_stale line — venues with priced rows today whose rows are carried from an older read (read_date older than the snapshot day, or the snapshot metadata marks the read stale/carried): count, venues, labels, state "priced_but_stale", reason_code "stale_venue_carried_rows", affected_models, rows_affected, affects_cheapest_set / affects_including_asks and a reason in words. A priced_but_stale venue is NOT newly added (venues_added) and NOT lost (venues_lost): it has priced rows today, just not a fresh read of this day; its stored rows still take part in the comparison. ?day=<YYYY-MM-DD> (or ?snapshot=<YYYY-MM-DD>) pins a stored day and ?read_at=<ISO> pins the stored snapshot read at that instant (pinned). card_url / card_svg_url are the code-drawn 1200x630 card for THIS stored snapshot (/card/finding.png|svg, pinned to its day and read time). v49: when the pick\'s cheapest venue (cheapest / cheapest_including_asks, tied venues included) is in coverage.venues_stale, pick_venue_stale is true, pick_stale names it {venue, label, read_date, age_days}, reasons_detail carries the code pick_venue_price_carried, and the /finding page prints the line id="pick-stale" naming the venue and the date its price was read; a fresh pick venue has pick_venue_stale false and pick_stale null — a cheapest-venue claim never rests on a carried venue price without saying so. v56: QUIET-DAY FALLBACK — when no basket model\'s cheapest posted-list price moved on a posted-list venue stored on BOTH stored days, the payload still names one model instead of leaving model null: the basket model (guard-skipped candidates excluded) with the widest both-day posted-list spread between its cheapest and next-cheapest posted-list venue (Venice, OpenRouter, DeepInfra, Surplus only; AntSeed\'s seller ask and Surplus\'s live spot ask excluded, a free row is not a price), fresh venue reads first, then the widest spread_pct, then the fixed basket order. It is additive: pick_kind "quiet_day_spread", pick_reason "no_price_moved_widest_gap", model, venues (the both-day posted-list venues with in/out prices), cheapest, cheapest_posted_list, next_cheapest, next_posted_list, spread_pct, change null, reasons carries quiet_day_fallback, quiet_day carries the rule and the counts, and pick_venue_stale / pick_stale flag a carried/stale cheapest venue exactly as on a change pick. It is a named GAP, never a price change; with no qualifying model (no earlier stored day, or every both-day posted-list venue ties) pick, model and headline stay null. v59: the change pick is the top of ONE posted-list move pool across ALL models (basket and non-basket alike): every model with a posted-list venue stored on both days repricing its input OR output (the same posted-list changes /api/daily-brief counts, the same both-days rule and the same power-of-ten guard), ranked by the largest absolute % change first, ties by the largest absolute USD per 1M delta, then the model slug — direction (raised or cut) is not a factor. posted_list_move_pool {ranking, models, basket_models, outside_basket_models, top} carries the pool and its top 5. A basket model is no longer preferred over a bigger non-basket move.',
     ...(quietExtras ?? {}),
   };
   if (!winner) return basePayload;
@@ -1758,7 +1836,9 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
   // excluded). For a cheapest-posted-list pick (v39) it is the moved venue when that venue is a
   // posted-list venue, so the existing headline text is unchanged; for a v58 posted-list move pick
   // it is always the biggest posted-list move.
-  const postedListMove = postedListNamedMove(winner.change, { by: winnerOutside ? 'delta' : 'pct' });
+  // v59: the pool is ranked by |%| first, so the named move is the picked model's biggest |%|
+  // posted-list move (basket and non-basket picks alike)
+  const postedListMove = postedListNamedMove(winner.change, { by: 'pct' });
   const cheapestMoveVenue = winnerCheapest && winner.change.moved_venue && FINDING_POSTED_LIST_VENUES.includes(winner.change.moved_venue.venue)
     ? winner.change.moved_venue
     : null;
@@ -1846,7 +1926,8 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     pick_kind: winnerPickKind,
     pick_reason: winnerCheapest ? 'posted_list_cheapest_price_moved_on_both_day_venues' : FINDING_PL_MOVE_PICK_REASON,
     // v58: "basket" (the fixed popular basket) or "outside_basket" (a posted-list move on a model
-    // the basket does not list, picked only when no basket model had a posted-list move)
+    // the basket does not list); v59: the pick is the top of one pool across both scopes, so an
+    // outside-basket move wins whenever it is the biggest posted-list move of the day
     pick_scope: winnerOutside ? 'outside_basket' : 'basket',
     // v58: the venue, field and from -> to the pick is named after (posted-list move on a venue
     // stored on both days; null when the pick's only moves are AntSeed's ask or the Surplus spot)

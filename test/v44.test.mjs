@@ -39,11 +39,11 @@ const test = async (name, fn) => {
   catch (e) { failed++; console.error(`FAIL ${name}\n     ${e?.stack ?? e}`); process.exitCode = 1; }
 };
 
-await test('manifest: REGISTRY_SERVER_JSON equals registry/server.json exactly, version 58.0.0, description <= 100 chars', async () => {
+await test('manifest: REGISTRY_SERVER_JSON equals registry/server.json exactly, version 59.0.0, description <= 100 chars', async () => {
   // v54: registry/server.json is the default entry's manifest plus its entries list; the published body is the manifest alone
   assert.deepEqual(REGISTRY_SERVER_JSON, (({ entries, ...rest }) => rest)(SERVER_JSON), 'the published body is the manifest file minus its v54 entries list');
   assert.deepEqual(SERVER_JSON.entries.map((e) => e.entry), ['price-board', 'inference-prices'], 'server.json carries the entries');
-  assert.equal(SERVER_JSON.version, '58.0.0');
+  assert.equal(SERVER_JSON.version, '59.0.0');
   assert.equal(SERVER_JSON.version, PKG.version);
   assert.equal(SERVER_JSON.version, BOARD_VERSION);
   assert.equal(REGISTRY_SERVER_JSON.name, 'dev.workers.automato.app-runway/price-board');
@@ -66,12 +66,12 @@ await test('constants: domain, registry base, auth/publish paths, the marker pat
   assert.equal(REGISTRY_SERVER_JSON.$schema, 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json');
 });
 
-await test('wiring: version 58.0.0 in package.json / BOARD_VERSION / server card; npm test runs this file', async () => {
-  assert.equal(PKG.version, '58.0.0');
-  assert.equal(BOARD_VERSION, '58.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
+await test('wiring: version 59.0.0 in package.json / BOARD_VERSION / server card; npm test runs this file', async () => {
+  assert.equal(PKG.version, '59.0.0');
+  assert.equal(BOARD_VERSION, '59.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
   assert.ok(PKG.scripts.test.includes('test/v44.test.mjs'), 'npm test runs test/v44.test.mjs');
-  assert.ok(PKG.description.startsWith('v58'), 'package.json describes the current version (v53)');
+  assert.ok(PKG.description.startsWith('v59'), 'package.json describes the current version (v53)');
 });
 
 await test('timestamp: RFC3339 UTC without milliseconds', async () => {

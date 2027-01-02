@@ -7,12 +7,12 @@
 //   3. wellKnownAuth / GET /.well-known/mcp-registry-auth: handled FIRST in fetch, text/plain
 //      "v=MCPv1; k=ed25519; p=<pub>\n", Cache-Control public, max-age=300, 503 class-only on a
 //      failed D1 read;
-//   4. manifest(version) == registry/server.json, name/url/description rules, version 58.0.0;
+//   4. manifest(version) == registry/server.json, name/url/description rules, version 59.0.0;
 //   5. publish(): /v0.1/auth/http -> token, /v0.1/validate, /v0.1/publish; ok row and failing row
 //      in mcp_registry_publish (class-only errors, last 10 kept), no key or token in any output;
 //   6. routes: GET /api/registry/status (never the private key), POST /api/registry/publish
 //      (one run in flight at a time), 405/204/OPTIONS;
-//   7. docs wiring: version 58.0.0 everywhere, llms.txt + /api-docs + the /mcp page name the
+//   7. docs wiring: version 59.0.0 everywhere, llms.txt + /api-docs + the /mcp page name the
 //      registry listing and /.well-known/mcp-registry-auth; npm test runs this file.
 //
 // Storage and fetch are mocked; no network and no real D1.
@@ -137,14 +137,14 @@ const spkiFromRaw = (rawB64) => crypto.createPublicKey({
 const verifyHex = (pubB64, msg, sigHex) => crypto.verify(null, Buffer.from(msg, 'utf8'), spkiFromRaw(pubB64), Buffer.from(sigHex, 'hex'));
 
 // ── 1. manifest and version ──
-await test('manifest: equals registry/server.json, version 58.0.0, name/namespace/remote, description <= 100 chars', () => {
+await test('manifest: equals registry/server.json, version 59.0.0, name/namespace/remote, description <= 100 chars', () => {
   // v54: registry/server.json is the default entry's manifest plus the entries list; what is published is the manifest alone
   const DEFAULT_MANIFEST = (({ entries, ...rest }) => rest)(SERVER_JSON);
-  assert.deepEqual(manifest('58.0.0'), DEFAULT_MANIFEST, 'manifest(58.0.0) is the checked-in registry/server.json minus its v54 entries list');
+  assert.deepEqual(manifest('59.0.0'), DEFAULT_MANIFEST, 'manifest(59.0.0) is the checked-in registry/server.json minus its v54 entries list');
   assert.equal(Array.isArray(SERVER_JSON.entries), true);
   assert.deepEqual(SERVER_JSON.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
   assert.deepEqual(REGISTRY_SERVER_JSON, DEFAULT_MANIFEST);
-  assert.equal(SERVER_JSON.version, '58.0.0');
+  assert.equal(SERVER_JSON.version, '59.0.0');
   assert.equal(SERVER_JSON.version, PKG.version);
   assert.equal(SERVER_JSON.version, BOARD_VERSION);
   assert.equal(SERVER_JSON.$schema, REGISTRY_SCHEMA);
@@ -167,7 +167,7 @@ await test('manifest: equals registry/server.json, version 58.0.0, name/namespac
   assert.equal(REGISTRY_TIMEOUT_MS, 20000);
   assert.equal(REGISTRY_PUBLISH_KEEP, 10);
   // manifest(version) follows the argument, so a re-publish of a new version carries that version
-  assert.equal(manifest('58.0.0').version, '58.0.0');
+  assert.equal(manifest('59.0.0').version, '59.0.0');
   assert.equal(manifest().version, BOARD_VERSION);
 });
 
@@ -282,7 +282,7 @@ await test('formatRegistryTimestamp: RFC3339 UTC, second precision, no fractiona
 const okHandlers = () => [
   [/\/v0\.1\/auth\/http$/, { status: 200, body: { registry_token: 'tok-registry-secret-123456' } }],
   [/\/v0\.1\/validate$/, { status: 200, body: { valid: true, issues: [] } }],
-  [/\/v0\.1\/publish$/, { status: 200, body: { server: { id: 'dev.workers.automato.app-runway/price-board', version: '58.0.0' } } }],
+  [/\/v0\.1\/publish$/, { status: 200, body: { server: { id: 'dev.workers.automato.app-runway/price-board', version: '59.0.0' } } }],
 ];
 
 await test('publish(): signs the timestamp sent, auth -> validate -> publish, stores an ok row, no key or token in the output', async () => {
@@ -290,7 +290,7 @@ await test('publish(): signs the timestamp sent, auth -> validate -> publish, st
   const mf = mockFetch(okHandlers());
   const out = await publish({ DB: db }, { fetchImpl: mf, entry: 'price-board', now: () => new Date('2027-01-02T05:06:07.891Z') });
   assert.equal(out.ok, true);
-  assert.equal(out.version, '58.0.0');
+  assert.equal(out.version, '59.0.0');
   assert.equal(out.name, REGISTRY_SERVER_NAME);
   assert.deepEqual(out.auth, { status: 200, ok: true });
   assert.deepEqual(out.validate, { status: 200, valid: true, issues: [] });
@@ -308,8 +308,8 @@ await test('publish(): signs the timestamp sent, auth -> validate -> publish, st
   assert.match(a.signed_timestamp, /^[0-9a-f]{128}$/);
   assert.equal(verifyHex(state.key.pub_b64, a.timestamp, a.signed_timestamp), true);
   // validate and publish carry the manifest and the bearer token
-  assert.deepEqual(mf.calls[1].body, manifest('58.0.0'));
-  assert.deepEqual(mf.calls[2].body, manifest('58.0.0'));
+  assert.deepEqual(mf.calls[1].body, manifest('59.0.0'));
+  assert.deepEqual(mf.calls[2].body, manifest('59.0.0'));
   assert.equal(mf.calls[1].headers.authorization, 'Bearer tok-registry-secret-123456');
   assert.equal(mf.calls[2].headers.authorization, 'Bearer tok-registry-secret-123456');
   // the row: ok = 1, steps JSON, never the token or the private key
@@ -483,7 +483,7 @@ await test('worker: GET /api/registry/status — listing metadata, never the pri
   assert.equal(r.res.status, 200);
   assert.equal(r.res.headers.get('cache-control'), 'no-store');
   assert.equal(r.body.ok, true);
-  assert.equal(r.body.version, '58.0.0');
+  assert.equal(r.body.version, '59.0.0');
   assert.equal(r.body.namespace, 'dev.workers.automato.app-runway');
   assert.equal(r.body.default_entry, 'price-board');
   assert.deepEqual(r.body.entries.map((e) => e.entry), ['price-board', 'inference-prices']);
@@ -493,7 +493,7 @@ await test('worker: GET /api/registry/status — listing metadata, never the pri
   assert.equal(r.body.key_source, 'd1');
   assert.equal(r.body.auth_record, `v=MCPv1; k=ed25519; p=${state.key.pub_b64}\n`);
   assert.equal(r.body.key_created_at, state.key.created_at);
-  assert.deepEqual(r.body.manifest, manifest('58.0.0'));
+  assert.deepEqual(r.body.manifest, manifest('59.0.0'));
   assert.equal(r.body.last_publish, null);
   const blob = JSON.stringify(r.body);
   assert.ok(!blob.includes(state.key.pkcs8_b64), 'never the private key');
@@ -572,12 +572,12 @@ await test('worker: status and publish are wired in the endpoint list and the 40
 });
 
 // ── 7. docs wiring ──
-await test('docs wiring: version 58.0.0 in package.json / BOARD_VERSION / server card / registry manifest; llms.txt, /api-docs and the /mcp page name the registry listing and the marker', () => {
-  assert.equal(PKG.version, '58.0.0');
-  assert.equal(BOARD_VERSION, '58.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '58.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
-  assert.ok(PKG.description.startsWith('v58'), 'package.json describes v54');
+await test('docs wiring: version 59.0.0 in package.json / BOARD_VERSION / server card / registry manifest; llms.txt, /api-docs and the /mcp page name the registry listing and the marker', () => {
+  assert.equal(PKG.version, '59.0.0');
+  assert.equal(BOARD_VERSION, '59.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '59.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
+  assert.ok(PKG.description.startsWith('v59'), 'package.json describes v54');
   assert.ok(PKG.scripts.test.includes('test/v53.test.mjs'), 'npm test runs test/v53.test.mjs');
   const llms = llmsTxt({ origin: ORIGIN, fetchedAt: '2027-01-02T06:00:00.000Z' });
   assert.ok(llms.includes('OFFICIAL MCP REGISTRY'), 'llms.txt names the Official MCP Registry listing');
@@ -599,7 +599,7 @@ await test('docs wiring: version 58.0.0 in package.json / BOARD_VERSION / server
   assert.equal(desc.registry.name, REGISTRY_SERVER_NAME);
   assert.equal(desc.registry.auth_marker, `${ORIGIN}/.well-known/mcp-registry-auth`);
   assert.equal(desc.registry.status, `${ORIGIN}/api/registry/status`);
-  assert.equal(desc.registry.manifest_version, '58.0.0');
+  assert.equal(desc.registry.manifest_version, '59.0.0');
   assert.ok(MCP_SRC.includes('registry: {'), 'the MCP description carries the registry block');
 });
 

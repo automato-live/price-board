@@ -12,8 +12,8 @@
 //      "unavailable", nothing else on the board breaks.
 //   4. MCP: cleared_volume is listed (13 tools), callable, honest about a bad n and an unknown slug.
 //   5. The page lines: /venues (#cleared), /prices (#cleared-note), /finding (#cleared-line) carry
-//      the live values, never hardcoded; /api/health carries version 58.0.0 + a cleared_volume block.
-//   6. Docs wiring: version 58.0.0 everywhere, /api-docs, /llms.txt, the 404 endpoint list and the
+//      the live values, never hardcoded; /api/health carries version 59.0.0 + a cleared_volume block.
+//   6. Docs wiring: version 59.0.0 everywhere, /api-docs, /llms.txt, the 404 endpoint list and the
 //      /mcp install page name /api/cleared and cleared_volume; npm test runs this file.
 
 import assert from 'node:assert/strict';
@@ -364,12 +364,12 @@ await test('worker: the /venues, /prices and /finding pages carry the cleared li
   globalThis.fetch = realFetch;
 });
 
-await test('worker: /api/health carries version 58.0.0 and a cleared_volume block pointing at /api/cleared (the rest of the payload is unchanged)', async () => {
+await test('worker: /api/health carries version 59.0.0 and a cleared_volume block pointing at /api/cleared (the rest of the payload is unchanged)', async () => {
   stubFetch();
   const { get } = await mk();
   const r = await get('/api/health');
   assert.equal(r.status, 200);
-  assert.equal(r.body.version, '58.0.0');
+  assert.equal(r.body.version, '59.0.0');
   assert.equal(r.body.cleared_volume.endpoint, `${ORIGIN}/api/cleared`);
   assert.equal(r.body.cleared_volume.ok, true);
   assert.equal(r.body.cleared_volume.settled_24h_usd, 12323.8);
@@ -482,16 +482,16 @@ await test('MCP: with antseedstats down, cleared_volume answers ok:false with nu
 });
 
 // ── 5. docs wiring ──
-await test('docs wiring: version 58.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt, the 404 list, the landing page and the /mcp install page name /api/cleared and cleared_volume; npm test runs this file', async () => {
+await test('docs wiring: version 59.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt, the 404 list, the landing page and the /mcp install page name /api/cleared and cleared_volume; npm test runs this file', async () => {
   stubFetch();
   const { get } = await mk();
-  assert.equal(PKG.version, '58.0.0');
-  assert.equal(BOARD_VERSION, '58.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
-  assert.ok(PKG.description.startsWith('v58'), 'package.json describes v46');
+  assert.equal(PKG.version, '59.0.0');
+  assert.equal(BOARD_VERSION, '59.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
+  assert.ok(PKG.description.startsWith('v59'), 'package.json describes v46');
   assert.ok(PKG.scripts.test.includes('test/v46.test.mjs'), 'npm test runs test/v46.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '58.0.0');
+  assert.equal(manifest.version, '59.0.0');
   const docs = await get('/api-docs', { headers: { accept: 'text/html' } });
   assert.equal(docs.status, 200);
   for (const s of ['/api/cleared', 'cleared_volume', 'Twelve tools', 'lower bound', 'models_paid_share_pct', 'antseedstats.com', 'CC BY 4.0']) {

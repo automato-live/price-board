@@ -242,7 +242,7 @@ await test('picker (v39): the fixed basket order is the deterministic tie-break;
   assert.equal(out.venues_listed, 3);
   assert.equal(out.venues.find((v) => v.venue === 'deepinfra').listed, false);
   assert.equal(out.venues.find((v) => v.venue === 'deepinfra').input_usd, null, 'never $0');
-  // identical both-day moves -> the earlier basket entry wins (gpt-4o-mini before gpt-4o)
+  // identical both-day moves -> v59 breaks the tie by model slug A to Z ('gpt-4o' before 'gpt-4o-mini')
   const tieDays = [snap('2026-12-30', [
     row('gpt-4o-mini', [3, 2], [2, 4], null, [2, 4], null),
     row('gpt-4o', [3, 2], [2, 4], null, [2, 4], null),
@@ -251,7 +251,8 @@ await test('picker (v39): the fixed basket order is the deterministic tie-break;
     row('gpt-4o', [1, 2], [2, 4], null, [2, 4], null),
   ])];
   const out2 = dailyFinding(tieDays, { origin: 'https://x.example', generatedAt: 't' });
-  assert.equal(out2.model.name, 'gpt-4o-mini', 'gpt-4o-mini comes before gpt-4o in POPULAR_BASKET');
+  assert.equal(out2.model.name, 'gpt-4o', 'v59: equal |pct| and |USD delta| -> the model slug (A to Z) decides');
+  assert.ok('gpt-4o' < 'gpt-4o-mini');
   assert.ok(POPULAR_BASKET.findIndex((b) => b.name === 'gpt-4o-mini') < POPULAR_BASKET.findIndex((b) => b.name === 'gpt-4o'));
   // compareCandidates directly: a both-day price move first, then the spread, then the basket order
   const cand = (order, moved, spread) => ({ order, spread_max_pct: spread, change: { cheapest_posted_list_change_kind: moved ? 'moved' : 'unchanged' } });
@@ -624,9 +625,9 @@ await test('MCP: daily_finding is registered, answers the same JSON as /api/find
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt, the 404 endpoint list, the sitemap, the install page and the usage grouping name the finding', async () => {
-  assert.equal(BOARD_VERSION, '58.0.0');
-  assert.equal(PKG.version, '58.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '58.0.0');
+  assert.equal(BOARD_VERSION, '59.0.0');
+  assert.equal(PKG.version, '59.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '59.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'daily_finding'));
   const docs = await get('/api-docs', {}, env);
   for (const s of ['/api/finding', 'daily_finding', 'Twelve tools', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {
