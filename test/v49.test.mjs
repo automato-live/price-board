@@ -179,15 +179,24 @@ await test('findingPageHtml (v49): with no pick the id="pick-stale" line says no
     }),
   });
   const f = dailyFinding([prev, curNoMove], { origin: 'https://x.example' });
-  assert.equal(f.pick, null);
+  // v56: with no change pick the quiet-day fallback names the widest both-day posted-list gap —
+  // and it prefers a FRESH read: gemini-4-carbon's gap is wider (27.6%) but its cheapest venue is
+  // the carried DeepInfra, so the fresh gpt-4o-mini gap (15.4%, cheapest Surplus) is named instead
+  // and pick_venue_stale stays false (no carried-price claim)
+  assert.equal(f.pick_kind, 'quiet_day_spread');
+  assert.equal(f.change, null);
+  assert.equal(f.pick.slug, 'gpt-4o-mini');
+  assert.equal(f.cheapest_posted_list.venue, 'surplus');
+  assert.equal(f.quiet_day.fresh, true);
   assert.equal(f.pick_venue_stale, false);
   assert.equal(f.pick_stale, null);
-  assert.ok(!f.reasons_detail.some((r) => r.code === 'pick_venue_price_carried'), 'no pick, so no pick_venue_price_carried code (the v48 no-pick reasons stay)');
+  assert.ok(!f.reasons_detail.some((r) => r.code === 'pick_venue_price_carried'), 'a fresh quiet-day cheapest venue carries no pick_venue_price_carried code');
   assert.ok(f.reasons_detail.some((r) => r.code === 'stale_venue_carried_rows'));
+  assert.ok(f.reasons.includes('quiet_day_fallback'), JSON.stringify(f.reasons));
   const html = findingPageHtml({ f, origin: 'https://x.example' });
   assert.ok(html.includes('id="pick-stale"'));
-  assert.ok(html.includes('No pick on 2027-01-01'));
-  assert.ok(!html.includes('pick venue price carried'));
+  assert.ok(!html.includes('pick venue price carried'), 'the page says no cheapest-venue claim rests on a carried price');
+  assert.equal(html.includes('No pick on'), false, 'a quiet day is not a no-pick page');
 });
 
 // ── 3. worker routes: /api/finding and /api/daily-brief ──
@@ -242,14 +251,14 @@ await test('worker (v49) /api/daily-brief: with a fresh pick venue the auto-post
 });
 
 // ── 4. docs / version wiring ──
-await test('docs wiring (v49): version 55.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt and the MCP daily_finding description name pick_venue_stale, pick_stale, pick_venue_price_carried and the pick-stale line; npm test runs this file', async () => {
-  assert.equal(PKG.version, '55.0.0');
-  assert.equal(BOARD_VERSION, '55.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
-  assert.ok(PKG.description.startsWith('v55'), 'package.json describes v49');
+await test('docs wiring (v49): version 56.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs, /llms.txt and the MCP daily_finding description name pick_venue_stale, pick_stale, pick_venue_price_carried and the pick-stale line; npm test runs this file', async () => {
+  assert.equal(PKG.version, '56.0.0');
+  assert.equal(BOARD_VERSION, '56.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
+  assert.ok(PKG.description.startsWith('v56'), 'package.json describes v56');
   assert.ok(PKG.scripts.test.includes('test/v49.test.mjs'), 'npm test runs test/v49.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '55.0.0');
+  assert.equal(manifest.version, '56.0.0');
   const tool = MCP_TOOLS.find((t) => t.name === 'daily_finding');
   for (const needle of ['pick_venue_stale', 'pick_stale', 'pick_venue_price_carried', 'read_date']) {
     assert.ok(tool.description.includes(needle), `the daily_finding description names ${needle}`);

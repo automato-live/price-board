@@ -367,12 +367,15 @@ await test('staleVenueImpact (v48): names the affected basket models with their 
   assert.equal(none.affects_cheapest_set, false);
 });
 
-await test('dailyFinding (v48): a priced_but_stale venue in today\'s cheapest set is named in coverage.venues_stale; with no genuine both-day move pick is null and reasons[] carries stale_venue_carried_rows', () => {
+await test('dailyFinding (v48): a priced_but_stale venue in today\'s cheapest set is named in coverage.venues_stale; with no genuine both-day move there is no change pick and reasons[] carries stale_venue_carried_rows', () => {
   const prev = prevFresh();
   const cur = curDeepInfraCarried();
   const f = dailyFinding([prev, cur], { origin: 'https://x.example' });
-  assert.equal(f.pick, null, 'a carried (not moved) price is not a price change');
-  assert.equal(f.headline, null);
+  // a carried (not moved) price is not a price change: no change pick (v56 names the quiet-day
+  // widest both-day posted-list gap instead — and flags the carried cheapest venue)
+  assert.equal(f.pick_kind, 'quiet_day_spread');
+  assert.equal(f.change, null, 'a carried (not moved) price is not a price change');
+  assert.ok(typeof f.headline === 'string' && f.headline.startsWith('No posted-list price moved'), f.headline);
   assert.equal(f.coverage.venues_stale.count, 1);
   assert.deepEqual(f.coverage.venues_stale.venues, ['deepinfra']);
   assert.equal(f.coverage.venues_stale.reason_code, 'stale_venue_carried_rows');
@@ -492,14 +495,14 @@ await test('MCP: daily_finding returns the same coverage.per_venue and coverage.
   assert.equal(p.coverage.per_venue.deepinfra.read_date, '2026-12-31');
 });
 
-await test('docs wiring (v48): version 55.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name per_venue, venues_stale, priced_but_stale and stale_venue_carried_rows; npm test runs this file', async () => {
-  assert.equal(PKG.version, '55.0.0');
-  assert.equal(BOARD_VERSION, '55.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
-  assert.ok(PKG.description.startsWith('v55'), 'package.json describes v48');
+await test('docs wiring (v48): version 56.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name per_venue, venues_stale, priced_but_stale and stale_venue_carried_rows; npm test runs this file', async () => {
+  assert.equal(PKG.version, '56.0.0');
+  assert.equal(BOARD_VERSION, '56.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
+  assert.ok(PKG.description.startsWith('v56'), 'package.json describes v56');
   assert.ok(PKG.scripts.test.includes('test/v48.test.mjs'), 'npm test runs test/v48.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '55.0.0');
+  assert.equal(manifest.version, '56.0.0');
   const docs = await get('/api-docs', {}, envFresh);
   assert.equal(docs.status, 200);
   for (const s of ['coverage.per_venue', 'venues_stale', 'priced_but_stale', 'stale_venue_carried_rows', 'age_days', 'last_fresh_day', 'venue_reads', 'read_source']) {

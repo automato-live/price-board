@@ -158,13 +158,21 @@ await test('picker (v39): no genuine both-day posted-list price move -> pick nul
   // the day is the latest stored day and the baseline is the stored day before it
   assert.equal(out.day, '2026-12-31');
   assert.equal(out.baseline_day, '2026-12-30');
-  // both stored days hold the same prices: nothing moved, so nothing is picked (v39 — never a fabricated change)
-  assert.equal(out.pick, null);
-  assert.equal(out.model, null);
-  assert.equal(out.headline, null, 'v39: the headline is null when pick is null');
-  assert.equal(out.change, null);
+  // both stored days hold the same prices: no change pick (v39 — never a fabricated change).
+  // v56: the quiet-day fallback still names a model — the widest both-day posted-list spread —
+  // with pick_kind quiet_day_spread, change null and reasons carrying quiet_day_fallback.
+  assert.equal(out.pick_kind, 'quiet_day_spread');
+  assert.equal(out.pick_reason, 'no_price_moved_widest_gap');
+  assert.equal(out.model.slug, 'gpt-4o-mini', 'gpt-4o-mini: Venice $1 -> OpenRouter $2 in, 100% (first in the basket at that spread)');
+  assert.equal(out.pick.slug, 'gpt-4o-mini');
+  assert.ok(typeof out.headline === 'string' && out.headline.startsWith('No posted-list price moved today. Widest gap: gpt-4o-mini'), out.headline);
+  assert.equal(out.change, null, 'v39/v56: change stays null — a quiet day is never a price change');
   assert.ok(out.reasons.includes('no_both_day_venue_cheapest_move'), JSON.stringify(out.reasons));
   assert.ok(out.reasons.includes('unchanged'), JSON.stringify(out.reasons));
+  assert.ok(out.reasons.includes('quiet_day_fallback'), JSON.stringify(out.reasons));
+  assert.equal(out.spread_pct, 100);
+  assert.equal(out.cheapest_posted_list.venue, 'venice');
+  assert.equal(out.next_cheapest.venue, 'openrouter');
   // the runners are still ranked (largest max spread first, then basket order) but they are not a pick
   assert.deepEqual(out.runners.map((r) => r.name), ['gpt-4o-mini', 'gpt-4o', 'gemini-4-carbon', 'gpt-5']);
   assert.equal(out.runners[0].rank, 1);
@@ -176,8 +184,10 @@ await test('picker (v39): no genuine both-day posted-list price move -> pick nul
   samePrice[0].rows[2] = row('gemini-4-carbon', [2, 25], [4, 20], null, [4, 15], null);
   samePrice[1].rows[2] = row('gemini-4-carbon', [5, 25], [2, 20], null, [4, 15], null);
   const outSame = dailyFinding(samePrice, { origin: 'https://x.example', generatedAt: 't' });
-  assert.equal(outSame.pick, null, 'cheapest posted-list price stayed $2 while the cheapest venue swapped: not a price move');
+  assert.equal(outSame.pick_kind, 'quiet_day_spread', 'cheapest posted-list price stayed $2 while the cheapest venue swapped: not a price move — the quiet-day fallback names a gap instead');
+  assert.equal(outSame.change, null);
   assert.ok(outSame.reasons.includes('no_both_day_venue_cheapest_move'));
+  assert.ok(outSame.reasons.includes('quiet_day_fallback'));
   // now a genuine both-day move: venice cuts gemini-4-carbon 5 -> 1 on the last day (posted-list, both days)
   const days = twoDays();
   days[0].rows[2] = row('gemini-4-carbon', [5, 25], [4, 20], null, [4, 15], null);
@@ -339,13 +349,18 @@ await test('dailyFinding: ?day pins a stored day and the stored day before IT is
   assert.equal(latest.day, '2026-12-31');
   assert.equal(latest.pinned, false);
   assert.equal(latest.baseline_day, '2026-12-30');
-  // v39: 12-31 is identical to 12-30 on every venue, so nothing is picked and there is no change object
-  assert.equal(latest.pick, null);
-  assert.equal(latest.model, null);
-  assert.equal(latest.headline, null);
+  // v39: 12-31 is identical to 12-30 on every venue, so there is no change pick and change is null.
+  // v56: the quiet-day fallback names the widest both-day posted-list spread: gpt-4o-mini, Venice $1
+  // in vs OpenRouter $2 in (100%, 2 times more)
+  assert.equal(latest.pick_kind, 'quiet_day_spread');
+  assert.equal(latest.model.slug, 'gpt-4o-mini');
+  assert.ok(typeof latest.headline === 'string' && latest.headline.startsWith('No posted-list price moved'), latest.headline);
   assert.equal(latest.change, null);
   assert.ok(latest.reasons.includes('no_both_day_venue_cheapest_move'), JSON.stringify(latest.reasons));
   assert.ok(latest.reasons.includes('unchanged'), JSON.stringify(latest.reasons));
+  assert.ok(latest.reasons.includes('quiet_day_fallback'), JSON.stringify(latest.reasons));
+  assert.equal(latest.spread_pct, 100);
+  assert.equal(latest.next_cheapest.venue, 'openrouter');
   // snapshot_url is the pinned read of the exact rows used
   const u = new URL(latest.snapshot_url);
   assert.equal(u.origin, 'https://x.example');
@@ -517,13 +532,16 @@ await test('worker: two stored days give a real change; a cheapest venue that ch
   assert.ok(b.headline.includes(b.change.moved_venue.label), `v36: the headline names the venue that moved (${b.change.moved_venue.label}): ${b.headline}`);
   assert.ok(headlineSafe(b.headline), b.headline);
   assert.ok(b.change.moves.length >= 1, 'the repricing is listed as a move');
-  // the pinned read of yesterday has no earlier stored day to compare under v39: nothing is picked
+  // the pinned read of yesterday has no earlier stored day to compare under v39, and v56's quiet-day
+  // fallback needs both stored days too: nothing is picked, headline null
   const pin = await get(`/api/finding?day=${yesterday}`, {}, env);
   assert.equal(pin.status, 200);
   assert.equal(pin.body.day, yesterday);
   assert.equal(pin.body.change, null);
   assert.equal(pin.body.pick, null);
+  assert.equal(pin.body.pick_kind, null);
   assert.equal(pin.body.headline, null);
+  assert.equal(pin.body.quiet_day, undefined);
   assert.deepEqual(pin.body.reasons, ['no_earlier_stored_day']);
 });
 
@@ -590,9 +608,9 @@ await test('MCP: daily_finding is registered, answers the same JSON as /api/find
 });
 
 await test('wiring: version 33.0.0, /api-docs, /llms.txt, the 404 endpoint list, the sitemap, the install page and the usage grouping name the finding', async () => {
-  assert.equal(BOARD_VERSION, '55.0.0');
-  assert.equal(PKG.version, '55.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
+  assert.equal(BOARD_VERSION, '56.0.0');
+  assert.equal(PKG.version, '56.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
   assert.ok(MCP_TOOLS.some((t) => t.name === 'daily_finding'));
   const docs = await get('/api-docs', {}, env);
   for (const s of ['/api/finding', 'daily_finding', 'Twelve tools', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {

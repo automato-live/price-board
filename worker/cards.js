@@ -1262,6 +1262,20 @@ const signedPct = (p) => (p === null || p === undefined || !Number.isFinite(Numb
  *  `compact` drops the percentages and shortens input/output to in/out, for a long line that
  *  would not fit the card at 17px (never truncating the numbers themselves). */
 export function findingCardChange(f, { compact = false } = {}) {
+  // v56: the quiet-day fallback — no posted-list price moved, so the line names the widest gap
+  // (the model and its two venues are already on the card); short words only, no percentage signs.
+  if (f?.quiet_day || f?.pick_kind === 'quiet_day_spread') {
+    const cpl = f?.cheapest_posted_list ?? null;
+    const ncn = f?.next_cheapest ?? f?.next_posted_list ?? null;
+    const q = f?.quiet_day ?? {};
+    const vsq = q.vs_day ? ` vs ${q.vs_day}` : '';
+    if (cpl && ncn) {
+      return compact
+        ? { text: `no price moved${vsq} · ${cpl.label} ${price(cpl.input_usd)} vs ${ncn.label} ${price(ncn.input_usd)}`, color: C.dim2 }
+        : { text: `no posted-list price moved${vsq} · widest gap: ${cpl.label} ${price(cpl.input_usd)} in vs ${ncn.label} ${price(ncn.input_usd)} in, ${q.multiple ?? ''} times more`, color: C.amber };
+    }
+    return { text: 'no posted-list price moved', color: C.dim2 };
+  }
   const ch = f?.change ?? null;
   const vs = ch?.vs_day ? ` vs ${ch.vs_day}` : '';
   if (!ch) return { text: 'no earlier stored day to compare', color: C.dim2 };
@@ -1329,9 +1343,14 @@ export function findingCardDrawList(finding, { at = null, over = null } = {}) {
     ? `cheapest posted list: ${cpl.label} ${price(cpl.input_usd)} in / ${price(cpl.output_usd)} out`
     : 'no posted-list venue lists this model';
   body.push(T(70, 224, bandLine, 30, { weight: 700, color: C.txt, maxW: 1060 }));
-  const subLine = cia && cia.kind === 'ask'
-    ? `including AntSeed's seller ask: ${cia.label} ${price(cia.input_usd)} in / ${price(cia.output_usd)} out (ask, not a list price)`
-    : (cia ? 'no seller ask undercuts the posted list' : 'no venue lists this model');
+  // v56: quiet day — the band's second line is the far side of the gap (cheapest vs next-cheapest)
+  const quietCard = Boolean(f.quiet_day) || f.pick_kind === 'quiet_day_spread';
+  const qNext = quietCard ? (f.next_cheapest ?? f.next_posted_list ?? null) : null;
+  const subLine = quietCard && qNext && cpl
+    ? `next cheapest posted list: ${qNext.label} ${price(qNext.input_usd)} in / ${price(qNext.output_usd)} out — ${f.quiet_day?.multiple ?? ''} times more`
+    : (cia && cia.kind === 'ask'
+      ? `including AntSeed's seller ask: ${cia.label} ${price(cia.input_usd)} in / ${price(cia.output_usd)} out (ask, not a list price)`
+      : (cia ? 'no seller ask undercuts the posted list' : 'no venue lists this model'));
   body.push(T(70, 260, subLine, 20, { color: C.dim, maxW: 1060 }));
   // five venue rows: label, in / out, a bar on the input price, the input price, and the tag
   const listedInputs = venues.filter((v) => v && v.listed && Number.isFinite(Number(v.input_usd))).map((v) => Number(v.input_usd));
@@ -1352,6 +1371,7 @@ export function findingCardDrawList(finding, { at = null, over = null } = {}) {
     body.push(R(620, y - 20, round(w, 1), 16, col, { r: 8, opacity: 0.9 }));
     body.push(T(980, y, price(v.input_usd), 26, { weight: 700, color: C.txt, anchor: 'end' }));
     if (isCheapPost) body.push(T(1144, y, 'cheapest', 16, { color: col, anchor: 'end' }));
+    else if (quietCard && qNext && v.venue === qNext.venue) body.push(T(1144, y, 'next', 16, { color: C.amber, anchor: 'end' }));
     else if (v.venue === 'antseed') body.push(T(1144, y, 'ask', 16, { color: C.amber, anchor: 'end' }));
   });
   // the change line: which venue moved, from -> to, and the baseline stored day. Drawn at 17px;
@@ -1366,7 +1386,9 @@ export function findingCardDrawList(finding, { at = null, over = null } = {}) {
     ...base,
     accent,
     title: f.model.name ?? f.model.slug ?? 'Model price',
-    subtitle: `the day's named finding · USD per 1M tokens · stored snapshot ${day ?? 'unknown'}`,
+    subtitle: quietCard
+      ? `quiet day · widest posted-list gap · USD per 1M tokens · stored snapshot ${day ?? 'unknown'}`
+      : `the day's named finding · USD per 1M tokens · stored snapshot ${day ?? 'unknown'}`,
     body,
   });
 }

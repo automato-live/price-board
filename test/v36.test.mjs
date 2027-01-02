@@ -602,10 +602,10 @@ await test('MCP: daily_finding returns the new fields (skipped, power_of_10_guar
   assert.ok(/pinned: true/.test(pinP.pinned_note));
 });
 
-await test('docs wiring: version 55.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the split claims, the power-of-10 guard and the moved venue', async () => {
-  assert.equal(PKG.version, '55.0.0');
-  assert.equal(BOARD_VERSION, '55.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
+await test('docs wiring: version 56.0.0 in package.json / BOARD_VERSION / the server card; /api-docs and /llms.txt name the split claims, the power-of-10 guard and the moved venue', async () => {
+  assert.equal(PKG.version, '56.0.0');
+  assert.equal(BOARD_VERSION, '56.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
   const docs = await get('/api-docs');
   assert.equal(docs.status, 200);
   for (const s of ['/api/finding', 'daily_finding', 'cheapest_posted_list', 'cheapest_including_asks', 'power_of_10_scan', 'power-of-10', 'moved_venue', 'pinned_note', 'seller ask', 'Picking rule', 'largest input spread', 'cheapest venue changed']) {

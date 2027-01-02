@@ -266,12 +266,16 @@ await test('lostVenueCheapestImpact: a lost AntSeed ask that was the lowest pric
 // ── 7. dailyFinding: the both-days rule stays intact, the lost venue is counted and reasoned ──
 await test('dailyFinding (v45): a lost venue is never a both-day venue and never a price change — nothing is picked, reasons[] carries lost_venue_affects_cheapest_set, and the coverage block carries venues_lost', () => {
   const out = dailyFinding([prevFull(), curDeepInfraUnavailable()], { origin: 'https://x.example', generatedAt: 't' });
-  assert.equal(out.pick, null);
-  assert.equal(out.model, null);
-  assert.equal(out.headline, null);
+  // v56: still no change pick (a lost venue is never a both-day venue) — the quiet-day fallback
+  // names the widest both-day posted-list spread instead, and its venues leave the lost venue out
+  assert.equal(out.pick_kind, 'quiet_day_spread');
   assert.equal(out.change, null);
+  assert.ok(typeof out.model.slug === 'string' && out.model.slug.length > 0);
+  assert.ok(typeof out.headline === 'string' && out.headline.startsWith('No posted-list price moved'), out.headline);
+  assert.ok(!out.venues.some((v) => v.venue === 'deepinfra'), 'the lost venue is not a both-day venue, so it is not in the quiet-day venues');
   assert.ok(out.reasons.includes('no_both_day_venue_cheapest_move'), JSON.stringify(out.reasons));
   assert.ok(out.reasons.includes('lost_venue_affects_cheapest_set'), JSON.stringify(out.reasons));
+  assert.ok(out.reasons.includes('quiet_day_fallback'), JSON.stringify(out.reasons));
   assert.ok(out.reasons_detail.some((r) => r.code === 'lost_venue_affects_cheapest_set' && typeof r.meaning === 'string'));
   assert.ok(FINDING_REASONS.lost_venue_affects_cheapest_set.includes('baseline day'));
   const lost = out.coverage.venues_lost;
@@ -385,8 +389,10 @@ await test('worker: GET /api/finding carries coverage.venues_lost (count, names,
   assert.ok(/cheapest posted-list set/.test(lost.reason));
   assert.equal(r.body.coverage.venues.deepinfra.source_today, 'unavailable');
   assert.equal(r.body.coverage.venues.deepinfra.lost_reason, 'source_unavailable');
-  assert.equal(r.body.pick, null);
+  assert.equal(r.body.pick_kind, 'quiet_day_spread');
+  assert.equal(r.body.change, null);
   assert.ok(r.body.reasons.includes('lost_venue_affects_cheapest_set'));
+  assert.ok(r.body.reasons.includes('quiet_day_fallback'));
   // a normal day: count 0, no names, no reason
   const n = await get('/api/finding', {}, envNormal);
   assert.equal(n.status, 200);
@@ -416,14 +422,14 @@ await test('MCP: daily_finding returns the same coverage.venues_lost as /api/fin
   assert.deepEqual(p.coverage.venues_lost.venues, ['deepinfra']);
 });
 
-await test('docs wiring: version 55.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name venues_lost; npm test runs this file', async () => {
-  assert.equal(PKG.version, '55.0.0');
-  assert.equal(BOARD_VERSION, '55.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
-  assert.ok(PKG.description.startsWith('v55'), 'package.json describes v48 (v45 wiring kept: venues_lost still named below)');
+await test('docs wiring: version 56.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; /api-docs and /llms.txt name venues_lost; npm test runs this file', async () => {
+  assert.equal(PKG.version, '56.0.0');
+  assert.equal(BOARD_VERSION, '56.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
+  assert.ok(PKG.description.startsWith('v56'), 'package.json describes v56 (v45 wiring kept: venues_lost still named below)');
   assert.ok(PKG.scripts.test.includes('test/v45.test.mjs'), 'npm test runs test/v45.test.mjs');
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'registry/server.json'), 'utf8'));
-  assert.equal(manifest.version, '55.0.0');
+  assert.equal(manifest.version, '56.0.0');
   const docs = await get('/api-docs', {}, envNormal);
   assert.equal(docs.status, 200);
   for (const s of ['venues_lost', 'v45 coverage loss', 'lost_reason', 'source_unavailable', 'no_rows_today', 'affected_models', 'lost_venue_affects_cheapest_set', 'source_today']) {

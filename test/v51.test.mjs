@@ -19,7 +19,7 @@
 //       candidates_compared / skipped_wording, runners[].rows_compared beside moves_count;
 //   (4) /finding prints id="rows-compared", the changed-of-compared column and id="sole-source"
 //       (plus id="change-rows-compared" on a picked day);
-//   (5) version / docs / llms.txt / MCP note move to 55.0.0; npm test runs this file.
+//   (5) version / docs / llms.txt / MCP note move to 56.0.0; npm test runs this file.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -256,11 +256,14 @@ await test('dailyFinding (v51): top-level rows_compared, change.rows_compared + 
   assert.equal(f.coverage.sole_source.total_models, 2);
 });
 
-await test('dailyFinding (v51): on a quiet day (nothing picked) change_counts and power_of_10_guard still print rows_compared, change is null, and sole_source is present', () => {
+await test('dailyFinding (v51): on a quiet day (no change pick) change_counts and power_of_10_guard still print rows_compared, change is null, and sole_source is present', () => {
   const f = dailyFinding([PREV, CUR_QUIET], { origin: 'https://x.example' });
-  assert.equal(f.pick, null);
-  assert.equal(f.headline, null);
+  // v56: no change pick — the quiet-day fallback names the widest both-day posted-list gap
+  // (gemini-4-carbon, DeepInfra/Surplus $0.98 in vs Venice/OpenRouter $1.25 in, 27.6%), change stays null
+  assert.equal(f.pick_kind, 'quiet_day_spread');
+  assert.equal(f.pick.slug, 'gemini-4-carbon');
   assert.equal(f.change, null);
+  assert.ok(f.reasons.includes('quiet_day_fallback'), JSON.stringify(f.reasons));
   assert.equal(f.rows_compared, 7);
   assert.equal(f.change_counts.rows_compared, 7);
   assert.equal(f.change_counts.basket_models_with_posted_list_move, 0);
@@ -269,8 +272,11 @@ await test('dailyFinding (v51): on a quiet day (nothing picked) change_counts an
   assert.equal(f.power_of_10_guard.rows_compared, 7);
   assert.equal(f.coverage.sole_source.venues.venice.count, 1);
   // and when the only move is a power-of-ten suspect: it is skipped, counted, and out of rows_compared
+  // (v56: the suspect candidate is not named by the quiet-day fallback either)
   const p = dailyFinding([PREV, CUR_POW10], { origin: 'https://x.example' });
-  assert.equal(p.pick, null);
+  assert.equal(p.pick_kind, 'quiet_day_spread');
+  assert.notEqual(p.pick.slug, 'deepseek-v4-flash-0731', 'the guard-skipped candidate is never the quiet-day pick');
+  assert.equal(p.change, null);
   assert.equal(p.rows_compared, 7);
   assert.equal(p.power_of_10_guard.skipped_entries, 1);
   assert.equal(p.power_of_10_guard.rows_compared, 7);
@@ -312,9 +318,10 @@ await test('findingPageHtml (v51): the picked page prints id="rows-compared", th
   assert.ok(html.includes('id="scan-rows-compared"'), 'the power-of-10 scan line also names the models compared');
 });
 
-await test('findingPageHtml (v51): the no-pick page also prints id="rows-compared" and the sole-source block, and no picked-model change line', () => {
+await test('findingPageHtml (v51): the quiet-day page (no change pick) also prints id="rows-compared" and the sole-source block, and no picked-model change line', () => {
   const f = dailyFinding([PREV, CUR_QUIET], { origin: 'https://x.example' });
-  assert.equal(f.pick, null);
+  assert.equal(f.pick_kind, 'quiet_day_spread');
+  assert.equal(f.change, null);
   const html = findingPageHtml({ f, origin: 'https://x.example' });
   assert.ok(html.includes('id="rows-compared"'));
   assert.ok(html.includes('id="sole-source"'));
@@ -377,10 +384,11 @@ await test('worker: GET /api/finding carries rows_compared, change_counts, chang
   assert.equal(one.status, 200);
   assert.equal(one.body.rows_compared, null);
   assert.equal(one.body.coverage.sole_source.total_models, 2);
-  // quiet day: change null, change_counts still prints rows_compared
+  // quiet day: change null, change_counts still prints rows_compared (v56 names the widest gap)
   const q = await get('/api/finding', envQuiet);
   assert.equal(q.status, 200);
-  assert.equal(q.body.pick, null);
+  assert.equal(q.body.pick_kind, 'quiet_day_spread');
+  assert.equal(q.body.change, null);
   assert.equal(q.body.rows_compared, 7);
   assert.equal(q.body.change_counts.rows_compared, 7);
 });
@@ -417,12 +425,12 @@ await test('MCP: daily_finding returns the same rows_compared and coverage.sole_
 });
 
 // ── 6. version / docs / llms.txt wiring ──
-await test('wiring (v51): version 55.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP description name rows_compared, sole_source and exposure; npm test runs this file', async () => {
-  assert.equal(BOARD_VERSION, '55.0.0');
-  assert.equal(PKG.version, '55.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '55.0.0');
-  assert.ok(PKG.description.startsWith('v55'), 'package.json describes v51');
+await test('wiring (v51): version 56.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; llms.txt, /api-docs and the MCP description name rows_compared, sole_source and exposure; npm test runs this file', async () => {
+  assert.equal(BOARD_VERSION, '56.0.0');
+  assert.equal(PKG.version, '56.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '56.0.0');
+  assert.ok(PKG.description.startsWith('v56'), 'package.json describes v56');
   assert.ok(PKG.description.includes('sole_source') && PKG.description.includes('rows_compared'));
   assert.ok(PKG.scripts.test.includes('test/v51.test.mjs'), 'npm test runs this file');
   const llms = llmsTxt({ origin: ORIGIN, fetchedAt: '2027-01-02T00:00:00.000Z', counts: { matched: 3, venice_text_priced: 3 } });

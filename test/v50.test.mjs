@@ -391,11 +391,11 @@ await test('source: both guarded handlers are wrapped in try/catch, use withTime
 });
 
 // ── 6. version / docs / llms.txt / MCP note wiring ──
-await test('wiring: version 55.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; llms.txt, the MCP note and /api-docs describe the v50 guard; npm test runs this file', () => {
-  assert.equal(BOARD_VERSION, '55.0.0');
-  assert.equal(PKG.version, '55.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '55.0.0');
-  assert.equal(REGISTRY_SERVER_JSON.version, '55.0.0');
+await test('wiring: version 56.0.0 in package.json / BOARD_VERSION / the server card / registry manifest; llms.txt, the MCP note and /api-docs describe the v50 guard; npm test runs this file', () => {
+  assert.equal(BOARD_VERSION, '56.0.0');
+  assert.equal(PKG.version, '56.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '56.0.0');
+  assert.equal(REGISTRY_SERVER_JSON.version, '56.0.0');
   assert.ok(PKG.description.includes('v50'), 'package.json describes v50');
   assert.ok(/guard/i.test(PKG.description), 'the description names the guard');
   const llms = llmsTxt({ origin: ORIGIN, fetchedAt: '2027-01-01T00:00:00.000Z', counts: { matched: 3, venice_text_priced: 3 } });
