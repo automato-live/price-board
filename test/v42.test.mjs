@@ -143,18 +143,18 @@ await test('worker: no new endpoint — the 404 list is unchanged and /jobs is n
   const nf = await get('/api/nope-nope');
   assert.equal(nf.status, 404);
   assert.ok(!nf.body.endpoints.some((e) => /jobs/i.test(e)), 'no jobs endpoint on the board');
-  assert.equal(nf.body.endpoints.length, 75, 'v46 added /api/cleared and /api/antseed-cleared, v52 added /api/premium and /premium (/.well-known/mcp-server-card.json)');
+  assert.equal(nf.body.endpoints.length, 77, 'v46 added /api/cleared and /api/antseed-cleared, v52 added /api/premium and /premium, v53 added /.well-known/mcp-registry-auth and /api/registry/status (/.well-known/mcp-server-card.json)');
   const jobs = await get('/jobs');
   assert.equal(jobs.status, 404, '/jobs is not a board route (the jobs page is api.automato.live/jobs)');
 });
 
 // ── 5. version wiring ──
-await test('wiring: version 52.0.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
-  assert.equal(PKG.version, '52.0.0');
-  assert.equal(BOARD_VERSION, '52.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '52.0.0');
+await test('wiring: version 53.0.0 in package.json / BOARD_VERSION / the server card; npm test runs this file', async () => {
+  assert.equal(PKG.version, '53.0.0');
+  assert.equal(BOARD_VERSION, '53.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '53.0.0');
   assert.ok(PKG.scripts.test.includes('test/v42.test.mjs'), 'npm test runs this file');
-  assert.ok(PKG.description.startsWith('v52'), 'package.json describes the current version (v48)');
+  assert.ok(PKG.description.startsWith('v53'), 'package.json describes the current version (v48)');
 });
 
 // ── 6. official MCP Registry domain-verification marker (GET /.well-known/mcp-registry-auth) ──

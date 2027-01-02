@@ -142,10 +142,12 @@ import { spreadStats, spreadPageHtml, parseSpreadArgs } from './spread.js';
 // the cheapest posted list price. /api/premium, /premium, MCP premium_streak. Stored snapshots only.
 import { premiumStreaks, premiumPageHtml, parsePremiumArgs, PREMIUM_READ_DAYS } from './premium.js';
 // v44: publish the board's /mcp to the Official MCP Registry from inside the worker — lazy WebCrypto
-// Ed25519 keypair in D1 (table registry_key), the auth marker served from storage when a key exists
-// (else the constant), POST /api/registry/publish (and /registry/publish) signs the current UTC
-// timestamp and publishes registry/server.json, rate-limited to one attempt per 60 seconds.
-import { registryAuthMarker, publishToRegistry, registryPublishHttpStatus } from './registry.js';
+// Ed25519 keypair in D1 (table mcp_registry_key; a v44 key in registry_key is migrated on first
+// use), GET /.well-known/mcp-registry-auth served FIRST in fetch (text/plain, public max-age=300,
+// 503 on a failed D1 read), GET /api/registry/status (the listing, never the private key) and
+// POST /api/registry/publish (one in-flight run at a time): signs the current UTC timestamp, POSTs
+// /v0.1/auth/http, /v0.1/validate and /v0.1/publish for the manifest in worker/registry.js.
+import { wellKnownAuth, registryStatus, publish as registryPublish, registryPublishHttpStatus } from './registry.js';
 // v46: cleared volume next to AntSeed asks — /api/cleared, MCP cleared_volume and the Cleared lines
 // on /venues, /prices and /finding, from antseedstats.com /api/v1/models (CC BY 4.0).
 import { parseAntSeedModels, clearedPayload, clearedSentence, findingClearedLine, parseClearedN, CLEARED_MODELS_URL, CLEARED_MAX_MODELS } from './cleared.js';
@@ -3953,7 +3955,7 @@ async function handleApi(req, env, url, boardIn) {
   return json({
     error: 'no such endpoint',
     fetched_at,
-    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/api/premium?venue=&days=&n=', '/premium', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/cleared', '/api/antseed-cleared', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
+    endpoints: ['/api/prices', '/api/prices?snapshot=<day>', '/api/prices?read_at=<ISO>', '/api/model?slug=', '/api/changes', '/api/alerts', '/api/movers?n=', '/api/cheapest', '/api/leaderboard?basis=&min_venues=', '/leaderboard', '/api/index?basket=&min_venues=', '/index', '/api/finding?day=', '/api/finding?snapshot=<day>', '/api/finding?read_at=<ISO>', '/finding', '/card/finding.svg', '/card/finding.png', '/api/cost?model=&calls_per_day=&tokens_in=&tokens_out=&cache_hit=&days=', '/cost', '/card/cost/<slug>.png', '/api/history?model=&days=', '/history', '/api/spread?basis=&scope=&min_venues=&pairs=', '/spread', '/api/premium?venue=&days=&n=', '/premium', '/card/venue-spread.svg', '/card/venue-spread.png', '/api/stats', '/api/daily-brief', '/api/gaps?n=', '/api/sellers?n=', '/api/history?slug=', '/api/watchlist?slugs=', '/api/diem', '/api/antseed', '/api/cleared', '/api/antseed-cleared', '/api/deepinfra', '/api/surplus', '/api/board', '/api/health', '/api/usage', '/api/prices.csv', '/card/<name>.svg', '/card/<name>.png', '/card/model/<slug>.png', '/card/model/<slug>.svg', '/card/brief.png', '/card/spread.png?slug=', '/cards', '/prices', '/venues', '/diem', '/charts', '/api-docs', '/about', '/stats', '/changes?date=', '/calculator', '/mcp', '/mcp/server-card', '/.well-known/mcp.json', '/.well-known/mcp/server-card.json', '/.well-known/ai-catalog.json', '/.well-known/mcp-server-card.json', '/.well-known/mcp-registry-auth', '/api/registry/status', '/badge/site.svg', '/badge/<slug>.svg', '/chart/gap.svg?days=14', '/chart/changes.svg?days=14', '/m/<slug>', '/feed.xml', '/sitemap.xml', '/llms.txt'],
   }, 404);
 }
 
@@ -4077,10 +4079,29 @@ export default {
 
 /** Every route. Called by fetch(); the request count and the flush happen in fetch() after this
  *  returns, so no route has to think about instrumentation. */
+/** v53: a second POST /api/registry/publish while one is in flight awaits the same run instead of
+ *  starting another (the registry only accepts a fresh timestamp, so two runs cannot both win). */
+let registryPublishInFlight = null;
+
 async function routeRequest(request, env, ctx) {
     const url = new URL(request.url);
     const p = url.pathname;
     try {
+      // v53: Official MCP Registry domain-verification marker, handled FIRST — before every other
+      // route, the static assets and the catch-all. text/plain "v=MCPv1; k=ed25519; p=<base64 raw
+      // 32-byte Ed25519 public key>\n", Cache-Control public, max-age=300; a failed D1 read is 503
+      // with a class-only text body (worker/registry.js wellKnownAuth).
+      if (p === '/.well-known/mcp-registry-auth' || p === '/.well-known/mcp-registry-auth/') {
+        if (request.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, HEAD, OPTIONS', 'access-control-allow-headers': 'accept' } });
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          return new Response(JSON.stringify({ error: 'method not allowed: GET the MCP registry auth marker', allow: 'GET, HEAD, OPTIONS' }), {
+            status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, HEAD, OPTIONS', 'access-control-allow-origin': '*' },
+          });
+        }
+        return await wellKnownAuth(env);
+      }
       // v11: the MCP endpoint — POST a JSON-RPC 2.0 message (or batch), GET the description
       if (p === '/mcp' || p === '/mcp/') {
         if (request.method === 'OPTIONS') {
@@ -4105,32 +4126,33 @@ async function routeRequest(request, env, ctx) {
       }
       // v14: the MCP server card (and its alias) — a machine-readable description of this remote
       // server for directories and registry crawlers. Static: no upstream read, no D1 write.
-      // Official MCP Registry domain-verification marker: GET /.well-known/mcp-registry-auth is
-      // text/plain "v=MCPv1; k=ed25519; p=<base64 raw 32-byte Ed25519 public key>\n" — the marker
-      // a timestamp signed by the matching key proves control of this host for server.json.
-      if (p === '/.well-known/mcp-registry-auth' || p === '/.well-known/mcp-registry-auth/') {
+      // v53: the registry listing, read-only — namespace, auth domain, the public key the marker
+      // serves (never the private key), the manifest and the last publish attempt.
+      if (p === '/api/registry/status' || p === '/api/registry/status/') {
         if (request.method === 'OPTIONS') {
           return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS', 'access-control-allow-headers': 'accept' } });
         }
         if (request.method !== 'GET' && request.method !== 'HEAD') {
-          return new Response(JSON.stringify({ error: 'method not allowed: GET the MCP registry auth marker', allow: 'GET, OPTIONS' }), {
+          return new Response(JSON.stringify({ error: 'method not allowed: GET the MCP registry listing status', allow: 'GET, OPTIONS' }), {
             status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'GET, OPTIONS', 'access-control-allow-origin': '*' },
           });
         }
-        // v44: the marker comes from the stored keypair when one exists (else the constant), and is
-        // never cached: a freshly rotated key must be visible to the registry immediately.
-        const marker = await registryAuthMarker(env);
-        return new Response(marker, {
-          status: 200,
-          headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' },
-        });
+        try {
+          const st = await registryStatus(env);
+          return new Response(JSON.stringify(st, null, 1), {
+            status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' },
+          });
+        } catch {
+          return new Response(JSON.stringify({ ok: false, error_class: 'status_failed' }), {
+            status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' },
+          });
+        }
       }
-      // v44: publish the board's /mcp to the Official MCP Registry from inside the worker.
-      // POST /api/registry/publish (also /registry/publish): ensures the worker's Ed25519 keypair,
-      // signs the current UTC timestamp (RFC3339, no milliseconds) and POSTs it to the registry's
-      // /v0.1/auth/http (falling back to /v0/auth/http on 404), then POSTs the registry/server.json
-      // manifest to /v0.1/publish (falling back to /v0/publish). Compact JSON {ok, stage, status,
-      // detail} — never the private key or token. One attempt per 60 seconds (429 on a second call).
+      // v53: publish the board's /mcp to the Official MCP Registry from inside the worker.
+      // POST /api/registry/publish (also /registry/publish): ensureKey (Ed25519 in D1), sign the
+      // current UTC timestamp (RFC3339, no milliseconds), POST /v0.1/auth/http, /v0.1/validate and
+      // /v0.1/publish with the manifest. Answers {ok, version, name, auth, validate, publish, at}
+      // — never the private key, never the token, class-only errors. One run in flight at a time.
       if (p === '/api/registry/publish' || p === '/api/registry/publish/' || p === '/registry/publish' || p === '/registry/publish/') {
         if (request.method === 'OPTIONS') {
           return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, accept' } });
@@ -4140,8 +4162,16 @@ async function routeRequest(request, env, ctx) {
             status: 405, headers: { 'content-type': 'application/json; charset=utf-8', allow: 'POST, OPTIONS', 'access-control-allow-origin': '*' },
           });
         }
-        const out = await publishToRegistry(env);
-        return new Response(JSON.stringify(out), {
+        let out;
+        try {
+          if (!registryPublishInFlight) {
+            registryPublishInFlight = registryPublish(env).finally(() => { registryPublishInFlight = null; });
+          }
+          out = await registryPublishInFlight;
+        } catch {
+          out = { ok: false, error_class: 'publish_failed', at: new Date().toISOString() };
+        }
+        return new Response(JSON.stringify(out, null, 1), {
           status: registryPublishHttpStatus(out),
           headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' },
         });

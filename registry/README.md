@@ -13,7 +13,9 @@ The board serves its public half at
     GET https://app-runway.automato.workers.dev/.well-known/mcp-registry-auth
     -> v=MCPv1; k=ed25519; p=<raw 32-byte Ed25519 public key, base64>\n
 
-The constant `MCP_REGISTRY_HTTP_PUBKEY` in `worker/mcp.js` is that public key. The registry fetches
+The constant `MCP_REGISTRY_HTTP_PUBKEY` in `worker/mcp.js` is the fallback public key served
+before the worker has generated its own pair in D1 (from v53 on the marker serves the stored
+`mcp_registry_key` public key once `POST /api/registry/publish` has run). The registry fetches
 the marker when it receives a signed timestamp, checks the Ed25519 signature over the timestamp
 string, and returns a short-lived `registry_token` that authorizes publishing.
 
@@ -50,12 +52,30 @@ the signature against the pubkey written into `worker/mcp.js`.
 If you keep the signing key in a private store outside the repo instead, use
 `scripts/registry-publish.mjs --key <pem>` (see above) and do not rotate.
 
-## Publishing from inside the worker (v44)
+## Publishing from inside the worker (v53 — the live path)
 
-The worker can publish itself: `POST https://app-runway.automato.workers.dev/api/registry/publish` (also
-`/registry/publish`) lazily generates an Ed25519 keypair with WebCrypto, stores it base64 in D1
-table `registry_key`, serves its public half at `/.well-known/mcp-registry-auth`, signs the current
-UTC timestamp (RFC3339, no milliseconds) and POSTs `/v0.1/auth/http` (fallback `/v0/auth/http`) then
-`/v0.1/publish` (fallback `/v0/publish`) with the `server.json` manifest. One attempt per 60 seconds
-(a second call is 429); the response is compact JSON `{ok, stage, status, detail}` and never carries
-the private key or token.
+The worker publishes itself, with no key anywhere in the repo:
+
+- `worker/registry.js` `ensureKey(env)` generates ONE Ed25519 keypair with WebCrypto
+  (`crypto.subtle.generateKey({name:'Ed25519'}, true, ['sign','verify'])`) and stores it base64 in
+  D1 table `mcp_registry_key` (id = 1, `pkcs8_b64`, `pub_b64`, `created_at`). A key stored by v44 in
+  `registry_key` is migrated into `mcp_registry_key` on first use, so the marker stays the same.
+- `GET /.well-known/mcp-registry-auth` (handled first in fetch) serves
+  `v=MCPv1; k=ed25519; p=<pub_b64>\n`, `text/plain`, `Cache-Control: public, max-age=300`; before
+  the first publish it serves the `MCP_REGISTRY_AUTH_MARKER` constant from `worker/mcp.js`. A failed
+  D1 read is HTTP 503 with a class-only text body.
+- `POST /api/registry/publish` (also `/registry/publish`) signs the current UTC timestamp
+  (`YYYY-MM-DDTHH:MM:SSZ`, the timestamp string alone), POSTs `{domain, timestamp, signed_timestamp}`
+  to `/v0.1/auth/http`, POSTs the manifest to `/v0.1/validate` (its issues array is the only upstream
+  text returned, each truncated to 200 chars) and then to `/v0.1/publish` with
+  `Authorization: Bearer <registry_token>`. It answers
+  `{ok, version, name, auth:{status}, validate:{valid, issues, status}, publish:{status, server_id | error_class}, at}`
+  — 200 published, 502 upstream failure, 503 storage — never the private key or the token. One run
+  is in flight at a time (a second call awaits the same run); the last 10 attempts are kept in D1
+  table `mcp_registry_publish` (`at`, `ok`, `steps`).
+- `GET /api/registry/status` shows the listing without the private key: namespace, auth domain,
+  auth URL, `public_key_b64`, `key_source`, `auth_record`, `key_created_at`, the manifest and
+  `last_publish`.
+
+`worker/registry.js` `manifest(version)` is the object published; `registry/server.json` is the same
+object checked in (test/v53.test.mjs asserts they are equal).

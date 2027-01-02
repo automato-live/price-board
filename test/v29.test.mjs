@@ -80,7 +80,7 @@ await test('mcpServerCardV1: the MCP v1 server card shape, version = board versi
   assert.equal(card.description, BOARD_CATALOG_DESCRIPTION);
   assert.equal(card.version, BOARD_VERSION);
   assert.equal(card.version, PKG.version, 'card version is the board version in package.json');
-  assert.equal(card.version, '52.0.0');
+  assert.equal(card.version, '53.0.0');
   assert.equal(card.websiteUrl, `${origin}/`);
   assert.ok(Array.isArray(card.remotes) && card.remotes.length === 1, 'one remote');
   assert.deepEqual(card.remotes[0], {

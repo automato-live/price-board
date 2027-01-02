@@ -43,7 +43,7 @@ import {
 } from './leaderboard.js';
 import { POPULAR_BASKET } from './basket-index.js';
 
-export const PREMIUM_VERSION = '52.0.0';
+export const PREMIUM_VERSION = '53.0.0';
 /** The posted-list venues compared: Venice, OpenRouter, DeepInfra and Surplus's reference list. */
 export const PREMIUM_VENUES = LEADERBOARD_POSTED_LIST_VENUES;
 export const PREMIUM_VENUE_LABELS = LEADERBOARD_VENUE_LABELS;
