@@ -1,4 +1,42 @@
-# price-board v50 — the two stored-snapshot read routes can never 500 or hang
+# price-board v51 — the intersection size beside every change count, and sole-source exposure
+
+## What's new in v51 (on top of v50)
+
+v51 makes `/api/finding` and `/finding` say how many rows each change count was measured against
+("N changed of M compared") and which models would lose their only price if a venue went away. All
+additive: every existing field and shape is unchanged (the v39 both-days rule, v45 `venues_lost`,
+v48 read metadata, v49 `pick_venue_stale` and the v50 guard are untouched).
+
+- **`rows_compared` = the both-days priced-model intersection** (`coverage.models.rows_both_days`,
+  null when there is no earlier stored day). Printed beside every change count:
+  - top level `rows_compared` + `rows_compared_note` (it is NOT `power_of_10_scan.rows_compared`,
+    which counts model x venue pairs);
+  - `change_counts {rows_compared, rows_compared_source, basket_models, basket_models_compared,
+    basket_models_with_posted_list_move, picked_model_venues_changed, venues_added, venues_removed,
+    skipped_by_power_of_10_guard, power_of_10_scan_rows_changed, power_of_10_scan_rows_compared,
+    wording}` — always present, even when nothing is picked;
+  - the picked model's `change` object: `rows_compared`, `moves_count`, `moved_venues_count`,
+    `venues_added_count`, `venues_removed_count` and `counts_wording`;
+  - `power_of_10_guard.rows_compared`, `candidates_compared` and `skipped_wording`;
+  - `runners[].rows_compared` beside `moves_count`;
+  - per venue in `coverage.venues[<venue>]`: `rows_compared`, `rows_changed` (both-day rows on that
+    venue whose input or output USD differs), `rows_changed_pow10` (those that are exact
+    power-of-ten moves on both sides, the picker's suspects) and `rows_changed_wording`
+    (`"N changed of M compared"`).
+- **`coverage.sole_source`** — exposure, not a price change: for each of the five venues, `count`
+  and `models` (`[{slug, key}]`) of the models priced ONLY on that venue today (exactly one venue
+  carries a finite positive input AND output price; a model on 2+ venues or a free row is never
+  counted), with `label`, `venues_with_sole_source`, `labels_with_sole_source`, `total_models`,
+  `models_today`, `wording` and a `note`. Computed from today's stored snapshot only — it needs no
+  earlier stored day. If that venue went unavailable the board would have no price for those models.
+- **`/finding`** prints `id="rows-compared"` (the intersection size, "N changed of M compared"), a
+  `changed of compared` column in the coverage table, `id="change-rows-compared"` on a picked day,
+  the models-compared count beside the power-of-10 scan, and the block `id="sole-source"` listing
+  each venue's sole-source models with the exposure wording.
+- Version, `/api-docs`, `llms.txt`, the MCP server note and `registry/server.json` move to
+  **51.0.0**; `test/v51.test.mjs` covers the coverage counts, `change_counts`, the sole-source
+  block, the `/finding` page lines, `/api/finding`, the MCP tool and the docs wiring. No new
+  endpoints, no new pages.
 
 ## What's new in v50 (on top of v49)
 

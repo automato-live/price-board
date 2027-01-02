@@ -420,10 +420,10 @@ await test('worker: a stored snapshot that predates v34 (no pl/pr) serves the co
 });
 
 // ── 6. wiring: version, docs, tool description ──
-await test('wiring: version 50.0.0, the venue_leaderboard tool description, /api-docs and /llms.txt name the pricing rule, the computed count and the recount block', async () => {
-  assert.equal(BOARD_VERSION, '50.0.0');
-  assert.equal(PKG.version, '50.0.0');
-  assert.equal(mcpServerCardV1(ORIGIN).version, '50.0.0');
+await test('wiring: version 51.0.0, the venue_leaderboard tool description, /api-docs and /llms.txt name the pricing rule, the computed count and the recount block', async () => {
+  assert.equal(BOARD_VERSION, '51.0.0');
+  assert.equal(PKG.version, '51.0.0');
+  assert.equal(mcpServerCardV1(ORIGIN).version, '51.0.0');
   const tool = MCP_TOOLS.find((t) => t.name === 'venue_leaderboard');
   assert.ok(tool, 'venue_leaderboard is still registered');
   assert.ok(/pricing_rule/.test(tool.description) && /surplus_lowest_below_reference/.test(tool.description), 'the tool description names the pricing rule and the computed count');

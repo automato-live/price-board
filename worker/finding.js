@@ -97,6 +97,10 @@ export const FINDING_POW10_REASON = 'exact_power_of_10_both_sides';
 export const FINDING_BOTH_DAY_RULE =
   'a venue is compared between the two stored days ONLY when it is listed on BOTH days (stored on the previous stored day AND on this day). A venue recorded on only one of the two days is never counted as a price change: it is listed in change.venues_added (listed today, not stored on the previous day) or change.venues_removed (stored on the previous day, not listed today). The cheapest posted-list price is compared over the posted-list venues stored on BOTH days only, and a model is picked only when that cheapest posted-list price itself moved between the two days. A tie that grows at the same cheapest price (another venue arriving at or matching the already-cheapest price) is labelled "tie_added", never "changed".';
 
+/** v51: what rows_compared counts, said in the JSON itself — the both-days priced-model intersection. */
+export const FINDING_ROWS_COMPARED_NOTE =
+  'v51: rows_compared is the size of the both-days priced-model intersection (coverage.models.rows_both_days): the models that carry a posted list price on BOTH stored days. Every change count in this payload is reported out of it — read any change count as "N changed of rows_compared compared". It is null when there is no earlier stored day. It is NOT power_of_10_scan.rows_compared, which counts model x venue pairs present on both days.';
+
 /** v39: the change kinds for the cheapest venue set (posted list and all five venues). */
 export const FINDING_CHANGE_KINDS = [
   'moved', // the cheapest price itself moved (the only kind that can be picked)
@@ -414,6 +418,23 @@ export function findingCoverage(prevRows, curRows, prevDay, curDay, opts = {}) {
       const pp = prevPrices.get(key);
       if (pp && pp[venue]) both += 1;
     }
+    // v51: rows changed on this venue — both-day rows (priced on this venue on BOTH stored days)
+    // whose input or output USD price differs between the two days. The power-of-10 suspects are
+    // counted apart so the guard's effect is visible; neither count changes the comparison itself.
+    let changed = 0;
+    let changedPow10 = 0;
+    if (prevDay) {
+      for (const [key, p] of curPrices) {
+        const cv = p[venue];
+        if (!cv) continue;
+        const pp = prevPrices.get(key);
+        const pv = pp ? pp[venue] : null;
+        if (!pv) continue;
+        if (cv.input_mu === pv.input_mu && cv.output_mu === pv.output_mu) continue;
+        changed += 1;
+        if (powerOfTenBothSides(pv, cv)) changedPow10 += 1;
+      }
+    }
     const sourceToday = curStatus[venue] ?? 'unknown';
     const unavailableToday = sourceToday === 'unavailable' ? true : (sourceToday === 'ok' ? false : null);
     const lostToday = prevDay ? (prevCount > 0 && curCount === 0) : null;
@@ -436,6 +457,12 @@ export function findingCoverage(prevRows, curRows, prevDay, curDay, opts = {}) {
       rows_prev_day: prevDay ? prevCount : null,
       rows_today: curCount,
       rows_both_days: prevDay ? both : null,
+      // v51: the intersection size printed beside the changed-row count, so a reader sees
+      // "N changed of M compared" per venue (additive aliases; rows_both_days is unchanged)
+      rows_compared: prevDay ? both : null,
+      rows_changed: prevDay ? changed : null,
+      rows_changed_pow10: prevDay ? changedPow10 : null,
+      rows_changed_wording: prevDay ? `${changed} changed of ${both} compared` : null,
       appeared_today: prevDay ? (prevCount === 0 && curCount > 0) : null,
       disappeared_today: prevDay ? (prevCount > 0 && curCount === 0) : null,
       rows_change_pct: prevDay && prevCount > 0 ? round1((curCount / prevCount - 1) * 100) : null,
@@ -531,18 +558,67 @@ export function findingCoverage(prevRows, curRows, prevDay, curDay, opts = {}) {
       prev_day: pr ? { ...pr, rows: prevDay ? venues[venue].rows_prev_day : null } : null,
     };
   }
+  // v51: sole-source exposure — the models priced on exactly ONE venue in today's stored
+  // snapshot. If that venue went unavailable the board would have no price for them at all.
+  const soleByVenue = {};
+  for (const venue of INDEX_VENUES) {
+    soleByVenue[venue] = { venue, label: labelOf(venue), count: 0, models: [], exposure: true };
+  }
+  const soleModels = [];
+  let pricedToday = 0;
+  for (const [key, p] of curPrices) {
+    const listed = INDEX_VENUES.filter((v) => p[v]);
+    if (!listed.length) continue;
+    pricedToday += 1;
+    if (listed.length !== 1) continue;
+    const venue = listed[0];
+    const slug = String(curByKey.get(key)?.s ?? key);
+    soleByVenue[venue].count += 1;
+    soleByVenue[venue].models.push({ slug, key });
+    soleModels.push({ slug, key, venue, venue_label: labelOf(venue) });
+  }
+  for (const venue of INDEX_VENUES) {
+    const x = soleByVenue[venue];
+    x.exposure_if_unavailable = x.count > 0
+      ? `if ${x.label} went unavailable, the board would have no price for ${x.count} model${x.count === 1 ? '' : 's'} (${x.models.map((m) => m.slug).join(', ')})`
+      : `no exposure: no model is priced only on ${x.label} today`;
+  }
+  const soleVenues = INDEX_VENUES.filter((v) => soleByVenue[v].count > 0);
+  const sole_source = {
+    day: curDay ?? null,
+    basis: 'today',
+    state: 'exposure',
+    label: 'sole-source exposure',
+    exposure: true,
+    total_models: soleModels.length,
+    models_today: pricedToday,
+    venues: soleByVenue,
+    venues_with_sole_source: soleVenues,
+    labels_with_sole_source: soleVenues.map((v) => labelOf(v)),
+    models: soleModels,
+    wording: soleModels.length
+      ? `Sole-source exposure: ${soleModels.length} of ${pricedToday} models priced today are listed on exactly ONE venue (${soleVenues.map((v) => `${labelOf(v)} ${soleByVenue[v].count}`).join(', ')}): if that venue went unavailable, the board would have no price for them.`
+      : 'No sole-source exposure today: every model priced in this stored snapshot is listed on at least two of the five venues.',
+    note: 'v51: sole_source is EXPOSURE, not a price change. For each venue, count = the number of models priced ONLY on that venue in today\'s stored snapshot (a finite positive input AND output price on exactly one of the five venues; a model priced on 2+ venues is not sole-sourced, and an unpriced/free row is not counted), with the list of those models ({slug, key}) and the venue label. If that venue went unavailable the board would have no price for those models at all. Computed from today\'s stored snapshot only: it does not need an earlier stored day.',
+  };
   return {
     days: [prevDay ?? null, curDay ?? null],
     models: {
       rows_prev_day: prevDay ? prevByKey.size : null,
       rows_today: curByKey.size,
       rows_both_days: prevDay ? bothModels : null,
+      // v51: the same intersection under the name the change counts are printed against
+      rows_compared: prevDay ? bothModels : null,
     },
+    // v51: the both-days priced-model intersection, top level, beside every change count
+    rows_compared: prevDay ? bothModels : null,
+    rows_compared_note: FINDING_ROWS_COMPARED_NOTE,
     venues,
     venues_lost,
     venues_stale,
     per_venue,
-    note: 'rows_prev_day / rows_today = stored snapshot rows that list that venue (a finite positive price for BOTH input and output, never a free row); rows_both_days = models listed on that venue on BOTH stored days — the only rows the change comparison uses. A venue with rows_prev_day 0 and rows_today > 0 (appeared_today: true) was simply not recorded on the previous day: its prices are not a change. v45: venues_lost counts the opposite case — a venue with rows on the previous stored day and none today (rows_today 0), split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when the lost venue was in the baseline day\'s cheapest set for a basket model. v48: per_venue carries each venue\'s own read time and age (read_at / read_date / age_days / last_fresh_day / read_source) and venues_stale counts priced_but_stale venues — priced rows today carried from an older read (or marked stale), its own state, separate from venues_lost and from venues_added.',
+    sole_source,
+    note: 'rows_prev_day / rows_today = stored snapshot rows that list that venue (a finite positive price for BOTH input and output, never a free row); rows_both_days = models listed on that venue on BOTH stored days — the only rows the change comparison uses. A venue with rows_prev_day 0 and rows_today > 0 (appeared_today: true) was simply not recorded on the previous day: its prices are not a change. v45: venues_lost counts the opposite case — a venue with rows on the previous stored day and none today (rows_today 0), split into unavailable (the snapshot records the source did not answer) and empty (source answered, 0 rows), with a reason when the lost venue was in the baseline day\'s cheapest set for a basket model. v48: per_venue carries each venue\'s own read time and age (read_at / read_date / age_days / last_fresh_day / read_source) and venues_stale counts priced_but_stale venues — priced rows today carried from an older read (or marked stale), its own state, separate from venues_lost and from venues_added. v51: rows_compared = models.rows_both_days (the both-days priced-model intersection) is printed beside every change count — per venue rows_changed of rows_compared (rows_changed counts both-day rows on that venue whose input or output USD differs; rows_changed_pow10 those of them that are exact power-of-ten moves on both sides); sole_source lists, per venue, the models priced ONLY on that venue today (exposure if that venue went unavailable).',
   };
 }
 
@@ -1242,13 +1318,28 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
   // read time the payload describes, so the card can never draw a later day's numbers than the JSON.
   const cardQuery = `snapshot=${encodeURIComponent(cur.day)}${readAt ? `&read_at=${encodeURIComponent(readAt)}` : ''}`;
   const fallback = ranked[0] ?? null;
+  // v51: the intersection size every change count is reported against — the both-days
+  // priced-model intersection (coverage.models.rows_both_days), null with no earlier stored day.
+  const rowsCompared = coverage.models?.rows_both_days ?? null;
+  const candidatesCompared = candidates.filter((c) => c.change?.vs_day).length;
+  const movedVenuesCount = winner ? (winner.change?.moved_venues ?? []).length : null;
+  const venuesAddedCount = winner ? (winner.change?.venues_added ?? []).length : null;
+  const venuesRemovedCount = winner ? (winner.change?.venues_removed ?? []).length : null;
+  const skippedWording = rowsCompared === null
+    ? `${skipped.length} candidate move(s) skipped by the power-of-10 guard (no earlier stored day to compare)`
+    : `${skipped.length} candidate move(s) skipped by the power-of-10 guard of ${rowsCompared} models compared`;
   const runnerStart = winner ? 2 : 1;
-  const runners = (winner ? eligible.filter((c) => c !== winner) : eligible).slice(0, FINDING_RUNNERS).map((c, i) => runnerOf(c, i + runnerStart, base));
+  const runners = (winner ? eligible.filter((c) => c !== winner) : eligible).slice(0, FINDING_RUNNERS)
+    .map((c, i) => ({ ...runnerOf(c, i + runnerStart, base), rows_compared: rowsCompared }));
   const guardBlock = {
     rule: FINDING_POW10_RULE,
     reasons: [FINDING_POW10_REASON],
     skipped_entries: skipped.length,
     candidates_skipped: new Set(skipped.map((s) => s.slug)).size,
+    // v51: the intersection size beside the skipped count
+    rows_compared: rowsCompared,
+    candidates_compared: candidatesCompared,
+    skipped_wording: skippedWording,
     all_candidates_skipped: allSkipped,
     tolerance: FINDING_POW10_TOL,
     days: prevDay ? [prevDay, cur.day] : [null, cur.day],
@@ -1264,6 +1355,26 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     pinned: Boolean(parsed.day),
     pinned_note: pinnedNote,
     baseline_day: prevDay ?? null,
+    // v51: the both-days priced-model intersection, beside every change count in this payload
+    rows_compared: rowsCompared,
+    rows_compared_note: FINDING_ROWS_COMPARED_NOTE,
+    change_counts: {
+      rows_compared: rowsCompared,
+      rows_compared_source: 'coverage.models.rows_both_days',
+      basket_models: candidates.length,
+      basket_models_compared: candidatesCompared,
+      basket_models_with_posted_list_move: movedEligible.length,
+      picked_model_venues_changed: movedVenuesCount,
+      venues_added: venuesAddedCount,
+      venues_removed: venuesRemovedCount,
+      skipped_by_power_of_10_guard: skipped.length,
+      power_of_10_scan_rows_changed: scan.count ?? null,
+      power_of_10_scan_rows_compared: scan.rows_compared ?? null,
+      wording: rowsCompared === null
+        ? 'no earlier stored day: no rows compared'
+        : `${movedEligible.length} basket model(s) changed of ${rowsCompared} models compared between ${prevDay} and ${cur.day}`,
+      note: 'v51: change_counts prints the intersection size (rows_compared = coverage.models.rows_both_days, the models priced on BOTH stored days) beside every change count: basket_models_with_posted_list_move is N of rows_compared compared, picked_model_venues_changed is the picked model\'s venue rows changed of the same rows_compared, skipped_by_power_of_10_guard is the guard\'s skipped candidate moves of rows_compared. power_of_10_scan_rows_changed / power_of_10_scan_rows_compared are model x venue PAIRS (a different unit), kept apart.',
+    },
     pick: null,
     pick_kind: null,
     pick_reason: null,
@@ -1328,6 +1439,15 @@ export function dailyFinding(snapshots, { day = null, origin = '', generatedAt =
     moves: winner.change.moves,
     venues_added: winner.change.venues_added,
     venues_removed: winner.change.venues_removed,
+    // v51: the intersection size beside the picked model's change counts
+    rows_compared: rowsCompared,
+    moves_count: (winner.change.moves ?? []).length,
+    moved_venues_count: movedVenuesCount,
+    venues_added_count: venuesAddedCount,
+    venues_removed_count: venuesRemovedCount,
+    counts_wording: rowsCompared === null
+      ? null
+      : `${movedVenuesCount} venue row(s) of this model changed of ${rowsCompared} models compared`,
     ...(winner.change.reason ? { reason: winner.change.reason } : {}),
   };
   const model = {
@@ -1429,15 +1549,18 @@ function findingSkippedHtml(f) {
   const scan = f?.power_of_10_scan ?? null;
   const skipped = Array.isArray(f?.skipped) ? f.skipped : [];
   const skippedRows = skipped.map((s) => `<tr><td class="left">${esc(s.model_name ?? s.slug)}</td><td class="left">${esc(s.venue_label ?? labelOf(s.venue))}</td><td>${esc(p1m(s.prev?.input))} / ${esc(p1m(s.prev?.output))}</td><td>${esc(p1m(s.cur?.input))} / ${esc(p1m(s.cur?.output))}</td><td class="left">${esc(`10^${s.k_in}`)} in, ${esc(`10^${s.k_out}`)} out · ${esc(String(s.reason ?? ''))}</td></tr>`).join('\n');
+  // v51: the intersection size beside the guard's skipped count and the scan's pair count
+  const rowsCompared = f?.rows_compared ?? null;
+  const comparedTxt = rowsCompared === null || rowsCompared === undefined ? '' : ` of ${esc(String(rowsCompared))} models compared`;
   const skippedBlock = skipped.length
-    ? `<p class="tiny"><span class="pill bad">skipped</span> ${esc(String(skipped.length))} candidate move(s) the guard skipped, so the picker fell back to the next candidate in the same order:</p>
+    ? `<p class="tiny"><span class="pill bad">skipped</span> ${esc(String(skipped.length))} candidate move(s) the guard skipped${comparedTxt}, so the picker fell back to the next candidate in the same order:</p>
 <div class="scroll"><table class="fd-table"><thead><tr><th class="left">model</th><th class="left">venue</th><th>prev in / out</th><th>cur in / out</th><th class="left">reason</th></tr></thead><tbody>${skippedRows}</tbody></table></div>`
-    : '<p class="tiny muted">None: no candidate had a venue whose input AND output both moved by an exact power of ten between the two stored days.</p>';
+    : `<p class="tiny muted" id="skipped-rows-compared">None: no candidate had a venue whose input AND output both moved by an exact power of ten between the two stored days${comparedTxt ? ` (of ${esc(String(rowsCompared))} models compared)` : ''}.</p>`;
   const scanRows = (scan?.listed ?? []).map((s) => `<tr><td class="left">${esc(s.slug)}</td><td class="left">${esc(s.venue_label ?? labelOf(s.venue))}</td><td>${esc(p1m(s.prev?.input))} / ${esc(p1m(s.prev?.output))}</td><td>${esc(p1m(s.cur?.input))} / ${esc(p1m(s.cur?.output))}</td><td class="left">${esc(`10^${s.k_in}`)} in, ${esc(`10^${s.k_out}`)} out${s.same_k ? ' (same exponent)' : ''}</td></tr>`).join('\n');
   const scanLine = scan
     ? (scan.count === null
       ? `<p class="tiny muted">Power-of-10 scan: ${esc(scan.reason ?? 'nothing to compare')}.</p>`
-      : `<p class="tiny muted">Power-of-10 scan over the two stored days (${esc((scan.days ?? []).filter(Boolean).join(' → '))}): <b>${esc(String(scan.count))}</b> of ${esc(String(scan.rows_compared))} model × venue rows present in both days moved by an exact power of ten on BOTH input and output${scan.capped ? ` (first ${esc(String(scan.listed.length))} listed)` : ''}. Every model in the two stored days, not just the basket.</p>${scanRows ? `<div class="scroll"><table class="fd-table"><thead><tr><th class="left">model</th><th class="left">venue</th><th>prev in / out</th><th>cur in / out</th><th class="left">move</th></tr></thead><tbody>${scanRows}</tbody></table></div>` : ''}`)
+      : `<p class="tiny muted">Power-of-10 scan over the two stored days (${esc((scan.days ?? []).filter(Boolean).join(' → '))}): <b>${esc(String(scan.count))}</b> of ${esc(String(scan.rows_compared))} model × venue rows present in both days moved by an exact power of ten on BOTH input and output${scan.capped ? ` (first ${esc(String(scan.listed.length))} listed)` : ''}. Every model in the two stored days, not just the basket${comparedTxt ? ` — <span id="scan-rows-compared">${esc(String(rowsCompared))}</span> models compared on both stored days` : ''}.</p>${scanRows ? `<div class="scroll"><table class="fd-table"><thead><tr><th class="left">model</th><th class="left">venue</th><th>prev in / out</th><th>cur in / out</th><th class="left">move</th></tr></thead><tbody>${scanRows}</tbody></table></div>` : ''}`)
     : '<p class="tiny muted">Power-of-10 scan: unavailable on this read.</p>';
   return `<section class="panel" id="skipped">
 <h2 style="margin-top:0">Skipped moves — the power-of-10 guard</h2>
@@ -1479,7 +1602,11 @@ function coveragePanelHtml(f, cleared = null) {
           : (c.rows_change_pct === null || c.rows_change_pct === undefined ? '—' : `${c.rows_change_pct}% rows vs the previous day`);
     const note = `${readTxt}${changeNote}`;
     const cls = c.appeared_today === true ? ' class="fd-ask"' : (c.lost_today === true ? ' class="fd-bad"' : '');
-    return `<tr${cls}><td class="left"><b>${esc(c.label ?? labelOf(v))}</b> <span class="tiny muted">${esc(v)}</span></td><td>${esc(prevTxt)}</td><td>${esc(String(c.rows_today ?? '—'))}</td><td>${esc(bothTxt)}</td><td class="left">${esc(note)}</td></tr>`;
+    // v51: "N changed of M compared" — the both-day rows changed beside the intersection size
+    const changedTxt = c.rows_changed === null || c.rows_changed === undefined
+      ? '—'
+      : `${c.rows_changed} of ${c.rows_both_days ?? '—'}`;
+    return `<tr${cls}><td class="left"><b>${esc(c.label ?? labelOf(v))}</b> <span class="tiny muted">${esc(v)}</span></td><td>${esc(prevTxt)}</td><td>${esc(String(c.rows_today ?? '—'))}</td><td>${esc(bothTxt)}</td><td>${esc(changedTxt)}</td><td class="left">${esc(note)}</td></tr>`;
   }).join('\n');
   const lost = cov.venues_lost ?? null;
   const lostHtml = lost && Number(lost.count) > 0
@@ -1489,15 +1616,37 @@ function coveragePanelHtml(f, cleared = null) {
   const staleHtml = stale && Number(stale.count) > 0
     ? `<p class="tiny" id="venues-stale"><span class="pill bad">venues priced but stale: ${esc(String(stale.count))}</span> ${esc((stale.labels ?? []).join(', '))} — priced rows today carried from an older read: not back, not stale-lost (has priced rows today, so not lost; not newly added). ${stale.reason ? esc(stale.reason) : ''} <span class="mono">${esc(stale.reason_code ?? FINDING_STALE_REASON)}</span></p>`
     : `<p class="tiny muted" id="venues-stale">No venue priced_but_stale today: no venue listing priced rows today is carried from an older read or marked stale in the snapshot metadata.</p>`;
+  // v51: sole-source exposure — per venue, the models priced ONLY on that venue today
+  const ss = cov.sole_source ?? null;
+  const soleRows = ss
+    ? INDEX_VENUES.map((v) => {
+      const x = ss.venues?.[v];
+      if (!x) return '';
+      const list = (x.models ?? []).map((m) => m.slug ?? m).join(', ');
+      return `<tr><td class="left"><b>${esc(x.label ?? labelOf(v))}</b> <span class="tiny muted">${esc(v)}</span></td><td>${esc(String(x.count ?? 0))}</td><td class="left">${x.count > 0 ? esc(list) : '—'}</td><td class="left">${x.count > 0 ? `exposure: if ${esc(x.label ?? labelOf(v))} went unavailable the board would have no price for ${esc(String(x.count))} model${x.count === 1 ? '' : 's'}` : '—'}</td></tr>`;
+    }).join('\n')
+    : '';
+  const soleSourceHtml = ss
+    ? `<div id="sole-source">
+<h3 style="margin:14px 0 4px">Sole-source exposure <span class="tiny muted">— models priced on exactly ONE venue today</span></h3>
+<p class="tiny">${esc(ss.wording ?? '')}</p>
+<div class="scroll"><table class="fd-table"><thead><tr><th class="left">venue</th><th>models priced only here</th><th class="left">models</th><th class="left">exposure if the venue went unavailable</th></tr></thead><tbody>
+${soleRows}
+</tbody></table></div>
+<p class="tiny muted">Exposure, not a price change: these models carry a price on exactly one of the five venues in today's stored snapshot, so if that venue went unavailable the board would show no price for them at all.</p>
+</div>`
+    : '';
   return `<section class="panel" id="coverage">
 <h2 style="margin-top:0">Coverage of the two stored days <span class="tiny muted">— ${esc(days || 'no earlier stored day')}</span></h2>
 <p class="tiny muted">${esc(cov.note ?? '')}</p>
 ${lostHtml}
 ${staleHtml}
-<div class="scroll"><table class="fd-table"><thead><tr><th class="left">venue</th><th>rows prev day</th><th>rows today</th><th>rows both days</th><th class="left">note</th></tr></thead><tbody>
+<div class="scroll"><table class="fd-table"><thead><tr><th class="left">venue</th><th>rows prev day</th><th>rows today</th><th>rows both days</th><th>changed of compared</th><th class="left">note</th></tr></thead><tbody>
 ${rows}
 </tbody></table></div>
 <p class="tiny muted">Models in the stored snapshots: ${esc(String(cov.models?.rows_prev_day ?? '—'))} on the previous stored day, ${esc(String(cov.models?.rows_today ?? '—'))} today, ${esc(String(cov.models?.rows_both_days ?? '—'))} listed on both days.</p>
+<p class="tiny" id="rows-compared">Rows compared (the both-days priced-model intersection): <b>${esc(String(cov.rows_compared ?? cov.models?.rows_both_days ?? '—'))}</b> models listed on both stored days — read every change count here as <b>N changed of ${esc(String(cov.rows_compared ?? cov.models?.rows_both_days ?? '—'))} compared</b>${days ? ` (${esc(days)})` : ''}.</p>
+${soleSourceHtml}
 <p class="tiny" id="cleared-line">${esc(clearedLine)} <a href="/api/cleared" class="mono">/api/cleared</a></p>
 </section>`;
 }
@@ -1664,6 +1813,7 @@ ${venueRows}
 <p class="sub">Venue that moved: ${moveLine}</p>
 ${movedAll ? `<div class="scroll"><table class="fd-table"><thead><tr><th class="left">venue</th><th class="left">input</th><th class="left">output</th></tr></thead><tbody>${movedAll}</tbody></table></div>` : ''}
 ${movesBlock}
+${f.rows_compared === null || f.rows_compared === undefined ? '' : `<p class="tiny muted" id="change-rows-compared">Rows compared: <b>${esc(String(f.rows_compared))}</b> models listed on both stored days — ${esc(ch.counts_wording ?? `${(ch.moved_venues ?? []).length} venue row(s) of this model changed of ${f.rows_compared} models compared`)}.</p>`}
 <p class="tiny muted">Cheapest venue (all five, AntSeed's ask included): ${chTxt}.</p>
 <p class="tiny muted">Cheapest posted list (AntSeed excluded): ${plTxt}.</p>
 ${(ch.venues_added ?? []).length ? `<p class="tiny muted">Newly listed: ${esc(ch.venues_added.map(labelOf).join(', '))}.</p>` : ''}
